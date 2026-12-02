@@ -26,6 +26,8 @@ void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
 
     const juce::ScopedLock sl(previewLock);
     previewMixBuffer.setSize(2, juce::jmax(1024, samplesPerBlock), false, true, true);
+    smoothedPreviewGain.reset(currentSampleRate, 0.02);
+    smoothedPreviewGain.setCurrentAndTargetValue(previewGain.load(std::memory_order_relaxed));
     transportSource.prepareToPlay(samplesPerBlock, currentSampleRate);
 }
 
@@ -90,8 +92,11 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
             juce::AudioSourceChannelInfo info(&previewMixBuffer, 0, numSamples);
             transportSource.getNextAudioBlock(info);
 
+            smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
+            smoothedPreviewGain.applyGain(previewMixBuffer, numSamples);
+
             for (int ch = 0; ch < 2; ++ch)
-                buffer.addFrom(ch, 0, previewMixBuffer, ch, 0, numSamples, 0.85f);
+                buffer.addFrom(ch, 0, previewMixBuffer, ch, 0, numSamples, 1.0f);
 
             if (transportSource.hasStreamFinished() || !transportSource.isPlaying())
                 previewPlayingFlag.store(false, std::memory_order_release);
@@ -184,6 +189,16 @@ bool SerumFinderAudioProcessor::isPreviewPlaying() const
     return previewPlayingFlag.load(std::memory_order_acquire);
 }
 
+void SerumFinderAudioProcessor::setPreviewGain(float gain)
+{
+    previewGain.store(juce::jlimit(0.0f, 1.0f, gain), std::memory_order_relaxed);
+}
+
+float SerumFinderAudioProcessor::getPreviewGain() const
+{
+    return previewGain.load(std::memory_order_relaxed);
+}
+
 juce::AudioProcessorEditor* SerumFinderAudioProcessor::createEditor()
 {
     return new SerumFinderAudioProcessorEditor(*this);
@@ -191,12 +206,19 @@ juce::AudioProcessorEditor* SerumFinderAudioProcessor::createEditor()
 
 void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
-    juce::ignoreUnused(destData);
+    const float g = previewGain.load(std::memory_order_relaxed);
+    destData.append(&g, sizeof(float));
 }
 
 void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    juce::ignoreUnused(data, sizeInBytes);
+    if (data != nullptr && sizeInBytes == sizeof(float))
+    {
+        float g = 0.80f;
+        std::memcpy(&g, data, sizeof(float));
+        if (std::isfinite(g))
+            setPreviewGain(g);
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

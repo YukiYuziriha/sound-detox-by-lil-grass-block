@@ -163,6 +163,8 @@ private:
     juce::TextButton browseAudioBtn { "Browse / Replace..." };
     juce::TextButton clearInputBtn { "Clear" };
     juce::TextButton captureTrackBtn { "Capture Track (3s)" };
+    juce::Label volumeLabel { {}, "Vol:" };
+    juce::Slider volumeSlider;
     juce::ComboBox synthFilterBox;
     juce::ToggleButton excludeArpsToggle { "Hide Arps" };
     juce::Label topKLabel { {}, "Top-K:" };

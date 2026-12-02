@@ -64,6 +64,8 @@ public:
     bool playPreviewFile(const juce::File& wavFile);
     void stopPreview();
     bool isPreviewPlaying() const;
+    void setPreviewGain(float gain);
+    float getPreviewGain() const;
 
 private:
     double currentSampleRate { 48000.0 };
@@ -81,6 +83,8 @@ private:
     juce::AudioTransportSource transportSource;
     juce::AudioBuffer<float> previewMixBuffer;
     std::atomic<bool> previewPlayingFlag { false };
+    std::atomic<float> previewGain { 0.80f };
+    juce::SmoothedValue<float> smoothedPreviewGain;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SerumFinderAudioProcessor)
 };

@@ -296,6 +296,22 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(captureTrackBtn);
 
+    volumeLabel.setColour(juce::Label::textColourId, kTextMuted);
+    addAndMakeVisible(volumeLabel);
+
+    volumeSlider.setRange(0.0, 100.0, 1.0);
+    volumeSlider.setSliderStyle(juce::Slider::LinearHorizontal);
+    volumeSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 22);
+    volumeSlider.setTextValueSuffix("%");
+    const float initialPct = std::pow(juce::jlimit(0.0f, 1.0f, audioProcessor.getPreviewGain()), 1.0f / 1.5f) * 100.0f;
+    volumeSlider.setValue(juce::roundToInt(initialPct), juce::dontSendNotification);
+    volumeSlider.onValueChange = [this] {
+        const float pct = static_cast<float>(volumeSlider.getValue());
+        const float gain = std::pow(juce::jlimit(0.0f, 1.0f, pct / 100.0f), 1.5f);
+        audioProcessor.setPreviewGain(gain);
+    };
+    addAndMakeVisible(volumeSlider);
+
     synthFilterBox.addItem("All Synths", 1);
     synthFilterBox.addItem("Serum 1", 2);
     synthFilterBox.addItem("Serum 2", 3);
@@ -485,6 +501,8 @@ void SerumFinderAudioProcessorEditor::resized()
         clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
         if (audioProcessor.supportsTrackCapture())
             captureTrackBtn.setBounds(dropButtons.removeFromLeft(145).reduced(2, 0));
+        volumeSlider.setBounds(dropButtons.removeFromRight(165).reduced(2, 0));
+        volumeLabel.setBounds(dropButtons.removeFromRight(32));
 
         content.removeFromTop(8);
         auto filterRow = content.removeFromTop(28);
@@ -544,7 +562,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     const bool isSearch = (tab == ActiveTab::Search);
 
     juce::Component* searchComps[] = {
-        &browseAudioBtn, &clearInputBtn,
+        &browseAudioBtn, &clearInputBtn, &volumeLabel, &volumeSlider,
         &synthFilterBox, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox
     };
     for (auto* c : searchComps)
