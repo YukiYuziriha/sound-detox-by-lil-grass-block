@@ -157,6 +157,87 @@ private:
     DragHandleComponent dragHandle;
 };
 
+class SerumFinderAudioProcessorEditor::LibraryRowComponent : public juce::Component
+{
+public:
+    explicit LibraryRowComponent(SerumFinderAudioProcessorEditor& ownerRef)
+        : owner(ownerRef)
+    {
+        addAndMakeVisible(enabledToggle);
+        addAndMakeVisible(synthBtn);
+        addAndMakeVisible(removeBtn);
+
+        enabledToggle.onClick = [this] { owner.toggleLibraryEnabled(rowIndex, enabledToggle.getToggleState()); };
+        synthBtn.onClick = [this] { owner.toggleLibrarySynth(rowIndex); };
+        removeBtn.onClick = [this] { owner.removeLibraryAtRow(rowIndex); };
+        removeBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff4c1d24));
+    }
+
+    void update(int row, const LibraryEntry& entry)
+    {
+        rowIndex = row;
+        current = entry;
+        enabledToggle.setToggleState(entry.enabled, juce::dontSendNotification);
+        const bool isS2 = (entry.synth == "serum2");
+        synthBtn.setButtonText(isS2 ? "S2" : "S1");
+        synthBtn.setColour(juce::TextButton::buttonColourId, isS2 ? juce::Colour(0xff7c3aed) : juce::Colour(0xff0284c7));
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        auto b = getLocalBounds().reduced(2, 1);
+        g.setColour(kRowBg);
+        g.fillRoundedRectangle(b.toFloat(), 4.0f);
+
+        auto textArea = b.withTrimmedLeft(72).withTrimmedRight(36).reduced(6, 2);
+        g.setColour(current.enabled ? kTextMain : kTextMuted);
+        g.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        g.drawText(current.name + "  |  " + current.path, textArea, juce::Justification::centredLeft, true);
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(6, 4);
+        enabledToggle.setBounds(area.removeFromLeft(26));
+        synthBtn.setBounds(area.removeFromLeft(36).reduced(2, 1));
+        removeBtn.setBounds(area.removeFromRight(28).reduced(1, 1));
+    }
+
+private:
+    SerumFinderAudioProcessorEditor& owner;
+    int rowIndex { -1 };
+    LibraryEntry current;
+    juce::ToggleButton enabledToggle;
+    juce::TextButton synthBtn { "S1" };
+    juce::TextButton removeBtn { "X" };
+};
+
+class SerumFinderAudioProcessorEditor::LibrariesListModel : public juce::ListBoxModel
+{
+public:
+    explicit LibrariesListModel(SerumFinderAudioProcessorEditor& ownerRef)
+        : owner(ownerRef)
+    {
+    }
+
+    int getNumRows() override { return owner.libraries.size(); }
+    void paintListBoxItem(int, juce::Graphics&, int, int, bool) override {}
+
+    juce::Component* refreshComponentForRow(int rowNumber, bool, juce::Component* existingComponentToUpdate) override
+    {
+        auto* rowComp = dynamic_cast<LibraryRowComponent*>(existingComponentToUpdate);
+        if (rowComp == nullptr)
+            rowComp = new LibraryRowComponent(owner);
+        if (rowNumber >= 0 && rowNumber < owner.libraries.size())
+            rowComp->update(rowNumber, owner.libraries.getReference(rowNumber));
+        return rowComp;
+    }
+
+private:
+    SerumFinderAudioProcessorEditor& owner;
+};
+
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
@@ -256,12 +337,12 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(resultsListBox);
 
     // Settings & Indexer Controls
-    for (auto* lbl : { &s1PluginLbl, &s2PluginLbl, &s1LibLbl, &s2LibLbl })
+    for (auto* lbl : { &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
     {
         lbl->setColour(juce::Label::textColourId, kTextMain);
         addChildComponent(*lbl);
     }
-    for (auto* ed : { &s1PluginEdit, &s2PluginEdit, &s1LibEdit, &s2LibEdit })
+    for (auto* ed : { &s1PluginEdit, &s2PluginEdit })
     {
         ed->setColour(juce::TextEditor::backgroundColourId, kPanelBg);
         ed->setColour(juce::TextEditor::textColourId, kTextMain);
@@ -270,18 +351,24 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
     s1PluginBrowse.onClick = [this] { browseForFile(s1PluginEdit, "Select Serum 1 Plugin", "*.dll;*.vst3"); };
     s2PluginBrowse.onClick = [this] { browseForFolder(s2PluginEdit, "Select Serum2.vst3 Bundle"); };
-    s1LibBrowse.onClick = [this] { browseForFolder(s1LibEdit, "Select Serum 1 Presets Folder"); };
-    s2LibBrowse.onClick = [this] { browseForFolder(s2LibEdit, "Select Serum 2 Presets Folder"); };
-    for (auto* btn : { &s1PluginBrowse, &s2PluginBrowse, &s1LibBrowse, &s2LibBrowse })
-        addChildComponent(*btn);
+    addChildComponent(s1PluginBrowse);
+    addChildComponent(s2PluginBrowse);
 
+    addLibBtn.onClick = [this] { addExistingFolderInteractive(); };
+    createLibBtn.onClick = [this] { createNewFolderInteractive(); };
     detectPathsBtn.onClick = [this] { autoDetectPathsAsync(); };
     saveConfigBtn.onClick = [this] { saveConfigAsync(); };
     startIndexBtn.onClick = [this] { startIndexingAsync(); };
     stopIndexBtn.onClick = [this] { stopIndexingAsync(); };
 
-    for (auto* btn : { &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn })
+    for (auto* btn : { &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn })
         addChildComponent(*btn);
+
+    librariesModel = std::make_unique<LibrariesListModel>(*this);
+    librariesListBox.setModel(librariesModel.get());
+    librariesListBox.setRowHeight(32);
+    librariesListBox.setColour(juce::ListBox::backgroundColourId, kPanelBg);
+    addChildComponent(librariesListBox);
 
     addChildComponent(indexProgressBar);
     indexStatsLabel.setColour(juce::Label::textColourId, kTextMuted);
@@ -295,6 +382,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     indexLogBox.setColour(juce::TextEditor::textColourId, kTextMain);
     addChildComponent(indexLogBox);
 
+    populateLocalDefaults();
     switchTab(ActiveTab::Search);
     updateBackendHealthAsync(true);
     loadConfigAsync();
@@ -305,6 +393,7 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
     stopTimer();
     resultsListBox.setModel(nullptr);
+    librariesListBox.setModel(nullptr);
 }
 
 void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
@@ -419,20 +508,27 @@ void SerumFinderAudioProcessorEditor::resized()
 
         placePathRow(s1PluginLbl, s1PluginEdit, s1PluginBrowse);
         placePathRow(s2PluginLbl, s2PluginEdit, s2PluginBrowse);
-        placePathRow(s1LibLbl, s1LibEdit, s1LibBrowse);
-        placePathRow(s2LibLbl, s2LibEdit, s2LibBrowse);
 
-        auto actionRow = content.removeFromTop(30);
-        detectPathsBtn.setBounds(actionRow.removeFromLeft(140).reduced(2, 0));
-        saveConfigBtn.setBounds(actionRow.removeFromLeft(105).reduced(2, 0));
+        auto libsBar = content.removeFromTop(28);
+        libsHeaderLbl.setBounds(libsBar.removeFromLeft(112));
+        addLibBtn.setBounds(libsBar.removeFromLeft(116).reduced(2, 0));
+        createLibBtn.setBounds(libsBar.removeFromLeft(126).reduced(2, 0));
+        detectPathsBtn.setBounds(libsBar.removeFromLeft(100).reduced(2, 0));
+        saveConfigBtn.setBounds(libsBar.removeFromRight(94).reduced(2, 0));
+
+        content.removeFromTop(6);
+        librariesListBox.setBounds(content.removeFromTop(120));
+        content.removeFromTop(8);
+
+        auto actionRow = content.removeFromTop(28);
         startIndexBtn.setBounds(actionRow.removeFromLeft(185).reduced(2, 0));
         stopIndexBtn.setBounds(actionRow.removeFromLeft(76).reduced(2, 0));
 
-        content.removeFromTop(10);
-        indexProgressBar.setBounds(content.removeFromTop(20));
-        content.removeFromTop(6);
-        indexStatsLabel.setBounds(content.removeFromTop(22));
-        content.removeFromTop(6);
+        content.removeFromTop(8);
+        indexProgressBar.setBounds(content.removeFromTop(18));
+        content.removeFromTop(4);
+        indexStatsLabel.setBounds(content.removeFromTop(20));
+        content.removeFromTop(4);
         indexLogBox.setBounds(content);
     }
 }
@@ -453,13 +549,15 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     juce::Component* settingsComps[] = {
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,
         &s2PluginLbl, &s2PluginEdit, &s2PluginBrowse,
-        &s1LibLbl, &s1LibEdit, &s1LibBrowse,
-        &s2LibLbl, &s2LibEdit, &s2LibBrowse,
-        &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn,
+        &libsHeaderLbl, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &librariesListBox,
+        &startIndexBtn, &stopIndexBtn,
         &indexProgressBar, &indexStatsLabel, &indexLogBox
     };
     for (auto* c : settingsComps)
         c->setVisible(!isSearch);
+
+    if (!isSearch && !configLoaded)
+        loadConfigAsync();
 
     searchTabBtn.setColour(juce::TextButton::buttonColourId, isSearch ? juce::Colour(0xff0284c7) : kRowBg);
     settingsTabBtn.setColour(juce::TextButton::buttonColourId, !isSearch ? juce::Colour(0xff0284c7) : kRowBg);
@@ -635,6 +733,8 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
                         + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")",
                     juce::dontSendNotification);
                 safeThis->statusLabel.setColour(juce::Label::textColourId, kAccentGreen);
+                if (!safeThis->configLoaded)
+                    safeThis->loadConfigAsync();
             }
         });
     });
@@ -776,6 +876,195 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     });
 }
 
+void SerumFinderAudioProcessorEditor::populateLocalDefaults()
+{
+    auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
+    auto commonVst3 = progFiles.getChildFile("Common Files").getChildFile("VST3");
+
+    if (s1PluginEdit.isEmpty())
+    {
+        juce::Array<juce::File> s1Candidates {
+            progFiles.getChildFile("VstPlugins").getChildFile("Xfer").getChildFile("Serum_x64.dll"),
+            progFiles.getChildFile("VstPlugins").getChildFile("Serum_x64.dll"),
+            progFiles.getChildFile("Steinberg").getChildFile("VstPlugins").getChildFile("Xfer").getChildFile("Serum_x64.dll"),
+            commonVst3.getChildFile("Xfer").getChildFile("Serum.vst3"),
+            commonVst3.getChildFile("Serum.vst3")
+        };
+        for (const auto& c : s1Candidates)
+        {
+            if (c.exists())
+            {
+                s1PluginEdit.setText(c.getFullPathName(), false);
+                break;
+            }
+        }
+    }
+
+    if (s2PluginEdit.isEmpty())
+    {
+        juce::Array<juce::File> s2Candidates {
+            commonVst3.getChildFile("Serum2.vst3"),
+            commonVst3.getChildFile("Xfer").getChildFile("Serum2.vst3")
+        };
+        for (const auto& c : s2Candidates)
+        {
+            if (c.exists())
+            {
+                s2PluginEdit.setText(c.getFullPathName(), false);
+                break;
+            }
+        }
+    }
+
+    auto docs = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    auto oneDriveDocs = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                            .getChildFile("OneDrive")
+                            .getChildFile("Documents");
+
+    auto checkDocsLib = [&](const juce::String& name, const juce::String& synth, const juce::String& sub) {
+        auto d1 = docs.getChildFile("Xfer").getChildFile(sub).getChildFile("Presets");
+        if (d1.isDirectory())
+        {
+            addOrUpdateLibrary(name, synth, d1.getFullPathName(), true);
+            return;
+        }
+        auto d2 = oneDriveDocs.getChildFile("Xfer").getChildFile(sub).getChildFile("Presets");
+        if (d2.isDirectory())
+            addOrUpdateLibrary(name, synth, d2.getFullPathName(), true);
+    };
+
+    checkDocsLib("Serum 1 Presets", "serum1", "Serum Presets");
+    checkDocsLib("Serum 2 Presets", "serum2", "Serum 2 Presets");
+}
+
+void SerumFinderAudioProcessorEditor::addOrUpdateLibrary(
+    const juce::String& name, const juce::String& synth, const juce::String& path, bool enabled)
+{
+    auto cleanPath = path.trim();
+    if (cleanPath.isEmpty())
+        return;
+
+    for (auto& existing : libraries)
+    {
+        if (existing.path.equalsIgnoreCase(cleanPath))
+            return;
+    }
+
+    LibraryEntry entry;
+    entry.name = name.trim().isNotEmpty() ? name.trim() : juce::File(cleanPath).getFileName();
+    entry.synth = (synth == "serum2") ? "serum2" : "serum1";
+    entry.path = cleanPath;
+    entry.enabled = enabled;
+    libraries.add(entry);
+    librariesListBox.updateContent();
+    librariesListBox.repaint();
+}
+
+void SerumFinderAudioProcessorEditor::addExistingFolderInteractive()
+{
+    auto startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("Xfer");
+    if (!startDir.isDirectory())
+        startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+
+    fileChooser = std::make_unique<juce::FileChooser>("Add Existing Preset Folder", startDir, "*");
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                             [safeThis](const juce::FileChooser& fc) {
+                                 if (safeThis == nullptr)
+                                     return;
+                                 auto folder = fc.getResult();
+                                 if (!folder.isDirectory())
+                                     return;
+
+                                 const bool hasSerum2Files = !folder.findChildFiles(juce::File::findFiles, true, "*.SerumPreset").isEmpty();
+                                 const juce::String synth = (hasSerum2Files || folder.getFullPathName().containsIgnoreCase("Serum 2"))
+                                                                ? "serum2"
+                                                                : "serum1";
+                                 safeThis->addOrUpdateLibrary(folder.getFileName(), synth, folder.getFullPathName(), true);
+                                 safeThis->saveConfigAsync();
+                             });
+}
+
+void SerumFinderAudioProcessorEditor::createNewFolderInteractive()
+{
+    auto startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("Xfer");
+    if (!startDir.isDirectory())
+        startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+
+    fileChooser = std::make_unique<juce::FileChooser>("Choose Parent Folder for New Preset Library", startDir, "*");
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                             [safeThis](const juce::FileChooser& fc) {
+                                 if (safeThis == nullptr)
+                                     return;
+                                 auto parentDir = fc.getResult();
+                                 if (!parentDir.isDirectory())
+                                     return;
+
+                                 auto* aw = new juce::AlertWindow(
+                                     "Create New Preset Folder",
+                                     "Folder will be created inside:\n" + parentDir.getFullPathName(),
+                                     juce::MessageBoxIconType::QuestionIcon);
+                                 aw->addTextEditor("folderName", "Custom Serum Presets", "New folder name:");
+                                 aw->addComboBox("synthType", { "Serum 1 (.fxp)", "Serum 2 (.SerumPreset)" }, "Synth:");
+                                 aw->addButton("Create", 1, juce::KeyPress(juce::KeyPress::returnKey));
+                                 aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+                                 juce::Component::SafePointer<juce::AlertWindow> safeAw(aw);
+                                 aw->enterModalState(
+                                     true,
+                                     juce::ModalCallbackFunction::create([safeThis, safeAw, parentDir](int result) {
+                                         if (result != 1 || safeThis == nullptr || safeAw == nullptr)
+                                             return;
+                                         auto name = safeAw->getTextEditorContents("folderName").trim();
+                                         if (name.isEmpty())
+                                             return;
+                                         auto newDir = parentDir.getChildFile(name);
+                                         if (!newDir.createDirectory())
+                                         {
+                                             safeThis->indexStatsLabel.setText("Failed to create folder: " + newDir.getFullPathName(),
+                                                                               juce::dontSendNotification);
+                                             return;
+                                         }
+                                         const int synthIdx = safeAw->getComboBoxComponent("synthType")->getSelectedItemIndex();
+                                         const juce::String synth = (synthIdx == 1) ? "serum2" : "serum1";
+                                         safeThis->addOrUpdateLibrary(name, synth, newDir.getFullPathName(), true);
+                                         safeThis->saveConfigAsync();
+                                     }),
+                                     true);
+                             });
+}
+
+void SerumFinderAudioProcessorEditor::toggleLibraryEnabled(int row, bool enabled)
+{
+    if (row >= 0 && row < libraries.size())
+    {
+        libraries.getReference(row).enabled = enabled;
+        librariesListBox.repaintRow(row);
+    }
+}
+
+void SerumFinderAudioProcessorEditor::toggleLibrarySynth(int row)
+{
+    if (row >= 0 && row < libraries.size())
+    {
+        auto& item = libraries.getReference(row);
+        item.synth = (item.synth == "serum2") ? "serum1" : "serum2";
+        librariesListBox.updateContent();
+        librariesListBox.repaint();
+    }
+}
+
+void SerumFinderAudioProcessorEditor::removeLibraryAtRow(int row)
+{
+    if (row >= 0 && row < libraries.size())
+    {
+        libraries.remove(row);
+        librariesListBox.updateContent();
+        librariesListBox.repaint();
+    }
+}
+
 void SerumFinderAudioProcessorEditor::loadConfigAsync()
 {
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
@@ -789,32 +1078,43 @@ void SerumFinderAudioProcessorEditor::loadConfigAsync()
         juce::MessageManager::callAsync([safeThis, cfg] {
             if (safeThis == nullptr)
                 return;
+            safeThis->configLoaded = true;
             if (auto* obj = cfg.getDynamicObject())
             {
-                safeThis->s1PluginEdit.setText(obj->getProperty("serum1_plugin_path").toString(), false);
-                safeThis->s2PluginEdit.setText(obj->getProperty("serum2_plugin_path").toString(), false);
+                auto s1p = obj->getProperty("serum1_plugin_path").toString();
+                auto s2p = obj->getProperty("serum2_plugin_path").toString();
+                if (s1p.isNotEmpty())
+                    safeThis->s1PluginEdit.setText(s1p, false);
+                if (s2p.isNotEmpty())
+                    safeThis->s2PluginEdit.setText(s2p, false);
+
                 if (auto* libs = obj->getProperty("preset_libraries").getArray())
                 {
+                    if (!libs->isEmpty())
+                        safeThis->libraries.clear();
                     for (const auto& item : *libs)
                     {
                         if (auto* lib = item.getDynamicObject())
                         {
-                            auto synth = lib->getProperty("synth").toString();
-                            auto path = lib->getProperty("path").toString();
-                            if (synth == "serum1" && safeThis->s1LibEdit.isEmpty())
-                                safeThis->s1LibEdit.setText(path, false);
-                            else if (synth == "serum2" && safeThis->s2LibEdit.isEmpty())
-                                safeThis->s2LibEdit.setText(path, false);
+                            safeThis->addOrUpdateLibrary(
+                                lib->getProperty("name").toString(),
+                                lib->getProperty("synth").toString(),
+                                lib->getProperty("path").toString(),
+                                lib->hasProperty("enabled") ? static_cast<bool>(lib->getProperty("enabled")) : true);
                         }
                     }
+                    safeThis->librariesListBox.updateContent();
+                    safeThis->librariesListBox.repaint();
                 }
             }
+            safeThis->populateLocalDefaults();
         });
     });
 }
 
 void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
 {
+    populateLocalDefaults();
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
     juce::Thread::launch([safeThis] {
         if (safeThis == nullptr)
@@ -838,14 +1138,15 @@ void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
                     {
                         if (auto* lib = item.getDynamicObject())
                         {
-                            auto synth = lib->getProperty("synth").toString();
-                            auto path = lib->getProperty("path").toString();
-                            if (synth == "serum1") safeThis->s1LibEdit.setText(path, false);
-                            if (synth == "serum2") safeThis->s2LibEdit.setText(path, false);
+                            safeThis->addOrUpdateLibrary(
+                                lib->getProperty("name").toString(),
+                                lib->getProperty("synth").toString(),
+                                lib->getProperty("path").toString(),
+                                true);
                         }
                     }
                 }
-                safeThis->indexStatsLabel.setText("Auto-detected local paths. Click Save Paths.", juce::dontSendNotification);
+                safeThis->indexStatsLabel.setText("Auto-detected paths. Click Save Paths.", juce::dontSendNotification);
             }
         });
     });
@@ -858,23 +1159,16 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
     root->setProperty("serum2_plugin_path", s2PluginEdit.getText().trim());
 
     juce::Array<juce::var> libs;
-    if (s1LibEdit.getText().trim().isNotEmpty())
+    for (const auto& entry : libraries)
     {
-        auto* l1 = new juce::DynamicObject();
-        l1->setProperty("name", "Serum 1 Presets");
-        l1->setProperty("synth", "serum1");
-        l1->setProperty("path", s1LibEdit.getText().trim());
-        l1->setProperty("enabled", true);
-        libs.add(juce::var(l1));
-    }
-    if (s2LibEdit.getText().trim().isNotEmpty())
-    {
-        auto* l2 = new juce::DynamicObject();
-        l2->setProperty("name", "Serum 2 Presets");
-        l2->setProperty("synth", "serum2");
-        l2->setProperty("path", s2LibEdit.getText().trim());
-        l2->setProperty("enabled", true);
-        libs.add(juce::var(l2));
+        if (entry.path.trim().isEmpty())
+            continue;
+        auto* l = new juce::DynamicObject();
+        l->setProperty("name", entry.name);
+        l->setProperty("synth", entry.synth);
+        l->setProperty("path", entry.path.trim());
+        l->setProperty("enabled", entry.enabled);
+        libs.add(juce::var(l));
     }
     root->setProperty("preset_libraries", libs);
 
@@ -883,6 +1177,7 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
     juce::Thread::launch([safeThis, payload] {
         if (safeThis == nullptr)
             return;
+        safeThis->backend.ensureBackendStarted();
         juce::String err;
         bool ok = safeThis->backend.saveConfig(payload, err);
         juce::MessageManager::callAsync([safeThis, ok, err] {
@@ -896,13 +1191,33 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
 
 void SerumFinderAudioProcessorEditor::startIndexingAsync()
 {
-    saveConfigAsync();
+    auto* root = new juce::DynamicObject();
+    root->setProperty("serum1_plugin_path", s1PluginEdit.getText().trim());
+    root->setProperty("serum2_plugin_path", s2PluginEdit.getText().trim());
+
+    juce::Array<juce::var> libs;
+    for (const auto& entry : libraries)
+    {
+        if (entry.path.trim().isEmpty())
+            continue;
+        auto* l = new juce::DynamicObject();
+        l->setProperty("name", entry.name);
+        l->setProperty("synth", entry.synth);
+        l->setProperty("path", entry.path.trim());
+        l->setProperty("enabled", entry.enabled);
+        libs.add(juce::var(l));
+    }
+    root->setProperty("preset_libraries", libs);
+    juce::var payload(root);
+
     isIndexing = true;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis] {
+    juce::Thread::launch([safeThis, payload] {
         if (safeThis == nullptr)
             return;
+        safeThis->backend.ensureBackendStarted();
         juce::String err;
+        safeThis->backend.saveConfig(payload, err);
         safeThis->backend.startIndexing(false, err);
         juce::MessageManager::callAsync([safeThis] {
             if (safeThis != nullptr)

@@ -35,7 +35,17 @@ public:
     void dragMatchAtRow(int row);
 
 private:
+    struct LibraryEntry
+    {
+        juce::String name;
+        juce::String synth { "serum1" };
+        juce::String path;
+        bool enabled { true };
+    };
+
     class ResultRowComponent;
+    class LibrariesListModel;
+    class LibraryRowComponent;
 
     enum class ActiveTab
     {
@@ -49,6 +59,13 @@ private:
     void loadSampleFile(const juce::File& file, bool autoSearch);
     void clearLoadedSample();
     void runSearchForFile(const juce::File& file);
+    void populateLocalDefaults();
+    void addOrUpdateLibrary(const juce::String& name, const juce::String& synth, const juce::String& path, bool enabled);
+    void addExistingFolderInteractive();
+    void createNewFolderInteractive();
+    void toggleLibraryEnabled(int row, bool enabled);
+    void toggleLibrarySynth(int row);
+    void removeLibraryAtRow(int row);
     void loadConfigAsync();
     void autoDetectPathsAsync();
     void saveConfigAsync();
@@ -66,6 +83,7 @@ private:
     bool isSearching { false };
     bool isIndexing { false };
     bool isDraggingOut { false };
+    bool configLoaded { false };
     int tickCounter { 0 };
     juce::AudioFormatManager queryFormatManager;
     juce::File loadedSampleFile;
@@ -102,16 +120,15 @@ private:
     juce::TextEditor s2PluginEdit;
     juce::TextButton s2PluginBrowse { "..." };
 
-    juce::Label s1LibLbl { {}, "Serum 1 Presets Folder:" };
-    juce::TextEditor s1LibEdit;
-    juce::TextButton s1LibBrowse { "..." };
-
-    juce::Label s2LibLbl { {}, "Serum 2 Presets Folder:" };
-    juce::TextEditor s2LibEdit;
-    juce::TextButton s2LibBrowse { "..." };
-
-    juce::TextButton detectPathsBtn { "Auto-Detect Paths" };
+    juce::Label libsHeaderLbl { {}, "Preset Folders:" };
+    juce::TextButton addLibBtn { "+ Add Folder..." };
+    juce::TextButton createLibBtn { "+ Create Folder..." };
+    juce::TextButton detectPathsBtn { "Auto-Detect" };
     juce::TextButton saveConfigBtn { "Save Paths" };
+    juce::Array<LibraryEntry> libraries;
+    std::unique_ptr<LibrariesListModel> librariesModel;
+    juce::ListBox librariesListBox;
+
     juce::TextButton startIndexBtn { "Start / Resume Indexing" };
     juce::TextButton stopIndexBtn { "Stop" };
 
