@@ -10,3 +10,6 @@ test_out.wav
 test_init.wav
 *.wav
 !assets/*.wav
+plugin/build/
+plugin/_deps/
+plugin/CMakeUserPresets.json

@@ -1,0 +1,237 @@
+#include "BackendClient.h"
+
+BackendClient::BackendClient() = default;
+
+BackendDiscovery BackendClient::loadDiscovery() const
+{
+    BackendDiscovery info;
+    auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+    auto discoveryFile = appData.getChildFile("SerumFinder").getChildFile("backend.json");
+
+    if (discoveryFile.existsAsFile())
+    {
+        auto parsed = juce::JSON::parse(discoveryFile);
+        if (auto* obj = parsed.getDynamicObject())
+        {
+            auto host = obj->getProperty("host").toString();
+            int port = static_cast<int>(obj->getProperty("port"));
+            if (host.isNotEmpty() && port > 0)
+                info.baseUrl = "http://" + host + ":" + juce::String(port);
+            info.projectRoot = obj->getProperty("project_root").toString();
+            info.pythonExe = obj->getProperty("python_exe").toString();
+            info.pythonwExe = obj->getProperty("pythonw_exe").toString();
+            info.serverScript = obj->getProperty("server_script").toString();
+        }
+    }
+    return info;
+}
+
+juce::String BackendClient::getBaseUrl() const
+{
+    return loadDiscovery().baseUrl;
+}
+
+bool BackendClient::httpGetJson(const juce::String& endpoint, juce::var& outJson, int timeoutMs) const
+{
+    juce::URL url(getBaseUrl() + endpoint);
+    auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
+                       .withHttpRequestCmd("GET")
+                       .withConnectionTimeoutMs(timeoutMs);
+
+    if (auto stream = url.createInputStream(options))
+    {
+        auto text = stream->readEntireStreamAsString();
+        outJson = juce::JSON::parse(text);
+        return !outJson.isVoid();
+    }
+    return false;
+}
+
+bool BackendClient::httpPostJson(const juce::String& endpoint, const juce::var& body, juce::var& outJson, int timeoutMs) const
+{
+    auto jsonText = juce::JSON::toString(body, true);
+    juce::URL url = juce::URL(getBaseUrl() + endpoint).withPOSTData(jsonText);
+    auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                       .withExtraHeaders("Content-Type: application/json\r\n")
+                       .withHttpRequestCmd("POST")
+                       .withConnectionTimeoutMs(timeoutMs);
+
+    if (auto stream = url.createInputStream(options))
+    {
+        auto text = stream->readEntireStreamAsString();
+        outJson = juce::JSON::parse(text);
+        return !outJson.isVoid();
+    }
+    return false;
+}
+
+bool BackendClient::checkHealth(juce::var& outJson) const
+{
+    return httpGetJson("/health", outJson, 1500);
+}
+
+bool BackendClient::ensureBackendStarted()
+{
+    juce::var health;
+    if (checkHealth(health))
+        return true;
+
+    auto disc = loadDiscovery();
+    juce::String exe = disc.pythonwExe.isNotEmpty() ? disc.pythonwExe : disc.pythonExe;
+    if (exe.isEmpty() || disc.serverScript.isEmpty())
+        return false;
+
+    if (!juce::File(exe).existsAsFile() || !juce::File(disc.serverScript).existsAsFile())
+        return false;
+
+    spawnedProcess = std::make_unique<juce::ChildProcess>();
+    juce::StringArray args;
+    args.add(exe);
+    args.add(disc.serverScript);
+
+    if (!spawnedProcess->start(args))
+        return false;
+
+    for (int i = 0; i < 20; ++i)
+    {
+        juce::Thread::sleep(250);
+        if (checkHealth(health))
+            return true;
+    }
+    return false;
+}
+
+bool BackendClient::getConfig(juce::var& outJson) const
+{
+    return httpGetJson("/config", outJson, 3000);
+}
+
+bool BackendClient::detectPaths(juce::var& outJson) const
+{
+    return httpGetJson("/detect-paths", outJson, 3000);
+}
+
+bool BackendClient::saveConfig(const juce::var& configJson, juce::String& outError) const
+{
+    juce::var resp;
+    if (!httpPostJson("/config", configJson, resp, 5000))
+    {
+        outError = "Failed to reach backend /config endpoint.";
+        return false;
+    }
+    return true;
+}
+
+bool BackendClient::searchAudioFile(const juce::File& audioFile,
+                                    int topK,
+                                    const juce::String& synthFilter,
+                                    juce::Array<SearchMatch>& outMatches,
+                                    int& outIndexedTotal,
+                                    juce::String& outError) const
+{
+    outMatches.clear();
+    outIndexedTotal = 0;
+
+    if (!audioFile.existsAsFile())
+    {
+        outError = "Audio file does not exist.";
+        return false;
+    }
+
+    auto ext = audioFile.getFileExtension().toLowerCase();
+    juce::String mime = "application/octet-stream";
+    if (ext == ".wav")
+        mime = "audio/wav";
+    else if (ext == ".mp3")
+        mime = "audio/mpeg";
+    else if (ext == ".flac")
+        mime = "audio/flac";
+    else if (ext == ".ogg")
+        mime = "audio/ogg";
+
+    juce::URL url = juce::URL(getBaseUrl() + "/search")
+                        .withFileToUpload("file", audioFile, mime)
+                        .withParameter("top_k", juce::String(topK))
+                        .withParameter("synth", synthFilter);
+
+    auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                       .withHttpRequestCmd("POST")
+                       .withConnectionTimeoutMs(60000);
+
+    auto stream = url.createInputStream(options);
+    if (stream == nullptr)
+    {
+        outError = "Backend search request failed (check if server is running).";
+        return false;
+    }
+
+    auto text = stream->readEntireStreamAsString();
+    auto parsed = juce::JSON::parse(text);
+    auto* root = parsed.getDynamicObject();
+    if (root == nullptr)
+    {
+        outError = "Invalid JSON response from backend /search.";
+        return false;
+    }
+
+    outIndexedTotal = static_cast<int>(root->getProperty("indexed_total"));
+    auto resultsVar = root->getProperty("results");
+    if (auto* arr = resultsVar.getArray())
+    {
+        for (const auto& item : *arr)
+        {
+            if (auto* obj = item.getDynamicObject())
+            {
+                SearchMatch m;
+                m.rank = static_cast<int>(obj->getProperty("rank"));
+                m.presetName = obj->getProperty("preset_name").toString();
+                m.synth = obj->getProperty("synth").toString();
+                m.libraryName = obj->getProperty("library_name").toString();
+                m.extension = obj->getProperty("extension").toString();
+                m.scorePct = static_cast<double>(obj->getProperty("score_pct"));
+                m.cosine = static_cast<double>(obj->getProperty("cosine"));
+                m.presetPath = obj->getProperty("preset_path").toString();
+                m.previewWavPath = obj->getProperty("preview_wav_path").toString();
+                outMatches.add(m);
+            }
+        }
+    }
+    return true;
+}
+
+bool BackendClient::startIndexing(bool retryFailed, juce::String& outError) const
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("retry_failed", retryFailed);
+    juce::var resp;
+    if (!httpPostJson("/index/start", juce::var(obj), resp, 5000))
+    {
+        outError = "Failed to start indexing on backend.";
+        return false;
+    }
+    return true;
+}
+
+bool BackendClient::stopIndexing(juce::String& outError) const
+{
+    juce::var resp;
+    if (!httpPostJson("/index/stop", juce::var(new juce::DynamicObject()), resp, 5000))
+    {
+        outError = "Failed to stop indexing on backend.";
+        return false;
+    }
+    return true;
+}
+
+bool BackendClient::getIndexStatus(juce::var& outJson) const
+{
+    return httpGetJson("/index/status", outJson, 3000);
+}
+
+bool BackendClient::revealFile(const juce::String& path) const
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("path", path);
+    juce::var resp;
+    return httpPostJson("/reveal", juce::var(obj), resp, 3000);
+}
