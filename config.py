@@ -47,15 +47,12 @@ class AppConfig:
     note_velocity: int = 100
     note_duration: float = 2.0
     tail_duration: float = 1.0
-    timbre_notes: list[int] = field(default_factory=lambda: [48, 60, 72])
-    timbre_note_duration: float = 1.2
-    timbre_tail_duration: float = 0.15
-    dry_timbre_render: bool = True
     max_query_duration_sec: float = 20.0
     default_top_k: int = 7
     render_backend: str = "auto"
     render_timeout_sec: int = 20
-    batch_size_per_worker: int = 25
+    batch_size_per_worker: int = 10
+    render_workers: int = 0  # 0 = auto (half the CPU threads, max 8)
     clap_model: str = "laion/clap-htsat-unfused"
     backend_host: str = "127.0.0.1"
     backend_port: int = 8765
@@ -69,6 +66,11 @@ class AppConfig:
             return self.serum2_plugin_path
         return Path("C:/Program Files/Common Files/VST3/Xfer/Serum.vst3")
 
+    def effective_render_workers(self) -> int:
+        if self.render_workers > 0:
+            return self.render_workers
+        return max(1, min(8, (os.cpu_count() or 2) // 2))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "serum1_plugin_path": str(self.serum1_plugin_path) if self.serum1_plugin_path else "",
@@ -81,14 +83,11 @@ class AppConfig:
             "note_velocity": self.note_velocity,
             "note_duration": self.note_duration,
             "tail_duration": self.tail_duration,
-            "timbre_notes": list(self.timbre_notes),
-            "timbre_note_duration": self.timbre_note_duration,
-            "timbre_tail_duration": self.timbre_tail_duration,
-            "dry_timbre_render": self.dry_timbre_render,
             "max_query_duration_sec": self.max_query_duration_sec,
             "default_top_k": self.default_top_k,
             "render_timeout_sec": self.render_timeout_sec,
             "batch_size_per_worker": self.batch_size_per_worker,
+            "render_workers": self.render_workers,
             "clap_model": self.clap_model,
             "backend_host": self.backend_host,
             "backend_port": self.backend_port,
@@ -237,14 +236,6 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
             cfg.note_duration = float(raw["note_duration"])
         if "tail_duration" in raw:
             cfg.tail_duration = float(raw["tail_duration"])
-        if isinstance(raw.get("timbre_notes"), list) and raw["timbre_notes"]:
-            cfg.timbre_notes = [int(n) for n in raw["timbre_notes"]]
-        if "timbre_note_duration" in raw:
-            cfg.timbre_note_duration = float(raw["timbre_note_duration"])
-        if "timbre_tail_duration" in raw:
-            cfg.timbre_tail_duration = float(raw["timbre_tail_duration"])
-        if "dry_timbre_render" in raw:
-            cfg.dry_timbre_render = bool(raw["dry_timbre_render"])
         if "max_query_duration_sec" in raw:
             cfg.max_query_duration_sec = float(raw["max_query_duration_sec"])
         if "default_top_k" in raw:
@@ -253,6 +244,8 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
             cfg.render_timeout_sec = int(raw["render_timeout_sec"])
         if "batch_size_per_worker" in raw:
             cfg.batch_size_per_worker = int(raw["batch_size_per_worker"])
+        if "render_workers" in raw:
+            cfg.render_workers = int(raw["render_workers"])
         if raw.get("clap_model"):
             cfg.clap_model = str(raw["clap_model"])
         if raw.get("backend_host"):

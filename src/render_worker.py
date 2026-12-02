@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
+
 from src.renderer import BatchHostSession
 
 
@@ -20,11 +22,8 @@ def main() -> int:
     synth_kind = job["synth"]
     plugin_path = Path(job["plugin_path"])
     items = job["items"]
-    anchor_dir = Path(job["anchor_dir"]) if job.get("anchor_dir") else None
-    timbre_notes = [int(n) for n in job.get("timbre_notes", [48, 60, 72])]
-    timbre_note_duration = float(job.get("timbre_note_duration", 1.2))
-    timbre_tail_duration = float(job.get("timbre_tail_duration", 0.15))
-    dry_timbre_render = bool(job.get("dry_timbre_render", True))
+    anchor_dir = Path(job["anchor_dir"])
+    anchor_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         session = BatchHostSession(
@@ -45,15 +44,9 @@ def main() -> int:
         preset_path = Path(item["preset_path"])
         output_wav = Path(item["output_wav"])
         try:
-            _, anchor_paths = session.render_preset(
-                preset_path,
-                output_wav,
-                dry_anchor_dir=anchor_dir,
-                timbre_notes=timbre_notes,
-                timbre_note_duration=timbre_note_duration,
-                timbre_tail_duration=timbre_tail_duration,
-                dry_timbre_render=dry_timbre_render,
-            )
+            _, feats, notes = session.render_preset(preset_path, output_wav)
+            feat_path = anchor_dir / f"{item['id']}.npy"
+            np.save(str(feat_path), feats.astype(np.float16))
             print(
                 json.dumps(
                     {
@@ -61,7 +54,8 @@ def main() -> int:
                         "id": item["id"],
                         "status": "rendered",
                         "preview_wav": str(output_wav),
-                        "anchor_wavs": [str(p) for p in anchor_paths],
+                        "features_path": str(feat_path),
+                        "anchor_notes": notes,
                     }
                 ),
                 flush=True,
