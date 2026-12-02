@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,25 @@ import numpy as np
 
 from config import AppConfig, load_config
 from src.embedder import ClapEmbedder
+
+_ARP_PATTERN = re.compile(
+    r"(?:^|[\s_\-/\\(\[])(arp|arps|arpeggio|arpeggiator|seq|sequence|sequences)(?:$|[\s_\-/\\)\].])",
+    re.IGNORECASE,
+)
+
+
+def is_arp_preset(item: dict[str, Any]) -> bool:
+    """Return True if a preset appears to be an arpeggiator/sequencer patch."""
+    if item.get("is_arp"):
+        return True
+    name = str(item.get("preset_name", ""))
+    path_str = str(item.get("preset_path", ""))
+    if _ARP_PATTERN.search(name):
+        return True
+    for part in Path(path_str).parts:
+        if _ARP_PATTERN.search(part):
+            return True
+    return False
 
 
 class PresetSearchEngine:
@@ -53,7 +73,6 @@ class PresetSearchEngine:
             presets = list(raw_meta.get("presets", []))
             a2p = np.asarray(raw_meta.get("anchor_to_preset", []), dtype=np.int64)
         else:
-            # Backwards compatibility with legacy list metadata.json
             presets = list(raw_meta)
             a2p = np.arange(len(presets), dtype=np.int64)
 
@@ -74,6 +93,7 @@ class PresetSearchEngine:
         query_audio: Path,
         top_k: int | None = None,
         synth_filter: str = "all",
+        exclude_arps: bool = True,
     ) -> list[dict[str, Any]]:
         """Find Top-K sonically similar Serum presets for a reference audio file."""
         self.reload_if_needed()
@@ -92,11 +112,14 @@ class PresetSearchEngine:
         np.maximum.at(preset_scores, self._anchor_to_preset, anchor_scores)
 
         norm_filter = (synth_filter or "all").lower()
-        valid_indices = [
-            i
-            for i, item in enumerate(self._presets)
-            if not (norm_filter in ("serum1", "serum2") and item.get("synth") != norm_filter)
-        ]
+        valid_indices: list[int] = []
+        for i, item in enumerate(self._presets):
+            if norm_filter in ("serum1", "serum2") and item.get("synth") != norm_filter:
+                continue
+            if exclude_arps and is_arp_preset(item):
+                continue
+            valid_indices.append(i)
+
         if not valid_indices:
             return []
 

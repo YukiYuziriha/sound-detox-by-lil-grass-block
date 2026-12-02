@@ -58,11 +58,11 @@ public:
     explicit ResultRowComponent(SerumFinderAudioProcessorEditor& ownerRef)
         : owner(ownerRef), dragHandle(ownerRef, rowIndex)
     {
-        addAndMakeVisible(playBtn);
+        addAndMakeVisible(playPauseBtn);
         addAndMakeVisible(folderBtn);
         addAndMakeVisible(dragHandle);
 
-        playBtn.onClick = [this] { owner.playMatchAtRow(rowIndex); };
+        playPauseBtn.onClick = [this] { owner.playMatchAtRow(rowIndex); };
         folderBtn.onClick = [this] { owner.revealMatchAtRow(rowIndex); };
     }
 
@@ -71,6 +71,7 @@ public:
         rowIndex = row;
         currentMatch = match;
         isSelected = selected;
+        playPauseBtn.setPlaying(owner.isPathCurrentlyPlaying(match.previewWavPath));
         repaint();
     }
 
@@ -137,7 +138,7 @@ public:
         area.removeFromRight(72); // space for score text + bar
         dragHandle.setBounds(area.removeFromRight(60).reduced(2, 0));
         folderBtn.setBounds(area.removeFromRight(56).reduced(2, 0));
-        playBtn.setBounds(area.removeFromRight(52).reduced(2, 0));
+        playPauseBtn.setBounds(area.removeFromRight(42).reduced(2, 0));
     }
 
     void mouseDrag(const juce::MouseEvent& e) override
@@ -152,7 +153,7 @@ private:
     bool isSelected { false };
     SearchMatch currentMatch;
 
-    juce::TextButton playBtn { "Play" };
+    PlayPauseButton playPauseBtn;
     juce::TextButton folderBtn { "Folder" };
     DragHandleComponent dragHandle;
 };
@@ -278,17 +279,12 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(browseAudioBtn);
 
-    playInputBtn.onClick = [this] {
+    inputPlayPauseBtn.onClick = [this] {
         if (loadedSampleFile.existsAsFile())
-        {
-            if (!audioProcessor.playPreviewFile(loadedSampleFile))
-                queryInfoLabel.setText("Cannot play input file: " + loadedSampleFile.getFileName(), juce::dontSendNotification);
-            else
-                queryInfoLabel.setText("Playing loaded sample: " + loadedSampleFile.getFileName(), juce::dontSendNotification);
-        }
+            togglePlayFile(loadedSampleFile, "loaded sample: " + loadedSampleFile.getFileName());
     };
-    playInputBtn.setEnabled(false);
-    addAndMakeVisible(playInputBtn);
+    inputPlayPauseBtn.setEnabled(false);
+    addChildComponent(inputPlayPauseBtn);
 
     clearInputBtn.onClick = [this] { clearLoadedSample(); };
     clearInputBtn.setEnabled(false);
@@ -300,14 +296,19 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(captureTrackBtn);
 
-    stopPreviewBtn.onClick = [this] { audioProcessor.stopPreview(); };
-    addAndMakeVisible(stopPreviewBtn);
-
     synthFilterBox.addItem("All Synths", 1);
     synthFilterBox.addItem("Serum 1", 2);
     synthFilterBox.addItem("Serum 2", 3);
     synthFilterBox.setSelectedId(1, juce::dontSendNotification);
     addAndMakeVisible(synthFilterBox);
+
+    excludeArpsToggle.setToggleState(true, juce::dontSendNotification);
+    excludeArpsToggle.setColour(juce::ToggleButton::textColourId, kTextMain);
+    excludeArpsToggle.onClick = [this] {
+        if (loadedSampleFile.existsAsFile() && loadedSampleValid && !isSearching)
+            runSearchForFile(loadedSampleFile);
+    };
+    addAndMakeVisible(excludeArpsToggle);
 
     topKLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(topKLabel);
@@ -419,10 +420,11 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         g.setColour(borderCol);
         g.drawRoundedRectangle(dropZone, 8.0f, (isDragOver || loadedSampleFile.existsAsFile()) ? 1.8f : 1.0f);
 
-        auto topInfo = dropZone.reduced(14.0f, 8.0f).withTrimmedBottom(42.0f);
+        auto topInfo = dropZone.reduced(14.0f, 8.0f).withTrimmedBottom(40.0f);
         if (loadedSampleFile.existsAsFile())
         {
-            auto titleRect = topInfo.removeFromTop(22.0f).toNearestInt();
+            topInfo.removeFromLeft(46.0f); // space for inputPlayPauseBtn left of waveform
+            auto titleRect = topInfo.removeFromTop(20.0f).toNearestInt();
             g.setColour(loadedSampleValid ? kAccentGreen : juce::Colour(0xfffbbf24));
             g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
             juce::String durText = loadedSampleDurationSec > 0.0
@@ -475,22 +477,25 @@ void SerumFinderAudioProcessorEditor::resized()
     if (activeTab == ActiveTab::Search)
     {
         auto dropBox = content.removeFromTop(104);
+        auto dropTop = dropBox.reduced(14, 8).withTrimmedBottom(40);
+        inputPlayPauseBtn.setBounds(dropTop.removeFromLeft(38).withSizeKeepingCentre(36, 36));
+
         auto dropButtons = dropBox.removeFromBottom(38).reduced(14, 4);
         browseAudioBtn.setBounds(dropButtons.removeFromLeft(140).reduced(2, 0));
-        playInputBtn.setBounds(dropButtons.removeFromLeft(90).reduced(2, 0));
         clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
         if (audioProcessor.supportsTrackCapture())
             captureTrackBtn.setBounds(dropButtons.removeFromLeft(145).reduced(2, 0));
-        stopPreviewBtn.setBounds(dropButtons.removeFromRight(110).reduced(2, 0));
 
         content.removeFromTop(8);
         auto filterRow = content.removeFromTop(28);
-        synthFilterBox.setBounds(filterRow.removeFromLeft(118));
+        synthFilterBox.setBounds(filterRow.removeFromLeft(108));
         filterRow.removeFromLeft(8);
-        topKLabel.setBounds(filterRow.removeFromLeft(46));
-        topKSlider.setBounds(filterRow.removeFromLeft(130));
+        excludeArpsToggle.setBounds(filterRow.removeFromLeft(90));
+        filterRow.removeFromLeft(6);
+        topKLabel.setBounds(filterRow.removeFromLeft(44));
+        topKSlider.setBounds(filterRow.removeFromLeft(112));
         filterRow.removeFromLeft(8);
-        searchNowBtn.setBounds(filterRow.removeFromLeft(92));
+        searchNowBtn.setBounds(filterRow.removeFromLeft(84));
         queryInfoLabel.setBounds(filterRow.reduced(8, 0));
 
         content.removeFromTop(8);
@@ -539,11 +544,12 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     const bool isSearch = (tab == ActiveTab::Search);
 
     juce::Component* searchComps[] = {
-        &browseAudioBtn, &playInputBtn, &clearInputBtn, &stopPreviewBtn,
-        &synthFilterBox, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox
+        &browseAudioBtn, &clearInputBtn,
+        &synthFilterBox, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
+    inputPlayPauseBtn.setVisible(isSearch && loadedSampleFile.existsAsFile());
     captureTrackBtn.setVisible(isSearch && audioProcessor.supportsTrackCapture());
 
     juce::Component* settingsComps[] = {
@@ -627,17 +633,49 @@ void SerumFinderAudioProcessorEditor::listBoxItemDoubleClicked(int row, const ju
     playMatchAtRow(row);
 }
 
+bool SerumFinderAudioProcessorEditor::isPathCurrentlyPlaying(const juce::String& path) const
+{
+    return path.isNotEmpty() && audioProcessor.isPreviewPlaying() && currentlyPlayingPath == path;
+}
+
+void SerumFinderAudioProcessorEditor::updatePlaybackIcons()
+{
+    inputPlayPauseBtn.setPlaying(isPathCurrentlyPlaying(loadedSampleFile.getFullPathName()));
+    resultsListBox.updateContent();
+    resultsListBox.repaint();
+}
+
+void SerumFinderAudioProcessorEditor::togglePlayFile(const juce::File& file, const juce::String& displayLabel)
+{
+    auto full = file.getFullPathName();
+    if (isPathCurrentlyPlaying(full))
+    {
+        audioProcessor.stopPreview();
+        currentlyPlayingPath.clear();
+        queryInfoLabel.setText("Paused: " + displayLabel, juce::dontSendNotification);
+        updatePlaybackIcons();
+        return;
+    }
+
+    if (!audioProcessor.playPreviewFile(file))
+    {
+        currentlyPlayingPath.clear();
+        queryInfoLabel.setText("Audio file missing or unreadable: " + full, juce::dontSendNotification);
+        updatePlaybackIcons();
+        return;
+    }
+
+    currentlyPlayingPath = full;
+    queryInfoLabel.setText("Playing " + displayLabel, juce::dontSendNotification);
+    updatePlaybackIcons();
+}
+
 void SerumFinderAudioProcessorEditor::playMatchAtRow(int row)
 {
     if (row < 0 || row >= matches.size())
         return;
     const auto& m = matches.getReference(row);
-    juce::File wav(m.previewWavPath);
-    if (!audioProcessor.playPreviewFile(wav))
-        queryInfoLabel.setText("Preview WAV missing: " + m.previewWavPath, juce::dontSendNotification);
-    else
-        queryInfoLabel.setText("Playing preview: " + m.presetName + " (" + juce::String(m.scorePct, 1) + "%)",
-                               juce::dontSendNotification);
+    togglePlayFile(juce::File(m.previewWavPath), m.presetName + " (" + juce::String(m.scorePct, 1) + "%)");
 }
 
 void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)
@@ -694,6 +732,12 @@ void SerumFinderAudioProcessorEditor::timerCallback()
         captureTrackBtn.setButtonText("Capture Track (3s)");
     }
 
+    if (currentlyPlayingPath.isNotEmpty() && !audioProcessor.isPreviewPlaying())
+    {
+        currentlyPlayingPath.clear();
+        updatePlaybackIcons();
+    }
+
     if (isIndexing && (tickCounter % 3 == 0))
         pollIndexStatusAsync();
     else if (tickCounter % 25 == 0)
@@ -743,6 +787,7 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
 void SerumFinderAudioProcessorEditor::clearLoadedSample()
 {
     audioProcessor.stopPreview();
+    currentlyPlayingPath.clear();
     loadedSampleFile = juce::File();
     loadedSampleDurationSec = 0.0;
     loadedSampleValid = false;
@@ -750,7 +795,9 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     matches.clear();
     resultsListBox.updateContent();
     resultsListBox.repaint();
-    playInputBtn.setEnabled(false);
+    inputPlayPauseBtn.setPlaying(false);
+    inputPlayPauseBtn.setEnabled(false);
+    inputPlayPauseBtn.setVisible(false);
     clearInputBtn.setEnabled(false);
     searchNowBtn.setEnabled(false);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
@@ -796,7 +843,9 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     }
 
     clearInputBtn.setEnabled(true);
-    playInputBtn.setEnabled(true);
+    inputPlayPauseBtn.setEnabled(true);
+    inputPlayPauseBtn.setVisible(activeTab == ActiveTab::Search);
+    inputPlayPauseBtn.setPlaying(isPathCurrentlyPlaying(file.getFullPathName()));
     searchNowBtn.setEnabled(loadedSampleValid);
     repaint();
 
@@ -833,11 +882,12 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     const int topK = juce::roundToInt(topKSlider.getValue());
     const int filterId = synthFilterBox.getSelectedId();
     const juce::String synthFilter = (filterId == 2) ? "serum1" : (filterId == 3 ? "serum2" : "all");
+    const bool excludeArps = excludeArpsToggle.getToggleState();
 
     queryInfoLabel.setText("Analyzing dry timbre & searching: " + file.getFileName() + "...", juce::dontSendNotification);
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, file, topK, synthFilter] {
+    juce::Thread::launch([safeThis, file, topK, synthFilter, excludeArps] {
         if (safeThis == nullptr)
             return;
 
@@ -845,7 +895,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
         juce::String err;
-        bool ok = safeThis->backend.searchAudioFile(file, topK, synthFilter, results, indexedTotal, err);
+        bool ok = safeThis->backend.searchAudioFile(file, topK, synthFilter, excludeArps, results, indexedTotal, err);
 
         juce::MessageManager::callAsync([safeThis, ok, results, indexedTotal, err, file] {
             if (safeThis == nullptr)

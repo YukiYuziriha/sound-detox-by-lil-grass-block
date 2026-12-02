@@ -129,6 +129,7 @@ class SearchPathRequest(BaseModel):
     path: str
     top_k: int = 7
     synth: str = "all"
+    exclude_arps: bool = True
 
 
 class IndexStartRequest(BaseModel):
@@ -200,7 +201,12 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
     if not target.is_file():
         raise HTTPException(status_code=404, detail=f"Audio file not found: {target}")
     try:
-        results = _search_engine.search(query_audio=target, top_k=req.top_k, synth_filter=req.synth)
+        results = _search_engine.search(
+            query_audio=target,
+            top_k=req.top_k,
+            synth_filter=req.synth,
+            exclude_arps=req.exclude_arps,
+        )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
     except AudioTooLongError as exc:
@@ -212,6 +218,7 @@ async def search_presets(
     file: UploadFile = File(...),
     top_k: int = Form(7),
     synth: str = Form("all"),
+    exclude_arps: bool = Form(True),
 ) -> dict[str, Any]:
     suffix = Path(file.filename or "query.wav").suffix or ".wav"
     data = await file.read()
@@ -223,7 +230,12 @@ async def search_presets(
         tmp_path = Path(tf.name)
 
     try:
-        results = _search_engine.search(query_audio=tmp_path, top_k=top_k, synth_filter=synth)
+        results = _search_engine.search(
+            query_audio=tmp_path,
+            top_k=top_k,
+            synth_filter=synth,
+            exclude_arps=exclude_arps,
+        )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
     except AudioTooLongError as exc:

@@ -80,16 +80,26 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
 
     // 2. Mix preview playback non-blockingly into stereo output
     const juce::ScopedTryLock tryLock(previewLock);
-    if (tryLock.isLocked() && transportSource.isPlaying() && numChannels >= 2)
+    if (tryLock.isLocked())
     {
-        if (previewMixBuffer.getNumSamples() < numSamples)
-            return;
-        previewMixBuffer.clear();
-        juce::AudioSourceChannelInfo info(&previewMixBuffer, 0, numSamples);
-        transportSource.getNextAudioBlock(info);
+        if (transportSource.isPlaying() && numChannels >= 2)
+        {
+            if (previewMixBuffer.getNumSamples() < numSamples)
+                return;
+            previewMixBuffer.clear();
+            juce::AudioSourceChannelInfo info(&previewMixBuffer, 0, numSamples);
+            transportSource.getNextAudioBlock(info);
 
-        for (int ch = 0; ch < 2; ++ch)
-            buffer.addFrom(ch, 0, previewMixBuffer, ch, 0, numSamples, 0.85f);
+            for (int ch = 0; ch < 2; ++ch)
+                buffer.addFrom(ch, 0, previewMixBuffer, ch, 0, numSamples, 0.85f);
+
+            if (transportSource.hasStreamFinished() || !transportSource.isPlaying())
+                previewPlayingFlag.store(false, std::memory_order_release);
+        }
+        else if (previewPlayingFlag.load(std::memory_order_relaxed))
+        {
+            previewPlayingFlag.store(false, std::memory_order_release);
+        }
     }
 }
 
@@ -156,6 +166,7 @@ bool SerumFinderAudioProcessor::playPreviewFile(const juce::File& wavFile)
     transportSource.setSource(readerSource.get(), 0, nullptr, reader->sampleRate);
     transportSource.setPosition(0.0);
     transportSource.start();
+    previewPlayingFlag.store(true, std::memory_order_release);
     return true;
 }
 
@@ -165,12 +176,12 @@ void SerumFinderAudioProcessor::stopPreview()
     transportSource.stop();
     transportSource.setSource(nullptr);
     readerSource.reset();
+    previewPlayingFlag.store(false, std::memory_order_release);
 }
 
 bool SerumFinderAudioProcessor::isPreviewPlaying() const
 {
-    const juce::ScopedTryLock tryLock(previewLock);
-    return tryLock.isLocked() && transportSource.isPlaying();
+    return previewPlayingFlag.load(std::memory_order_acquire);
 }
 
 juce::AudioProcessorEditor* SerumFinderAudioProcessor::createEditor()

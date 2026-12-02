@@ -125,6 +125,7 @@ bool BackendClient::saveConfig(const juce::var& configJson, juce::String& outErr
 bool BackendClient::searchAudioFile(const juce::File& audioFile,
                                     int topK,
                                     const juce::String& synthFilter,
+                                    bool excludeArps,
                                     juce::Array<SearchMatch>& outMatches,
                                     int& outIndexedTotal,
                                     juce::String& outError) const
@@ -142,6 +143,7 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
     reqObj->setProperty("path", audioFile.getFullPathName());
     reqObj->setProperty("top_k", topK);
     reqObj->setProperty("synth", synthFilter);
+    reqObj->setProperty("exclude_arps", excludeArps);
 
     auto jsonText = juce::JSON::toString(juce::var(reqObj), true);
     juce::URL url = juce::URL(getBaseUrl() + "/search-path").withPOSTData(jsonText);

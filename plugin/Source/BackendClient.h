@@ -42,6 +42,7 @@ public:
     bool searchAudioFile(const juce::File& audioFile,
                          int topK,
                          const juce::String& synthFilter,
+                         bool excludeArps,
                          juce::Array<SearchMatch>& outMatches,
                          int& outIndexedTotal,
                          juce::String& outError) const;
