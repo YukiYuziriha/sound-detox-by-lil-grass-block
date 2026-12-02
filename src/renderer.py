@@ -130,7 +130,6 @@ def postprocess_audio(audio: np.ndarray, sample_rate: int, target_dbfs: float = 
     if peak < 1e-4:
         raise SilentRenderError(f"Rendered audio is silent (peak={peak:.2e}).")
 
-    # Trim trailing silence below -60 dB while preserving at least 0.25s and 0.1s tail margin
     abs_mono = np.max(np.abs(stereo), axis=0)
     active = np.where(abs_mono > 1e-3)[0]
     if active.size > 0:
@@ -141,8 +140,7 @@ def postprocess_audio(audio: np.ndarray, sample_rate: int, target_dbfs: float = 
 
     target_peak = float(10.0 ** (target_dbfs / 20.0))
     scale = target_peak / peak
-    normalized = np.clip(stereo * scale, -1.0, 1.0).astype(np.float32)
-    return normalized
+    return np.clip(stereo * scale, -1.0, 1.0).astype(np.float32)
 
 
 def write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
@@ -152,8 +150,37 @@ def write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
     return path
 
 
+def _strip_serum2_time_fx(tree: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow-copied Serum 2 preset tree with Reverb/Delay/Convolution modules removed."""
+    dry_tree = dict(tree)
+    for rack_key in ("FXRack0", "FXRack1", "FXRack2"):
+        rack = dry_tree.get(rack_key)
+        if not isinstance(rack, dict):
+            continue
+        fx_list = rack.get("FX")
+        if not isinstance(fx_list, list):
+            continue
+        filtered_fx = [
+            mod
+            for mod in fx_list
+            if not (
+                isinstance(mod, dict)
+                and any(
+                    any(tok in str(k).lower() for tok in ("reverb", "delay", "conv"))
+                    for k in mod.keys()
+                )
+            )
+        ]
+        new_rack = dict(rack)
+        new_rack["FX"] = filtered_fx
+        dry_tree[rack_key] = new_rack
+    return dry_tree
+
+
 class BatchHostSession:
     """Keeps a single Serum 1 or Serum 2 host alive across a batch of presets."""
+
+    _SERUM1_TIME_FX_PARAM_NAMES = {"rev enable", "dly enable", "verb wet", "dly_wet"}
 
     def __init__(
         self,
@@ -179,6 +206,7 @@ class BatchHostSession:
         self._synth: Any = None
         self._pb_plugin: Any = None
         self._pb_pd0: bytes = b""
+        self._s1_dry_param_indices: list[int] = []
         self._init_session()
 
     def _init_session(self) -> None:
@@ -197,6 +225,9 @@ class BatchHostSession:
             self._engine = dd.RenderEngine(self.sample_rate, 512)
             self._synth = self._engine.make_plugin_processor("serum1", str(self.plugin_path))
             self._engine.load_graph([(self._synth, [])])
+            for p in self._synth.get_plugin_parameters_description():
+                if str(p.get("name", "")).strip().lower() in self._SERUM1_TIME_FX_PARAM_NAMES:
+                    self._s1_dry_param_indices.append(int(p["index"]))
         elif ext == ".vst3":
             import pedalboard
 
@@ -209,16 +240,88 @@ class BatchHostSession:
         else:
             raise ValueError(f"Unsupported plugin file extension: {self.plugin_path}")
 
-    def render_preset(self, preset_path: Path, output_wav: Path) -> Path:
-        """Load preset_path into the active plugin session and write normalized WAV."""
+    def _render_note_dawdreamer(self, note: int, note_dur: float, tail_dur: float) -> np.ndarray:
+        self._synth.clear_midi()
+        self._synth.add_midi_note(int(note), self.note_velocity, 0.0, float(note_dur))
+        self._engine.render(float(note_dur + tail_dur))
+        return self._synth.get_audio().copy()
+
+    def _render_note_pedalboard(self, note: int, note_dur: float, tail_dur: float) -> np.ndarray:
+        midi_events = [
+            (bytes([0x90, int(note) & 0x7F, self.note_velocity & 0x7F]), 0.0),
+            (bytes([0x80, int(note) & 0x7F, 0]), float(note_dur)),
+        ]
+        return self._pb_plugin(
+            midi_events,
+            duration=float(note_dur + tail_dur),
+            sample_rate=self.sample_rate,
+            num_channels=2,
+            reset=False,
+        )
+
+    def _bypass_serum1_time_fx(self) -> None:
+        if self._mode == "dawdreamer_vst2":
+            for idx in self._s1_dry_param_indices:
+                try:
+                    self._synth.set_parameter(idx, 0.0)
+                except Exception:
+                    pass
+        elif self._mode == "pedalboard_vst3" and self._pb_plugin is not None:
+            for attr in ("rev_enable", "dly_enable", "verb_wet", "dly_wet"):
+                if hasattr(self._pb_plugin, attr):
+                    try:
+                        setattr(self._pb_plugin, attr, 0.0)
+                    except Exception:
+                        pass
+
+    def _load_serum2_blob(self, state_blob: bytes) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+            tf.write(state_blob)
+            tmp_state = tf.name
+        try:
+            self._synth.load_state(tmp_state)
+        finally:
+            if os.path.exists(tmp_state):
+                os.unlink(tmp_state)
+
+    def render_preset(
+        self,
+        preset_path: Path,
+        output_wav: Path,
+        dry_anchor_dir: Path | None = None,
+        timbre_notes: list[int] | None = None,
+        timbre_note_duration: float = 1.2,
+        timbre_tail_duration: float = 0.15,
+        dry_timbre_render: bool = True,
+    ) -> tuple[Path, list[Path]]:
+        """Render wet audition WAV and optional dry multi-octave timbre anchor WAVs."""
         ext = preset_path.suffix.lower()
+        notes = timbre_notes or [48, 60, 72]
+        anchor_paths: list[Path] = []
+        wet_audio: np.ndarray | None = None
+        wet_ok = False
 
         if self._mode == "dawdreamer_vst2":
             self._synth.load_preset(str(preset_path))
-            self._synth.clear_midi()
-            self._synth.add_midi_note(self.note_midi, self.note_velocity, 0.0, self.note_duration)
-            self._engine.render(self.total_duration)
-            raw = self._synth.get_audio().copy()
+            raw_wet = self._render_note_dawdreamer(self.note_midi, self.note_duration, self.tail_duration)
+            try:
+                wet_audio = postprocess_audio(raw_wet, self.sample_rate)
+                write_wav(output_wav, wet_audio, self.sample_rate)
+                wet_ok = True
+            except SilentRenderError:
+                wet_audio = None
+
+            if dry_timbre_render and dry_anchor_dir is not None:
+                self._bypass_serum1_time_fx()
+                for n in notes:
+                    raw_dry = self._render_note_dawdreamer(n, timbre_note_duration, timbre_tail_duration)
+                    try:
+                        proc = postprocess_audio(raw_dry, self.sample_rate)
+                        ap = dry_anchor_dir / f"{output_wav.stem}_n{n}.wav"
+                        write_wav(ap, proc, self.sample_rate)
+                        anchor_paths.append(ap)
+                    except SilentRenderError:
+                        continue
 
         elif self._mode == "pedalboard_vst3":
             fxp_info = parse_fxp(preset_path)
@@ -232,40 +335,68 @@ class BatchHostSession:
                 if os.path.exists(tmp_vp):
                     os.unlink(tmp_vp)
 
-            midi_events = [
-                (bytes([0x90, self.note_midi & 0x7F, self.note_velocity & 0x7F]), 0.0),
-                (bytes([0x80, self.note_midi & 0x7F, 0]), self.note_duration),
-            ]
-            raw = self._pb_plugin(
-                midi_events,
-                duration=self.total_duration,
-                sample_rate=self.sample_rate,
-                num_channels=2,
-                reset=False,
-            )
+            raw_wet = self._render_note_pedalboard(self.note_midi, self.note_duration, self.tail_duration)
+            try:
+                wet_audio = postprocess_audio(raw_wet, self.sample_rate)
+                write_wav(output_wav, wet_audio, self.sample_rate)
+                wet_ok = True
+            except SilentRenderError:
+                wet_audio = None
+
+            if dry_timbre_render and dry_anchor_dir is not None:
+                self._bypass_serum1_time_fx()
+                for n in notes:
+                    raw_dry = self._render_note_pedalboard(n, timbre_note_duration, timbre_tail_duration)
+                    try:
+                        proc = postprocess_audio(raw_dry, self.sample_rate)
+                        ap = dry_anchor_dir / f"{output_wav.stem}_n{n}.wav"
+                        write_wav(ap, proc, self.sample_rate)
+                        anchor_paths.append(ap)
+                    except SilentRenderError:
+                        continue
 
         elif self._mode == "dawdreamer_serum2":
             if ext != ".serumpreset":
                 raise ValueError(f"Serum 2 host expects .SerumPreset, got {preset_path.name}")
             import serum2_preset_loader
 
-            state_blob = serum2_preset_loader.convert_preset_file(str(preset_path))
-            with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
-                tf.write(state_blob)
-                tmp_state = tf.name
+            _, tree = serum2_preset_loader.decode_preset_file(str(preset_path))
+            wet_blob = serum2_preset_loader.convert_preset_tree(tree)
+            self._load_serum2_blob(wet_blob)
+            raw_wet = self._render_note_dawdreamer(self.note_midi, self.note_duration, self.tail_duration)
             try:
-                self._synth.load_state(tmp_state)
-            finally:
-                if os.path.exists(tmp_state):
-                    os.unlink(tmp_state)
+                wet_audio = postprocess_audio(raw_wet, self.sample_rate)
+                write_wav(output_wav, wet_audio, self.sample_rate)
+                wet_ok = True
+            except SilentRenderError:
+                wet_audio = None
 
-            self._synth.clear_midi()
-            self._synth.add_midi_note(self.note_midi, self.note_velocity, 0.0, self.note_duration)
-            self._engine.render(self.total_duration)
-            raw = self._synth.get_audio().copy()
-
+            if dry_timbre_render and dry_anchor_dir is not None:
+                try:
+                    dry_tree = _strip_serum2_time_fx(tree)
+                    dry_blob = serum2_preset_loader.convert_preset_tree(dry_tree)
+                    self._load_serum2_blob(dry_blob)
+                except Exception:
+                    # Fallback: keep wet tree if stripped conversion fails on an edge-case preset
+                    pass
+                for n in notes:
+                    raw_dry = self._render_note_dawdreamer(n, timbre_note_duration, timbre_tail_duration)
+                    try:
+                        proc = postprocess_audio(raw_dry, self.sample_rate)
+                        ap = dry_anchor_dir / f"{output_wav.stem}_n{n}.wav"
+                        write_wav(ap, proc, self.sample_rate)
+                        anchor_paths.append(ap)
+                    except SilentRenderError:
+                        continue
         else:
             raise RuntimeError(f"Unknown host mode: {self._mode}")
 
-        processed = postprocess_audio(raw, self.sample_rate)
-        return write_wav(output_wav, processed, self.sample_rate)
+        if not wet_ok:
+            if anchor_paths:
+                # Preset was silent on default C3 (e.g. keysplit), salvage non-silent octave as preview
+                data, sr = sf.read(str(anchor_paths[0]), dtype="float32")
+                write_wav(output_wav, ensure_stereo(data.T), sr)
+            else:
+                raise SilentRenderError(f"Rendered audio is silent across all octaves for {preset_path.name}")
+
+        return output_wav, anchor_paths

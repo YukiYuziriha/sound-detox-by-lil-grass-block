@@ -21,18 +21,49 @@ bool isSupportedAudioFile(const juce::File& f)
 class SerumFinderAudioProcessorEditor::ResultRowComponent : public juce::Component
 {
 public:
+    class DragHandleComponent : public juce::Component
+    {
+    public:
+        DragHandleComponent(SerumFinderAudioProcessorEditor& ownerRef, int& rowRef)
+            : owner(ownerRef), rowIndexRef(rowRef)
+        {
+            setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto b = getLocalBounds().toFloat().reduced(1.0f);
+            g.setColour(isHovered ? juce::Colour(0xff0284c7) : juce::Colour(0xff303846));
+            g.fillRoundedRectangle(b, 4.0f);
+            g.setColour(juce::Colours::white);
+            g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            g.drawText(":: Drag", getLocalBounds(), juce::Justification::centred);
+        }
+
+        void mouseEnter(const juce::MouseEvent&) override { isHovered = true; repaint(); }
+        void mouseExit(const juce::MouseEvent&) override { isHovered = false; repaint(); }
+
+        void mouseDrag(const juce::MouseEvent& e) override
+        {
+            if (e.getDistanceFromDragStart() > 3)
+                owner.dragMatchAtRow(rowIndexRef);
+        }
+
+    private:
+        SerumFinderAudioProcessorEditor& owner;
+        int& rowIndexRef;
+        bool isHovered { false };
+    };
+
     explicit ResultRowComponent(SerumFinderAudioProcessorEditor& ownerRef)
-        : owner(ownerRef)
+        : owner(ownerRef), dragHandle(ownerRef, rowIndex)
     {
         addAndMakeVisible(playBtn);
         addAndMakeVisible(folderBtn);
-        addAndMakeVisible(dragBtn);
+        addAndMakeVisible(dragHandle);
 
         playBtn.onClick = [this] { owner.playMatchAtRow(rowIndex); };
         folderBtn.onClick = [this] { owner.revealMatchAtRow(rowIndex); };
-        dragBtn.onClick = [this] { owner.dragMatchAtRow(rowIndex); };
-
-        dragBtn.setTooltip("Drag onto Serum / Serum 2 or click to reveal preset");
     }
 
     void update(int row, const SearchMatch& match, bool selected)
@@ -49,7 +80,23 @@ public:
         g.setColour(isSelected ? kRowSelected : kRowBg);
         g.fillRoundedRectangle(bounds.toFloat(), 5.0f);
 
-        auto badgeArea = bounds.removeFromLeft(44).reduced(6, 10);
+        // Rank badge (#1 .. #7 gradation)
+        auto rankArea = bounds.removeFromLeft(34).reduced(4, 10);
+        const int rankNum = currentMatch.rank > 0 ? currentMatch.rank : (rowIndex + 1);
+        juce::Colour rankCol = juce::Colour(0xff475569);
+        if (rankNum == 1)
+            rankCol = juce::Colour(0xff10b981);
+        else if (rankNum == 2)
+            rankCol = juce::Colour(0xff06b6d4);
+        else if (rankNum == 3)
+            rankCol = juce::Colour(0xff3b82f6);
+        g.setColour(rankCol);
+        g.fillRoundedRectangle(rankArea.toFloat(), 4.0f);
+        g.setColour(juce::Colours::white);
+        g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+        g.drawText("#" + juce::String(rankNum), rankArea, juce::Justification::centred);
+
+        auto badgeArea = bounds.removeFromLeft(36).reduced(3, 10);
         bool isS2 = currentMatch.synth == "serum2";
         g.setColour(isS2 ? juce::Colour(0xff7c3aed) : juce::Colour(0xff0284c7));
         g.fillRoundedRectangle(badgeArea.toFloat(), 4.0f);
@@ -57,13 +104,21 @@ public:
         g.setFont(11.5f);
         g.drawText(isS2 ? "S2" : "S1", badgeArea, juce::Justification::centred);
 
-        auto scoreArea = bounds.removeFromRight(62);
-        auto btnReserve = bounds.removeFromRight(170);
+        auto scoreArea = bounds.removeFromRight(68).reduced(4, 6);
+        auto btnReserve = bounds.removeFromRight(180);
         juce::ignoreUnused(btnReserve);
 
-        g.setColour(kAccentGreen);
-        g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
-        g.drawText(juce::String(currentMatch.scorePct, 1) + "%", scoreArea, juce::Justification::centredRight);
+        const float pctFrac = juce::jlimit(0.0f, 1.0f, static_cast<float>(currentMatch.scorePct / 100.0));
+        g.setColour(rankNum == 1 ? kAccentGreen : (rankNum <= 3 ? kAccent : kTextMain));
+        g.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
+        g.drawText(juce::String(currentMatch.scorePct, 1) + "%",
+                   scoreArea.removeFromTop(20), juce::Justification::centredRight);
+
+        auto barBg = scoreArea.removeFromBottom(6).toFloat();
+        g.setColour(juce::Colour(0xff11161d));
+        g.fillRoundedRectangle(barBg, 3.0f);
+        g.setColour(rankNum == 1 ? kAccentGreen : kAccent);
+        g.fillRoundedRectangle(barBg.withWidth(barBg.getWidth() * pctFrac), 3.0f);
 
         auto textArea = bounds.reduced(6, 4);
         g.setColour(kTextMain);
@@ -79,8 +134,8 @@ public:
     void resized() override
     {
         auto area = getLocalBounds().reduced(6, 8);
-        area.removeFromRight(66); // space for score text
-        dragBtn.setBounds(area.removeFromRight(54).reduced(2, 0));
+        area.removeFromRight(72); // space for score text + bar
+        dragHandle.setBounds(area.removeFromRight(60).reduced(2, 0));
         folderBtn.setBounds(area.removeFromRight(56).reduced(2, 0));
         playBtn.setBounds(area.removeFromRight(52).reduced(2, 0));
     }
@@ -99,13 +154,14 @@ private:
 
     juce::TextButton playBtn { "Play" };
     juce::TextButton folderBtn { "Folder" };
-    juce::TextButton dragBtn { "Drag" };
+    DragHandleComponent dragHandle;
 };
 
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
-    setSize(800, 580);
+    queryFormatManager.registerBasicFormats();
+    setSize(820, 580);
     setResizable(true, true);
     setResizeLimits(680, 480, 1400, 1000);
 
@@ -158,13 +214,13 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     topKLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(topKLabel);
 
-    topKSlider.setRange(5, 30, 1);
-    topKSlider.setValue(10, juce::dontSendNotification);
+    topKSlider.setRange(1, 20, 1);
+    topKSlider.setValue(7, juce::dontSendNotification);
     topKSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     topKSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 36, 22);
     addAndMakeVisible(topKSlider);
 
-    queryInfoLabel.setText("Drop a WAV/MP3/FLAC sample anywhere above or capture live track audio.", juce::dontSendNotification);
+    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser or capture track audio.", juce::dontSendNotification);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(queryInfoLabel);
 
@@ -426,11 +482,21 @@ void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)
 
 void SerumFinderAudioProcessorEditor::dragMatchAtRow(int row)
 {
-    if (row < 0 || row >= matches.size())
+    if (isDraggingOut || row < 0 || row >= matches.size())
         return;
     auto path = matches.getReference(row).presetPath;
-    if (juce::File(path).existsAsFile())
-        performExternalDragDropOfFiles({ path }, false, this);
+    auto name = matches.getReference(row).presetName;
+    if (!juce::File(path).existsAsFile())
+    {
+        queryInfoLabel.setText("Preset file missing: " + path, juce::dontSendNotification);
+        return;
+    }
+
+    isDraggingOut = true;
+    queryInfoLabel.setText("Dragging preset into Serum: " + name, juce::dontSendNotification);
+    performExternalDragDropOfFiles({ path }, false, this, [this] {
+        isDraggingOut = false;
+    });
 }
 
 void SerumFinderAudioProcessorEditor::timerCallback()
@@ -505,12 +571,31 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     if (isSearching)
         return;
 
+    // Client-side 20s duration guard to keep searches fast and bug-free
+    if (auto reader = std::unique_ptr<juce::AudioFormatReader>(queryFormatManager.createReaderFor(file)))
+    {
+        if (reader->sampleRate > 0.0)
+        {
+            const double durSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+            if (durSec > 20.0)
+            {
+                queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfffbbf24));
+                queryInfoLabel.setText(
+                    "Sample is too long (" + juce::String(durSec, 1)
+                        + "s). Max allowed is 20s — please trim it to avoid bugs.",
+                    juce::dontSendNotification);
+                return;
+            }
+        }
+    }
+
     isSearching = true;
+    queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
     const int topK = juce::roundToInt(topKSlider.getValue());
     const int filterId = synthFilterBox.getSelectedId();
     const juce::String synthFilter = (filterId == 2) ? "serum1" : (filterId == 3 ? "serum2" : "all");
 
-    queryInfoLabel.setText("Analyzing & searching: " + file.getFileName() + "...", juce::dontSendNotification);
+    queryInfoLabel.setText("Analyzing dry timbre & searching: " + file.getFileName() + "...", juce::dontSendNotification);
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
     juce::Thread::launch([safeThis, file, topK, synthFilter] {
@@ -529,9 +614,11 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
             safeThis->isSearching = false;
             if (!ok)
             {
+                safeThis->queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff87171));
                 safeThis->queryInfoLabel.setText("Search error: " + err, juce::dontSendNotification);
                 return;
             }
+            safeThis->queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
             safeThis->matches = results;
             safeThis->resultsListBox.updateContent();
             safeThis->resultsListBox.repaint();
@@ -540,8 +627,9 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                                                    + "). Index libraries in the second tab first.",
                                                juce::dontSendNotification);
             else
-                safeThis->queryInfoLabel.setText("Query: " + file.getFileName() + "  •  "
-                                                   + juce::String(results.size()) + " matches",
+                safeThis->queryInfoLabel.setText("Top " + juce::String(results.size())
+                                                   + " timbre matches for " + file.getFileName()
+                                                   + " (drag :: Drag into Serum)",
                                                juce::dontSendNotification);
         });
     });

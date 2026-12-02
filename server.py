@@ -23,7 +23,7 @@ from config import (
     load_config,
     save_config,
 )
-from src.embedder import ClapEmbedder
+from src.embedder import AudioTooLongError, ClapEmbedder
 from src.indexer import PresetIndexer
 from src.search import PresetSearchEngine
 
@@ -157,7 +157,7 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
 @app.post("/search")
 async def search_presets(
     file: UploadFile = File(...),
-    top_k: int = Form(10),
+    top_k: int = Form(7),
     synth: str = Form("all"),
 ) -> dict[str, Any]:
     suffix = Path(file.filename or "query.wav").suffix or ".wav"
@@ -173,6 +173,8 @@ async def search_presets(
         results = _search_engine.search(query_audio=tmp_path, top_k=top_k, synth_filter=synth)
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
+    except AudioTooLongError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)

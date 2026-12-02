@@ -1,4 +1,4 @@
-"""CLAP audio embedding extractor for Serum Finder."""
+"""CLAP audio embedding extractor with duration guard and reverb/delay-invariant core preprocessing."""
 
 from __future__ import annotations
 
@@ -6,10 +6,93 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+import soundfile as sf
 import torch
 from transformers import ClapModel, ClapProcessor
 
 CLAP_SAMPLE_RATE = 48000
+
+
+class AudioTooLongError(ValueError):
+    """Raised when an input sample exceeds the maximum allowed query duration."""
+
+
+def get_audio_duration(audio_path: Path) -> float:
+    """Return audio duration in seconds without decoding the full waveform when possible."""
+    try:
+        info = sf.info(str(audio_path))
+        if info.samplerate > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:
+        pass
+    return float(librosa.get_duration(path=str(audio_path)))
+
+
+def dereverberate_mid_core(
+    audio: np.ndarray,
+    sr: int = CLAP_SAMPLE_RATE,
+    max_core_sec: float = 2.0,
+) -> np.ndarray:
+    """Extract Mid-channel onset-aligned timbre core and suppress late reverb/delay tails."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 2:
+        # Mid signal attenuates decorrelated stereo reverb and ping-pong delay
+        mono = 0.5 * (arr[0] + arr[1]) if arr.shape[0] <= 2 else np.mean(arr, axis=0)
+    else:
+        mono = arr
+
+    if mono.size == 0:
+        return np.zeros(sr, dtype=np.float32)
+
+    trimmed, _ = librosa.effects.trim(mono, top_db=35)
+    if trimmed.size >= int(0.1 * sr):
+        mono = trimmed
+
+    max_samples = int(max_core_sec * sr)
+    if mono.size > max_samples:
+        # Focus around the strongest onset / transient core rather than long reverb/delay tails
+        hop = 512
+        onset_env = librosa.onset.onset_strength(y=mono, sr=sr, hop_length=hop)
+        if onset_env.size > 0:
+            peak_frame = int(np.argmax(onset_env))
+            start_sample = max(0, peak_frame * hop - int(0.05 * sr))
+            end_sample = start_sample + max_samples
+            if end_sample > mono.size:
+                end_sample = mono.size
+                start_sample = max(0, end_sample - max_samples)
+            mono = mono[start_sample:end_sample]
+        else:
+            mono = mono[:max_samples]
+
+    # Gentle spectral late-reverb suppression (delayed exponentially smoothed envelope subtraction)
+    if mono.size >= 2048:
+        n_fft = 1024
+        hop_len = 256
+        stft = librosa.stft(mono, n_fft=n_fft, hop_length=hop_len)
+        mag = np.abs(stft)
+        phase = stft / np.maximum(mag, 1e-8)
+
+        delay_frames = 8  # ~42ms early reflection threshold
+        decay = 0.82
+        alpha = 0.45
+        floor_ratio = 0.25
+
+        n_bins, n_frames = mag.shape
+        if n_frames > delay_frames + 2:
+            smoothed = np.zeros_like(mag)
+            acc = np.zeros(n_bins, dtype=np.float32)
+            for t in range(delay_frames, n_frames):
+                acc = decay * acc + (1.0 - decay) * mag[:, t - delay_frames]
+                smoothed[:, t] = acc
+            clean_mag = np.maximum(mag - alpha * smoothed, floor_ratio * mag)
+            reconstructed = librosa.istft(clean_mag * phase, hop_length=hop_len, length=mono.size)
+            if reconstructed.size == mono.size and np.max(np.abs(reconstructed)) > 1e-6:
+                mono = reconstructed.astype(np.float32)
+
+    peak = float(np.max(np.abs(mono)))
+    if peak > 1e-6:
+        mono = mono / peak
+    return mono.astype(np.float32)
 
 
 def load_and_preprocess_audio(
@@ -17,13 +100,26 @@ def load_and_preprocess_audio(
     target_sr: int = CLAP_SAMPLE_RATE,
     trim_top_db: float = 35.0,
     max_duration_sec: float = 10.0,
+    enforce_max_duration: float | None = None,
+    apply_dereverb: bool = True,
 ) -> np.ndarray:
-    """Load audio as mono float32 at 48 kHz, trim leading/trailing silence, and cap length."""
-    y, _ = librosa.load(str(audio_path), sr=target_sr, mono=True)
+    """Load audio at 48 kHz, optionally enforce max duration, and extract dry timbre core."""
+    if enforce_max_duration is not None:
+        dur = get_audio_duration(audio_path)
+        if dur > enforce_max_duration:
+            raise AudioTooLongError(
+                f"Sample duration ({dur:.1f}s) exceeds the {enforce_max_duration:.0f}s limit. "
+                f"Please trim the sample to <= {enforce_max_duration:.0f}s to avoid bugs."
+            )
+
+    y, _ = librosa.load(str(audio_path), sr=target_sr, mono=not apply_dereverb)
     y = np.asarray(y, dtype=np.float32)
 
     if y.size == 0:
         return np.zeros(target_sr, dtype=np.float32)
+
+    if apply_dereverb:
+        return dereverberate_mid_core(y, sr=target_sr, max_core_sec=min(2.0, max_duration_sec))
 
     trimmed, _ = librosa.effects.trim(y, top_db=trim_top_db)
     if trimmed.size >= int(0.1 * target_sr):
@@ -98,12 +194,26 @@ class ClapEmbedder:
 
         return _l2_normalize(vecs)
 
-    def embed_file(self, audio_path: Path) -> np.ndarray:
+    def embed_file(
+        self,
+        audio_path: Path,
+        enforce_max_duration: float | None = None,
+        apply_dereverb: bool = True,
+    ) -> np.ndarray:
         """Compute L2-normalized 1D CLAP embedding for a single audio file."""
-        waveform = load_and_preprocess_audio(audio_path)
+        waveform = load_and_preprocess_audio(
+            audio_path,
+            enforce_max_duration=enforce_max_duration,
+            apply_dereverb=apply_dereverb,
+        )
         return self.embed_waveforms([waveform])[0]
 
-    def embed_batch(self, audio_paths: list[Path], batch_size: int = 16) -> np.ndarray:
+    def embed_batch(
+        self,
+        audio_paths: list[Path],
+        batch_size: int = 16,
+        apply_dereverb: bool = True,
+    ) -> np.ndarray:
         """Compute L2-normalized 2D CLAP embeddings (N, D) for a list of audio files."""
         if not audio_paths:
             return np.zeros((0, 512), dtype=np.float32)
@@ -111,6 +221,6 @@ class ClapEmbedder:
         chunks: list[np.ndarray] = []
         for start in range(0, len(audio_paths), batch_size):
             batch_paths = audio_paths[start : start + batch_size]
-            waveforms = [load_and_preprocess_audio(p) for p in batch_paths]
+            waveforms = [load_and_preprocess_audio(p, apply_dereverb=apply_dereverb) for p in batch_paths]
             chunks.append(self.embed_waveforms(waveforms))
         return np.vstack(chunks).astype(np.float32)

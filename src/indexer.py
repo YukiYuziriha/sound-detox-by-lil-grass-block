@@ -1,4 +1,4 @@
-"""Resumable batch preset indexer (rendering + CLAP embedding + SQLite/NPY index)."""
+"""Resumable batch preset indexer (multi-octave dry rendering + CLAP embedding + SQLite/NPY index)."""
 
 from __future__ import annotations
 
@@ -47,6 +47,8 @@ class PresetIndexer:
         self.config = config or load_config()
         self.embedder = embedder or ClapEmbedder(model_name=self.config.clap_model)
         self.config.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.anchor_dir = self.config.cache_dir / "_anchors"
+        self.anchor_dir.mkdir(parents=True, exist_ok=True)
         self.config.index_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.config.index_dir / "presets.db"
         self._init_db()
@@ -68,6 +70,8 @@ class PresetIndexer:
                     library_name TEXT NOT NULL,
                     extension TEXT NOT NULL,
                     preview_wav TEXT NOT NULL,
+                    anchor_wavs TEXT DEFAULT '[]',
+                    embedding_count INTEGER DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'pending',
                     error TEXT DEFAULT '',
                     embedding BLOB,
@@ -75,6 +79,11 @@ class PresetIndexer:
                 )
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(presets)").fetchall()}
+            if "anchor_wavs" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN anchor_wavs TEXT DEFAULT '[]'")
+            if "embedding_count" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN embedding_count INTEGER DEFAULT 1")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_presets_status ON presets(status)")
             conn.commit()
 
@@ -112,8 +121,8 @@ class PresetIndexer:
                     cur = conn.execute(
                         """
                         INSERT OR IGNORE INTO presets
-                        (preset_path, preset_name, synth, library_name, extension, preview_wav, status, error, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?)
+                        (preset_path, preset_name, synth, library_name, extension, preview_wav, anchor_wavs, embedding_count, status, error, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, '[]', 1, 'pending', '', ?)
                         """,
                         (
                             resolved,
@@ -139,12 +148,19 @@ class PresetIndexer:
             conn.commit()
             return cur.rowcount
 
-    def _update_row(self, row_id: int, status: str, preview_wav: str | None = None, error: str = "") -> None:
+    def _update_row(
+        self,
+        row_id: int,
+        status: str,
+        preview_wav: str | None = None,
+        anchor_wavs: list[str] | None = None,
+        error: str = "",
+    ) -> None:
         with self._connect() as conn:
             if preview_wav is not None:
                 conn.execute(
-                    "UPDATE presets SET status = ?, preview_wav = ?, error = ?, updated_at = ? WHERE id = ?",
-                    (status, preview_wav, error, time.time(), row_id),
+                    "UPDATE presets SET status = ?, preview_wav = ?, anchor_wavs = ?, error = ?, updated_at = ? WHERE id = ?",
+                    (status, preview_wav, json.dumps(anchor_wavs or []), error, time.time(), row_id),
                 )
             else:
                 conn.execute(
@@ -188,6 +204,11 @@ class PresetIndexer:
                 "note_velocity": self.config.note_velocity,
                 "note_duration": self.config.note_duration,
                 "tail_duration": self.config.tail_duration,
+                "anchor_dir": str(self.anchor_dir),
+                "timbre_notes": list(self.config.timbre_notes),
+                "timbre_note_duration": self.config.timbre_note_duration,
+                "timbre_tail_duration": self.config.timbre_tail_duration,
+                "dry_timbre_render": self.config.dry_timbre_render,
                 "items": sub_items,
             }
             with tempfile.NamedTemporaryFile(
@@ -224,11 +245,11 @@ class PresetIndexer:
                         proc.kill()
                         break
 
-                    timeout_sec = 45.0 if not ready else float(self.config.render_timeout_sec)
+                    per_item_budget = float(self.config.render_timeout_sec) + float(len(self.config.timbre_notes) * 3)
+                    timeout_sec = 45.0 if not ready else per_item_budget
                     try:
                         raw_line = line_queue.get(timeout=timeout_sec)
                     except queue.Empty:
-                        # Worker hung on plugin init or current item
                         proc.kill()
                         if not ready:
                             err_msg = f"Host initialization timed out for {synth_kind}"
@@ -246,7 +267,6 @@ class PresetIndexer:
                         break
 
                     if raw_line is None:
-                        # Worker exited (either completed or crashed)
                         if idx < len(items) and proc.poll() not in (0, None):
                             cur_item = items[idx]
                             err_msg = f"Worker crashed (code {proc.returncode}) on {Path(cur_item['preset_path']).name}"
@@ -280,7 +300,12 @@ class PresetIndexer:
                         cur_item = items[idx]
                         st = msg.get("status", "failed")
                         if st == "rendered":
-                            self._update_row(cur_item["id"], "rendered", preview_wav=msg.get("preview_wav"))
+                            self._update_row(
+                                cur_item["id"],
+                                "rendered",
+                                preview_wav=msg.get("preview_wav"),
+                                anchor_wavs=msg.get("anchor_wavs", []),
+                            )
                         else:
                             self._update_row(cur_item["id"], "failed", error=str(msg.get("error", "Render failed")))
                         idx += 1
@@ -310,14 +335,20 @@ class PresetIndexer:
     ) -> None:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, preset_name, preview_wav FROM presets WHERE status = 'rendered' ORDER BY id ASC"
+                "SELECT id, preset_name, preview_wav, anchor_wavs FROM presets WHERE status = 'rendered' ORDER BY id ASC"
             ).fetchall()
 
         if not rows:
             return
 
         if progress_cb:
-            progress_cb({**self.get_counts(), "current_preset": "Loading CLAP model...", "log": f"Embedding {len(rows)} rendered previews..."})
+            progress_cb(
+                {
+                    **self.get_counts(),
+                    "current_preset": "Loading CLAP model...",
+                    "log": f"Embedding {len(rows)} rendered presets (dry multi-octave anchors)...",
+                }
+            )
 
         batch_size = 16
         for start in range(0, len(rows), batch_size):
@@ -325,60 +356,84 @@ class PresetIndexer:
                 break
 
             batch = rows[start : start + batch_size]
-            valid_rows: list[sqlite3.Row] = []
-            valid_paths: list[Path] = []
-            for r in batch:
-                p = Path(str(r["preview_wav"]))
-                if p.is_file():
-                    valid_rows.append(r)
-                    valid_paths.append(p)
-                else:
-                    self._update_row(int(r["id"]), "failed", error="Preview WAV missing before embedding")
+            row_anchor_ranges: list[tuple[sqlite3.Row, int, int, list[Path]]] = []
+            flat_paths: list[Path] = []
 
-            if not valid_paths:
+            for r in batch:
+                raw_anchors = json.loads(str(r["anchor_wavs"] or "[]"))
+                candidate_paths = [Path(p) for p in raw_anchors if Path(p).is_file()]
+                cleanup_paths = list(candidate_paths)
+                if not candidate_paths:
+                    prev = Path(str(r["preview_wav"]))
+                    if prev.is_file():
+                        candidate_paths = [prev]
+
+                if not candidate_paths:
+                    self._update_row(int(r["id"]), "failed", error="Preview/anchor WAV missing before embedding")
+                    continue
+
+                s_idx = len(flat_paths)
+                flat_paths.extend(candidate_paths)
+                e_idx = len(flat_paths)
+                row_anchor_ranges.append((r, s_idx, e_idx, cleanup_paths))
+
+            if not flat_paths:
                 continue
 
-            vecs = self.embedder.embed_batch(valid_paths, batch_size=len(valid_paths))
+            vecs = self.embedder.embed_batch(flat_paths, batch_size=16, apply_dereverb=True)
             now = time.time()
             with self._connect() as conn:
-                for r, vec in zip(valid_rows, vecs):
+                for r, s_idx, e_idx, cleanup_paths in row_anchor_ranges:
+                    sub = vecs[s_idx:e_idx].astype(np.float32)
                     conn.execute(
-                        "UPDATE presets SET status = 'indexed', embedding = ?, error = '', updated_at = ? WHERE id = ?",
-                        (vec.astype(np.float32).tobytes(), now, int(r["id"])),
+                        """
+                        UPDATE presets
+                        SET status = 'indexed', embedding = ?, embedding_count = ?, anchor_wavs = '[]', error = '', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (sub.tobytes(), int(sub.shape[0]), now, int(r["id"])),
                     )
+                    for ap in cleanup_paths:
+                        ap.unlink(missing_ok=True)
                 conn.commit()
 
             if progress_cb:
-                last_name = str(valid_rows[-1]["preset_name"])
+                last_name = str(row_anchor_ranges[-1][0]["preset_name"])
                 progress_cb(
                     {
                         **self.get_counts(),
                         "current_preset": f"Embedded {last_name}",
-                        "log": f"Embedded batch {start + 1}..{start + len(valid_rows)} / {len(rows)}",
+                        "log": f"Embedded batch {start + 1}..{start + len(row_anchor_ranges)} / {len(rows)}",
                     }
                 )
 
     def export_index(self) -> int:
-        """Atomically export indexed embeddings and metadata to embeddings.npy + metadata.json."""
+        """Atomically export multi-anchor embeddings and metadata to embeddings.npy + metadata.json."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT preset_path, preset_name, synth, library_name, extension, preview_wav, embedding
+                SELECT preset_path, preset_name, synth, library_name, extension, preview_wav, embedding, embedding_count
                 FROM presets
                 WHERE status = 'indexed' AND embedding IS NOT NULL
                 ORDER BY id ASC
                 """
             ).fetchall()
 
-        metadata: list[dict[str, Any]] = []
+        presets_meta: list[dict[str, Any]] = []
+        anchor_to_preset: list[int] = []
         vectors: list[np.ndarray] = []
+
         for r in rows:
             blob = r["embedding"]
-            vec = np.frombuffer(blob, dtype=np.float32)
-            if vec.size == 0:
+            flat = np.frombuffer(blob, dtype=np.float32)
+            if flat.size == 0:
                 continue
-            vectors.append(vec)
-            metadata.append(
+            k = max(1, int(r["embedding_count"] or 1))
+            if flat.size % k != 0:
+                k = 1
+            mat_k = flat.reshape(k, -1)
+            preset_idx = len(presets_meta)
+            presets_meta.append(
                 {
                     "preset_path": str(r["preset_path"]),
                     "preset_name": str(r["preset_name"]),
@@ -388,17 +443,21 @@ class PresetIndexer:
                     "preview_wav": str(r["preview_wav"]),
                 }
             )
+            for row_vec in mat_k:
+                vectors.append(row_vec)
+                anchor_to_preset.append(preset_idx)
 
         mat = np.vstack(vectors).astype(np.float32) if vectors else np.zeros((0, 512), dtype=np.float32)
         emb_tmp = self.config.index_dir / "embeddings.npy.tmp"
         meta_tmp = self.config.index_dir / "metadata.json.tmp"
         with open(emb_tmp, "wb") as f:
             np.save(f, mat)
-        meta_tmp.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        meta_payload = {"presets": presets_meta, "anchor_to_preset": anchor_to_preset}
+        meta_tmp.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
 
         os.replace(emb_tmp, self.config.index_dir / "embeddings.npy")
         os.replace(meta_tmp, self.config.index_dir / "metadata.json")
-        return len(metadata)
+        return len(presets_meta)
 
     def run(
         self,

@@ -154,9 +154,11 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                         .withParameter("top_k", juce::String(topK))
                         .withParameter("synth", synthFilter);
 
+    int statusCode = 0;
     auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
                        .withHttpRequestCmd("POST")
-                       .withConnectionTimeoutMs(60000);
+                       .withConnectionTimeoutMs(60000)
+                       .withStatusCode(&statusCode);
 
     auto stream = url.createInputStream(options);
     if (stream == nullptr)
@@ -170,7 +172,15 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
     auto* root = parsed.getDynamicObject();
     if (root == nullptr)
     {
-        outError = "Invalid JSON response from backend /search.";
+        outError = "Invalid JSON response from backend /search (HTTP " + juce::String(statusCode) + ").";
+        return false;
+    }
+
+    if (statusCode >= 400 || root->hasProperty("detail"))
+    {
+        outError = root->getProperty("detail").toString();
+        if (outError.isEmpty())
+            outError = "Search failed with HTTP " + juce::String(statusCode);
         return false;
     }
 

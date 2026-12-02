@@ -63,7 +63,9 @@ private:
     bool isDragOver { false };
     bool isSearching { false };
     bool isIndexing { false };
+    bool isDraggingOut { false };
     int tickCounter { 0 };
+    juce::AudioFormatManager queryFormatManager;
 
     // Header
     juce::Label titleLabel;

@@ -20,6 +20,11 @@ def main() -> int:
     synth_kind = job["synth"]
     plugin_path = Path(job["plugin_path"])
     items = job["items"]
+    anchor_dir = Path(job["anchor_dir"]) if job.get("anchor_dir") else None
+    timbre_notes = [int(n) for n in job.get("timbre_notes", [48, 60, 72])]
+    timbre_note_duration = float(job.get("timbre_note_duration", 1.2))
+    timbre_tail_duration = float(job.get("timbre_tail_duration", 0.15))
+    dry_timbre_render = bool(job.get("dry_timbre_render", True))
 
     try:
         session = BatchHostSession(
@@ -40,7 +45,15 @@ def main() -> int:
         preset_path = Path(item["preset_path"])
         output_wav = Path(item["output_wav"])
         try:
-            session.render_preset(preset_path, output_wav)
+            _, anchor_paths = session.render_preset(
+                preset_path,
+                output_wav,
+                dry_anchor_dir=anchor_dir,
+                timbre_notes=timbre_notes,
+                timbre_note_duration=timbre_note_duration,
+                timbre_tail_duration=timbre_tail_duration,
+                dry_timbre_render=dry_timbre_render,
+            )
             print(
                 json.dumps(
                     {
@@ -48,6 +61,7 @@ def main() -> int:
                         "id": item["id"],
                         "status": "rendered",
                         "preview_wav": str(output_wav),
+                        "anchor_wavs": [str(p) for p in anchor_paths],
                     }
                 ),
                 flush=True,
