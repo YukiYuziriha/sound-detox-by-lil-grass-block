@@ -25,9 +25,24 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return JucePlugin_Name; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override
+    {
+#if JucePlugin_IsSynth
+        return true;
+#else
+        return false;
+#endif
+    }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
+    bool supportsTrackCapture() const
+    {
+#if JucePlugin_IsSynth
+        return false;
+#else
+        return true;
+#endif
+    }
     double getTailLengthSeconds() const override { return 0.0; }
 
     int getNumPrograms() override { return 1; }

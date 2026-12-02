@@ -166,7 +166,8 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     setResizeLimits(680, 480, 1400, 1000);
 
     // Header
-    titleLabel.setText("SERUM FINDER", juce::dontSendNotification);
+    titleLabel.setText(audioProcessor.supportsTrackCapture() ? "SERUM FINDER FX" : "SERUM FINDER",
+                       juce::dontSendNotification);
     titleLabel.setFont(juce::Font(juce::FontOptions(18.0f, juce::Font::bold)));
     titleLabel.setColour(juce::Label::textColourId, kAccent);
     addAndMakeVisible(titleLabel);
@@ -308,7 +309,7 @@ void SerumFinderAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds();
     auto header = area.removeFromTop(48).reduced(12, 8);
-    titleLabel.setBounds(header.removeFromLeft(145));
+    titleLabel.setBounds(header.removeFromLeft(165));
     settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));
     searchTabBtn.setBounds(header.removeFromRight(88).reduced(2, 0));
     statusLabel.setBounds(header.reduced(6, 0));
@@ -320,7 +321,8 @@ void SerumFinderAudioProcessorEditor::resized()
         auto dropBox = content.removeFromTop(86);
         auto dropButtons = dropBox.removeFromBottom(38).reduced(14, 4);
         browseAudioBtn.setBounds(dropButtons.removeFromLeft(130).reduced(2, 0));
-        captureTrackBtn.setBounds(dropButtons.removeFromLeft(150).reduced(2, 0));
+        if (audioProcessor.supportsTrackCapture())
+            captureTrackBtn.setBounds(dropButtons.removeFromLeft(150).reduced(2, 0));
         stopPreviewBtn.setBounds(dropButtons.removeFromRight(110).reduced(2, 0));
 
         content.removeFromTop(8);
@@ -370,11 +372,12 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     const bool isSearch = (tab == ActiveTab::Search);
 
     juce::Component* searchComps[] = {
-        &browseAudioBtn, &captureTrackBtn, &stopPreviewBtn,
+        &browseAudioBtn, &stopPreviewBtn,
         &synthFilterBox, &topKLabel, &topKSlider, &queryInfoLabel, &resultsListBox
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
+    captureTrackBtn.setVisible(isSearch && audioProcessor.supportsTrackCapture());
 
     juce::Component* settingsComps[] = {
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,

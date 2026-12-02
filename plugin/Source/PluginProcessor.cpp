@@ -3,7 +3,9 @@
 
 SerumFinderAudioProcessor::SerumFinderAudioProcessor()
     : AudioProcessor(BusesProperties()
+#if !JucePlugin_IsSynth
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
+#endif
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true))
 {
     formatManager.registerBasicFormats();
@@ -35,11 +37,15 @@ void SerumFinderAudioProcessor::releaseResources()
 
 bool SerumFinderAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
-    const auto& mainIn = layouts.getMainInputChannelSet();
     const auto& mainOut = layouts.getMainOutputChannelSet();
     if (mainOut != juce::AudioChannelSet::stereo())
         return false;
+#if JucePlugin_IsSynth
+    return true;
+#else
+    const auto& mainIn = layouts.getMainInputChannelSet();
     return mainIn == juce::AudioChannelSet::stereo() || mainIn == juce::AudioChannelSet::mono() || mainIn.isDisabled();
+#endif
 }
 
 void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -49,6 +55,9 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
 
+#if JucePlugin_IsSynth
+    buffer.clear();
+#else
     // 1. Capture incoming DAW audio if active (zero-allocation, lock-free)
     if (captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Capturing))
     {
@@ -67,6 +76,7 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
         if (pos >= captureTargetSamples)
             captureState.store(static_cast<int>(CaptureState::Ready), std::memory_order_release);
     }
+#endif
 
     // 2. Mix preview playback non-blockingly into stereo output
     const juce::ScopedTryLock tryLock(previewLock);
