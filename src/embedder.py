@@ -156,11 +156,15 @@ class ClapEmbedder:
         return self._model is not None and self._processor is not None
 
     def load(self) -> None:
-        """Lazy-load CLAP model and processor into memory."""
+        """Lazy-load CLAP model and processor into memory (offline-first from local cache)."""
         if self.is_loaded:
             return
-        self._processor = ClapProcessor.from_pretrained(self.model_name)
-        self._model = ClapModel.from_pretrained(self.model_name).to(self.device)
+        try:
+            self._processor = ClapProcessor.from_pretrained(self.model_name, local_files_only=True)
+            self._model = ClapModel.from_pretrained(self.model_name, local_files_only=True).to(self.device)
+        except Exception:
+            self._processor = ClapProcessor.from_pretrained(self.model_name)
+            self._model = ClapModel.from_pretrained(self.model_name).to(self.device)
         self._model.eval()
 
     def _extract_audio_tensor(self, outputs: object) -> torch.Tensor:

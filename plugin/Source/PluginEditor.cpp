@@ -127,7 +127,7 @@ public:
 
         g.setColour(kTextMuted);
         g.setFont(11.5f);
-        g.drawText(currentMatch.libraryName + "  •  " + currentMatch.presetPath,
+        g.drawText(currentMatch.libraryName + "  |  " + currentMatch.presetPath,
                    textArea, juce::Justification::centredLeft, true);
     }
 
@@ -192,10 +192,26 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
                                  [this](const juce::FileChooser& fc) {
                                      auto f = fc.getResult();
                                      if (f.existsAsFile())
-                                         runSearchForFile(f);
+                                         loadSampleFile(f, true);
                                  });
     };
     addAndMakeVisible(browseAudioBtn);
+
+    playInputBtn.onClick = [this] {
+        if (loadedSampleFile.existsAsFile())
+        {
+            if (!audioProcessor.playPreviewFile(loadedSampleFile))
+                queryInfoLabel.setText("Cannot play input file: " + loadedSampleFile.getFileName(), juce::dontSendNotification);
+            else
+                queryInfoLabel.setText("Playing loaded sample: " + loadedSampleFile.getFileName(), juce::dontSendNotification);
+        }
+    };
+    playInputBtn.setEnabled(false);
+    addAndMakeVisible(playInputBtn);
+
+    clearInputBtn.onClick = [this] { clearLoadedSample(); };
+    clearInputBtn.setEnabled(false);
+    addAndMakeVisible(clearInputBtn);
 
     captureTrackBtn.onClick = [this] {
         audioProcessor.startTrackCapture(3.0);
@@ -220,6 +236,15 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     topKSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     topKSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 36, 22);
     addAndMakeVisible(topKSlider);
+
+    searchNowBtn.setColour(juce::TextButton::buttonColourId, kAccentGreen);
+    searchNowBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
+    searchNowBtn.setEnabled(false);
+    searchNowBtn.onClick = [this] {
+        if (loadedSampleFile.existsAsFile() && loadedSampleValid)
+            runSearchForFile(loadedSampleFile);
+    };
+    addAndMakeVisible(searchNowBtn);
 
     queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser or capture track audio.", juce::dontSendNotification);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
@@ -292,16 +317,58 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
 
     if (activeTab == ActiveTab::Search)
     {
-        auto dropZone = juce::Rectangle<float>(14.0f, 58.0f, static_cast<float>(getWidth() - 28), 86.0f);
+        auto dropZone = juce::Rectangle<float>(14.0f, 58.0f, static_cast<float>(getWidth() - 28), 104.0f);
         g.setColour(isDragOver ? kRowSelected : kPanelBg);
         g.fillRoundedRectangle(dropZone, 8.0f);
-        g.setColour(isDragOver ? kAccent : juce::Colour(0xff30363d));
-        g.drawRoundedRectangle(dropZone, 8.0f, isDragOver ? 2.0f : 1.0f);
 
-        g.setColour(kTextMain);
-        g.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
-        g.drawText("Drag & Drop Reference Audio (.wav / .mp3 / .flac) Here",
-                   dropZone.withTrimmedBottom(38).toNearestInt(), juce::Justification::centred);
+        juce::Colour borderCol = juce::Colour(0xff30363d);
+        if (isDragOver)
+            borderCol = kAccent;
+        else if (loadedSampleFile.existsAsFile())
+            borderCol = loadedSampleValid ? kAccentGreen : juce::Colour(0xfffbbf24);
+
+        g.setColour(borderCol);
+        g.drawRoundedRectangle(dropZone, 8.0f, (isDragOver || loadedSampleFile.existsAsFile()) ? 1.8f : 1.0f);
+
+        auto topInfo = dropZone.reduced(14.0f, 8.0f).withTrimmedBottom(42.0f);
+        if (loadedSampleFile.existsAsFile())
+        {
+            auto titleRect = topInfo.removeFromTop(22.0f).toNearestInt();
+            g.setColour(loadedSampleValid ? kAccentGreen : juce::Colour(0xfffbbf24));
+            g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
+            juce::String durText = loadedSampleDurationSec > 0.0
+                                       ? (" (" + juce::String(loadedSampleDurationSec, 2) + "s)")
+                                       : "";
+            juce::String headerLine = loadedSampleValid
+                                          ? ("Loaded: " + loadedSampleFile.getFileName() + durText + "  |  Drop another file to replace")
+                                          : ("Too long: " + loadedSampleFile.getFileName() + durText + " > 20s max - trim & replace");
+            g.drawText(headerLine, titleRect, juce::Justification::centredLeft, true);
+
+            if (!loadedWaveformPeaks.empty() && topInfo.getHeight() >= 10.0f)
+            {
+                const int nBars = static_cast<int>(loadedWaveformPeaks.size());
+                const float barW = topInfo.getWidth() / static_cast<float>(nBars);
+                const float midY = topInfo.getCentreY();
+                const float halfH = juce::jmax(4.0f, topInfo.getHeight() * 0.45f);
+                g.setColour(loadedSampleValid ? kAccent.withAlpha(0.75f) : juce::Colour(0xfffbbf24).withAlpha(0.6f));
+                for (int i = 0; i < nBars; ++i)
+                {
+                    const float h = juce::jmax(2.0f, loadedWaveformPeaks[static_cast<size_t>(i)] * halfH * 2.0f);
+                    g.fillRoundedRectangle(topInfo.getX() + static_cast<float>(i) * barW,
+                                           midY - h * 0.5f,
+                                           juce::jmax(1.5f, barW - 1.5f),
+                                           h,
+                                           1.0f);
+                }
+            }
+        }
+        else
+        {
+            g.setColour(kTextMain);
+            g.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
+            g.drawText("Drop Audio Sample Here (.wav / .mp3 / .flac, <= 20s)",
+                       topInfo.toNearestInt(), juce::Justification::centred);
+        }
     }
 }
 
@@ -318,19 +385,23 @@ void SerumFinderAudioProcessorEditor::resized()
 
     if (activeTab == ActiveTab::Search)
     {
-        auto dropBox = content.removeFromTop(86);
+        auto dropBox = content.removeFromTop(104);
         auto dropButtons = dropBox.removeFromBottom(38).reduced(14, 4);
-        browseAudioBtn.setBounds(dropButtons.removeFromLeft(130).reduced(2, 0));
+        browseAudioBtn.setBounds(dropButtons.removeFromLeft(140).reduced(2, 0));
+        playInputBtn.setBounds(dropButtons.removeFromLeft(90).reduced(2, 0));
+        clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
         if (audioProcessor.supportsTrackCapture())
-            captureTrackBtn.setBounds(dropButtons.removeFromLeft(150).reduced(2, 0));
+            captureTrackBtn.setBounds(dropButtons.removeFromLeft(145).reduced(2, 0));
         stopPreviewBtn.setBounds(dropButtons.removeFromRight(110).reduced(2, 0));
 
         content.removeFromTop(8);
         auto filterRow = content.removeFromTop(28);
-        synthFilterBox.setBounds(filterRow.removeFromLeft(130));
-        filterRow.removeFromLeft(12);
-        topKLabel.setBounds(filterRow.removeFromLeft(48));
-        topKSlider.setBounds(filterRow.removeFromLeft(150));
+        synthFilterBox.setBounds(filterRow.removeFromLeft(118));
+        filterRow.removeFromLeft(8);
+        topKLabel.setBounds(filterRow.removeFromLeft(46));
+        topKSlider.setBounds(filterRow.removeFromLeft(130));
+        filterRow.removeFromLeft(8);
+        searchNowBtn.setBounds(filterRow.removeFromLeft(92));
         queryInfoLabel.setBounds(filterRow.reduced(8, 0));
 
         content.removeFromTop(8);
@@ -372,8 +443,8 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     const bool isSearch = (tab == ActiveTab::Search);
 
     juce::Component* searchComps[] = {
-        &browseAudioBtn, &stopPreviewBtn,
-        &synthFilterBox, &topKLabel, &topKSlider, &queryInfoLabel, &resultsListBox
+        &browseAudioBtn, &playInputBtn, &clearInputBtn, &stopPreviewBtn,
+        &synthFilterBox, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
@@ -426,7 +497,7 @@ void SerumFinderAudioProcessorEditor::filesDropped(const juce::StringArray& file
         if (isSupportedAudioFile(f))
         {
             switchTab(ActiveTab::Search);
-            runSearchForFile(f);
+            loadSampleFile(f, true);
             break;
         }
     }
@@ -518,7 +589,7 @@ void SerumFinderAudioProcessorEditor::timerCallback()
         auto tempWav = juce::File::getSpecialLocation(juce::File::tempDirectory)
                            .getChildFile("serum_finder_capture.wav");
         if (audioProcessor.consumeCapturedAudioToWav(tempWav))
-            runSearchForFile(tempWav);
+            loadSampleFile(tempWav, true);
     }
     else
     {
@@ -560,7 +631,7 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
                 bool indexing = static_cast<bool>(obj->getProperty("indexing"));
                 safeThis->isIndexing = indexing;
                 safeThis->statusLabel.setText(
-                    "Online  •  Indexed: " + juce::String(total)
+                    "Online  |  Indexed: " + juce::String(total)
                         + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")",
                     juce::dontSendNotification);
                 safeThis->statusLabel.setColour(juce::Label::textColourId, kAccentGreen);
@@ -569,30 +640,95 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
     });
 }
 
-void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
+void SerumFinderAudioProcessorEditor::clearLoadedSample()
 {
-    if (isSearching)
+    audioProcessor.stopPreview();
+    loadedSampleFile = juce::File();
+    loadedSampleDurationSec = 0.0;
+    loadedSampleValid = false;
+    loadedWaveformPeaks.clear();
+    matches.clear();
+    resultsListBox.updateContent();
+    resultsListBox.repaint();
+    playInputBtn.setEnabled(false);
+    clearInputBtn.setEnabled(false);
+    searchNowBtn.setEnabled(false);
+    queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
+    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser or capture track audio.", juce::dontSendNotification);
+    repaint();
+}
+
+void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, bool autoSearch)
+{
+    if (!file.existsAsFile())
         return;
 
-    // Client-side 20s duration guard to keep searches fast and bug-free
+    loadedSampleFile = file;
+    loadedSampleDurationSec = 0.0;
+    loadedSampleValid = true;
+    loadedWaveformPeaks.clear();
+
     if (auto reader = std::unique_ptr<juce::AudioFormatReader>(queryFormatManager.createReaderFor(file)))
     {
-        if (reader->sampleRate > 0.0)
+        if (reader->sampleRate > 0.0 && reader->lengthInSamples > 0)
         {
-            const double durSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
-            if (durSec > 20.0)
+            loadedSampleDurationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+            if (loadedSampleDurationSec > 20.0)
+                loadedSampleValid = false;
+
+            const int numBars = 96;
+            const juce::int64 totalSamples = reader->lengthInSamples;
+            const juce::int64 step = juce::jmax<juce::int64>(1, totalSamples / numBars);
+            const int chunkSize = static_cast<int>(juce::jmin<juce::int64>(step, 2048));
+            juce::AudioBuffer<float> tmpBuf(1, chunkSize);
+            loadedWaveformPeaks.reserve(numBars);
+            for (int b = 0; b < numBars; ++b)
             {
-                queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfffbbf24));
-                queryInfoLabel.setText(
-                    "Sample is too long (" + juce::String(durSec, 1)
-                        + "s). Max allowed is 20s — please trim it to avoid bugs.",
-                    juce::dontSendNotification);
-                return;
+                const juce::int64 startSample = static_cast<juce::int64>(b) * step;
+                if (startSample >= totalSamples)
+                    break;
+                const int toRead = static_cast<int>(juce::jmin<juce::int64>(chunkSize, totalSamples - startSample));
+                reader->read(&tmpBuf, 0, toRead, startSample, true, false);
+                float pk = tmpBuf.getMagnitude(0, 0, toRead);
+                loadedWaveformPeaks.push_back(juce::jlimit(0.0f, 1.0f, pk));
             }
         }
     }
 
+    clearInputBtn.setEnabled(true);
+    playInputBtn.setEnabled(true);
+    searchNowBtn.setEnabled(loadedSampleValid);
+    repaint();
+
+    if (!loadedSampleValid)
+    {
+        queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfffbbf24));
+        queryInfoLabel.setText(
+            "Sample is too long (" + juce::String(loadedSampleDurationSec, 1)
+                + "s). Max allowed is 20s - please trim it to avoid bugs.",
+            juce::dontSendNotification);
+        return;
+    }
+
+    if (autoSearch)
+        runSearchForFile(file);
+}
+
+void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
+{
+    if (isSearching || !file.existsAsFile())
+        return;
+
+    if (loadedSampleFile != file)
+    {
+        loadSampleFile(file, false);
+        if (!loadedSampleValid)
+            return;
+    }
+
     isSearching = true;
+    searchNowBtn.setEnabled(false);
+    searchNowBtn.setButtonText("Searching...");
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
     const int topK = juce::roundToInt(topKSlider.getValue());
     const int filterId = synthFilterBox.getSelectedId();
@@ -615,6 +751,8 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
             if (safeThis == nullptr)
                 return;
             safeThis->isSearching = false;
+            safeThis->searchNowBtn.setButtonText("Search");
+            safeThis->searchNowBtn.setEnabled(safeThis->loadedSampleValid);
             if (!ok)
             {
                 safeThis->queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff87171));

@@ -40,6 +40,7 @@ juce_add_plugin(SerumFinder
 
 juce_generate_juce_header(SerumFinder)
 target_sources(SerumFinder PRIVATE ${SERUM_FINDER_SOURCES})
+target_compile_options(SerumFinder PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_compile_definitions(SerumFinder PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
@@ -76,6 +77,7 @@ juce_add_plugin(SerumFinderFX
 
 juce_generate_juce_header(SerumFinderFX)
 target_sources(SerumFinderFX PRIVATE ${SERUM_FINDER_SOURCES})
+target_compile_options(SerumFinderFX PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_compile_definitions(SerumFinderFX PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
@@ -102,6 +104,7 @@ juce_add_gui_app(SerumFinderSetup
 
 juce_generate_juce_header(SerumFinderSetup)
 target_sources(SerumFinderSetup PRIVATE Installer/Main.cpp)
+target_compile_options(SerumFinderSetup PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_compile_definitions(SerumFinderSetup PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0

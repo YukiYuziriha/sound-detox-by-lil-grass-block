@@ -138,24 +138,17 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
         return false;
     }
 
-    auto ext = audioFile.getFileExtension().toLowerCase();
-    juce::String mime = "application/octet-stream";
-    if (ext == ".wav")
-        mime = "audio/wav";
-    else if (ext == ".mp3")
-        mime = "audio/mpeg";
-    else if (ext == ".flac")
-        mime = "audio/flac";
-    else if (ext == ".ogg")
-        mime = "audio/ogg";
+    auto* reqObj = new juce::DynamicObject();
+    reqObj->setProperty("path", audioFile.getFullPathName());
+    reqObj->setProperty("top_k", topK);
+    reqObj->setProperty("synth", synthFilter);
 
-    juce::URL url = juce::URL(getBaseUrl() + "/search")
-                        .withFileToUpload("file", audioFile, mime)
-                        .withParameter("top_k", juce::String(topK))
-                        .withParameter("synth", synthFilter);
+    auto jsonText = juce::JSON::toString(juce::var(reqObj), true);
+    juce::URL url = juce::URL(getBaseUrl() + "/search-path").withPOSTData(jsonText);
 
     int statusCode = 0;
     auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                       .withExtraHeaders("Content-Type: application/json\r\n")
                        .withHttpRequestCmd("POST")
                        .withConnectionTimeoutMs(60000)
                        .withStatusCode(&statusCode);

@@ -46,6 +46,8 @@ private:
     void timerCallback() override;
     void switchTab(ActiveTab tab);
     void updateBackendHealthAsync(bool autoStartIfDown);
+    void loadSampleFile(const juce::File& file, bool autoSearch);
+    void clearLoadedSample();
     void runSearchForFile(const juce::File& file);
     void loadConfigAsync();
     void autoDetectPathsAsync();
@@ -66,6 +68,10 @@ private:
     bool isDraggingOut { false };
     int tickCounter { 0 };
     juce::AudioFormatManager queryFormatManager;
+    juce::File loadedSampleFile;
+    double loadedSampleDurationSec { 0.0 };
+    bool loadedSampleValid { false };
+    std::vector<float> loadedWaveformPeaks;
 
     // Header
     juce::Label titleLabel;
@@ -74,12 +80,15 @@ private:
     juce::TextButton settingsTabBtn { "Libraries & Indexer" };
 
     // Search view controls
-    juce::TextButton browseAudioBtn { "Browse Audio..." };
+    juce::TextButton browseAudioBtn { "Browse / Replace..." };
+    juce::TextButton playInputBtn { "Play Input" };
+    juce::TextButton clearInputBtn { "Clear" };
     juce::TextButton captureTrackBtn { "Capture Track (3s)" };
     juce::TextButton stopPreviewBtn { "Stop Preview" };
     juce::ComboBox synthFilterBox;
     juce::Label topKLabel { {}, "Top-K:" };
     juce::Slider topKSlider;
+    juce::TextButton searchNowBtn { "Search" };
     juce::Label queryInfoLabel;
     juce::ListBox resultsListBox;
     juce::Array<SearchMatch> matches;

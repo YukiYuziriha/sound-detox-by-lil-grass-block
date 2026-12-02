@@ -1,18 +1,49 @@
-"""Local FastAPI HTTP backend for the Serum Finder VST3 plugin."""
+"""Local FastAPI HTTP backend for the Serum Finder VST3 plugins."""
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 import sys
+from pathlib import Path
+
+# Disable tqdm/HF progress bars when running headless under pythonw.exe
+os.environ.setdefault("TQDM_DISABLE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+
+def _app_data_dir() -> Path:
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "SerumFinder"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "SerumFinder"
+    return Path.home() / ".config" / "SerumFinder"
+
+
+def _ensure_stdio_for_pythonw() -> None:
+    """Redirect None stdout/stderr (from Windows pythonw.exe) to a log file."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_dir = _app_data_dir()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_dir / "server.log", "a", encoding="utf-8", errors="replace", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = log_file
+    if sys.stderr is None:
+        sys.stderr = log_file
+
+
+_ensure_stdio_for_pythonw()
+
+import json
+import subprocess
 import tempfile
 import threading
-from pathlib import Path
+import traceback
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from config import (
@@ -47,15 +78,18 @@ _index_status: dict[str, Any] = {
 }
 
 
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Backend error ({type(exc).__name__}): {exc}"},
+    )
+
+
 def write_backend_discovery_file(cfg: AppConfig) -> None:
     """Publish backend location and python executables to %APPDATA%/SerumFinder/backend.json."""
-    if sys.platform == "win32":
-        base_dir = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "SerumFinder"
-    elif sys.platform == "darwin":
-        base_dir = Path.home() / "Library" / "Application Support" / "SerumFinder"
-    else:
-        base_dir = Path.home() / ".config" / "SerumFinder"
-
+    base_dir = _app_data_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
     py_exe = Path(sys.executable)
     pyw_exe = py_exe.with_name("pythonw.exe")
@@ -89,6 +123,12 @@ class ConfigUpdateRequest(BaseModel):
     serum1_plugin_path: str = ""
     serum2_plugin_path: str = ""
     preset_libraries: list[LibraryInput] = []
+
+
+class SearchPathRequest(BaseModel):
+    path: str
+    top_k: int = 7
+    synth: str = "all"
 
 
 class IndexStartRequest(BaseModel):
@@ -152,6 +192,19 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
         save_config(_config)
         _search_engine.config = _config
         return _config.to_dict()
+
+
+@app.post("/search-path")
+def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
+    target = Path(req.path).expanduser()
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Audio file not found: {target}")
+    try:
+        results = _search_engine.search(query_audio=target, top_k=req.top_k, synth_filter=req.synth)
+        stats = _search_engine.stats()
+        return {"results": results, "indexed_total": stats["total"]}
+    except AudioTooLongError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/search")
@@ -265,7 +318,14 @@ def reveal_in_explorer(req: RevealRequest) -> dict[str, Any]:
 def main() -> None:
     cfg = load_config()
     write_backend_discovery_file(cfg)
-    uvicorn.run(app, host=cfg.backend_host, port=cfg.backend_port, log_level="info")
+    has_tty = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    uvicorn.run(
+        app,
+        host=cfg.backend_host,
+        port=cfg.backend_port,
+        log_level="info",
+        log_config=uvicorn.config.LOGGING_CONFIG if has_tty else None,
+    )
 
 
 if __name__ == "__main__":
