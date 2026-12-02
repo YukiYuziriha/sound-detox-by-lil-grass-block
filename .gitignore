@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+config.json
+.env
+cache/
+data/
+test_out.wav
+test_init.wav
+*.wav
+!assets/*.wav

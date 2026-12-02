@@ -1,0 +1,15 @@
+# Core & Audio / VST Hosting
+pedalboard>=0.9.20
+dawdreamer>=0.8.0
+numpy>=1.26.0
+soundfile>=0.12.1
+librosa>=0.10.2
+python-dotenv>=1.0.0
+tqdm>=4.66.0
+
+# Audio Embeddings (Phase 1+)
+torch>=2.2.0
+transformers>=4.40.0
+
+# Web UI (Phase 3)
+gradio>=4.30.0

@@ -1,0 +1,14 @@
+{
+  "serum_plugin_path": "C:/Program Files/Common Files/VST3/Xfer/Serum.vst3",
+  "presets_dir": "",
+  "cache_dir": "data/previews",
+  "index_dir": "data/index",
+  "sample_rate": 48000,
+  "note_midi": 60,
+  "note_velocity": 100,
+  "note_duration": 2.0,
+  "tail_duration": 1.0,
+  "render_backend": "auto",
+  "render_timeout_sec": 15,
+  "clap_model": "laion/larger_clap_music_and_speech"
+}
