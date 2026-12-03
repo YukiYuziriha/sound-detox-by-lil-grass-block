@@ -1,7 +1,7 @@
 // SerumFinderSetup.exe: three-step installer.
 //   1. Setup    - Serum plugin paths, preset folders, VST3 destination
 //   2. Install  - copies the VST3, then indexes every preset (progress, pause/resume)
-//   3. Done     - how to open the plugin in FL Studio
+//   3. Done     - how to open the plugin in your DAW
 // The window refuses to close silently while indexing: the plugin can only find presets
 // that are already indexed, so leaving early is a common reason for "it finds nothing".
 
@@ -55,12 +55,86 @@ struct DetectedEnv
     juce::Array<PresetFolder> folders;
 };
 
+bool isRepoRoot(const juce::File& dir)
+{
+    return dir.getChildFile("server.py").existsAsFile()
+        && dir.getChildFile("src/indexer.py").existsAsFile()
+        && dir.getChildFile("models/timbre_encoder_v1.onnx").existsAsFile();
+}
+
+juce::File getStandaloneRoot()
+{
+#if JUCE_WINDOWS
+    wchar_t buf[32768];
+    const DWORD cap = (DWORD) (sizeof(buf) / sizeof(buf[0]));
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, cap);
+    if (n > 0 && n < cap)
+        return juce::File(juce::String(buf)).getChildFile("SerumFinder");
+#endif
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getSiblingFile("Local")
+        .getChildFile("SerumFinder");
+}
+
+bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir)
+{
+#if JUCE_WINDOWS
+    HMODULE mod = GetModuleHandleW(nullptr);
+    HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));  // RT_RCDATA
+    if (res == nullptr)
+        return false;
+    const DWORD size = SizeofResource(mod, res);
+    HGLOBAL loaded = LoadResource(mod, res);
+    const void* raw = (loaded != nullptr) ? LockResource(loaded) : nullptr;
+    if (raw == nullptr || size == 0)
+        return false;
+
+    juce::MemoryInputStream memStream(raw, (size_t) size, false);
+    juce::ZipFile zip(memStream);
+    if (zip.getNumEntries() <= 0)
+        return false;
+
+    juce::String embeddedVersion;
+    if (const int verIdx = zip.getIndexOfFileName("payload_version.txt"); verIdx >= 0)
+    {
+        if (std::unique_ptr<juce::InputStream> s(zip.createStreamForEntry(verIdx)); s != nullptr)
+            embeddedVersion = s->readEntireStreamAsString().trim();
+    }
+
+    const auto installedVersionFile = targetDir.getChildFile("payload_version.txt");
+    const bool alreadyUpToDate = embeddedVersion.isNotEmpty()
+        && installedVersionFile.existsAsFile()
+        && installedVersionFile.loadFileAsString().trim() == embeddedVersion
+        && isRepoRoot(targetDir)
+        && targetDir.getChildFile("Serum Finder.vst3").isDirectory();
+    if (alreadyUpToDate)
+        return true;
+
+    if (!targetDir.createDirectory())
+        return false;
+
+    // Replace only the extracted VST3 bundle; keep config.json, .venv, and data/ intact.
+    if (auto oldVst3 = targetDir.getChildFile("Serum Finder.vst3"); oldVst3.exists())
+        oldVst3.deleteRecursively();
+
+    for (int i = 0; i < zip.getNumEntries(); ++i)
+    {
+        if (zip.uncompressEntry(i, targetDir, true).failed())
+            return false;
+    }
+    return true;
+#else
+    juce::ignoreUnused(targetDir);
+    return false;
+#endif
+}
+
 juce::File findProjectRoot()
 {
     auto dir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
     for (int i = 0; i < 8; ++i)
     {
-        if (dir.getChildFile("server.py").existsAsFile())
+        if (isRepoRoot(dir))
             return dir;
         auto parent = dir.getParentDirectory();
         if (parent == dir)
@@ -68,9 +142,12 @@ juce::File findProjectRoot()
         dir = parent;
     }
     auto cwd = juce::File::getCurrentWorkingDirectory();
-    if (cwd.getChildFile("server.py").existsAsFile())
+    if (isRepoRoot(cwd))
         return cwd;
-    return juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+
+    auto standalone = getStandaloneRoot();
+    extractEmbeddedPayloadIfNeeded(standalone);
+    return standalone;
 }
 
 // The indexer picks the synth per file (.fxp -> Serum 1, .SerumPreset -> Serum 2), whatever the folder
@@ -105,8 +182,11 @@ DetectedEnv detectEnvironment()
     env.projectRoot = findProjectRoot();
 
     auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3");
+    auto synthInRoot = env.projectRoot.getChildFile("Serum Finder.vst3");
     auto localDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
-    env.synthVst3 = synthInBuild.exists() ? synthInBuild : localDir.getChildFile("Serum Finder.vst3");
+    auto synthInLocal = localDir.getChildFile("Serum Finder.vst3");
+    env.synthVst3 = synthInBuild.exists() ? synthInBuild
+                  : (synthInRoot.exists() ? synthInRoot : synthInLocal);
 
     auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
     auto commonVst3 = progFiles.getChildFile("Common Files").getChildFile("VST3");
@@ -500,7 +580,7 @@ public:
                 return;
             }
             started = process.start(juce::StringArray { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" },
-                                    juce::ChildProcess::wantStdOut);
+                                    juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr);
         }
         if (!started)
         {
@@ -509,6 +589,32 @@ public:
         }
 
         juce::String pending;
+        juce::String lastErrorLine;
+        auto handleLine = [&](const juce::String& line) {
+            if (line.isEmpty())
+                return;
+            auto v = juce::JSON::parse(line);
+            if (!v.isObject())
+            {
+                if (!line.contains("%|"))
+                    lastErrorLine = line.substring(0, 240);
+                return;
+            }
+            auto pick = [&v](const char* key, int fallback) { return v.hasProperty(key) ? (int) v[key] : fallback; };
+            last.total = pick("total", last.total);
+            last.indexed = pick("indexed", last.indexed);
+            last.rendered = pick("rendered", last.rendered);
+            last.failed = pick("failed", last.failed);
+            last.pending = pick("pending", last.pending);
+            if (v.hasProperty("current_preset"))
+                last.current = v["current_preset"].toString();
+            if (v.hasProperty("log"))
+                last.log = v["log"].toString();
+            last.done = (bool) v.getProperty("done", false);
+            if (onProgress)
+                onProgress(last);
+        };
+
         // JUCE's Windows readProcessOutput() blocks until the whole buffer is filled (or the process
         // exits), so read a byte at a time: progress lines then arrive as soon as they're printed.
         char buf[1];
@@ -528,24 +634,11 @@ public:
             {
                 auto line = pending.substring(0, nl).trim();
                 pending = pending.substring(nl + 1);
-                auto v = juce::JSON::parse(line);
-                if (!v.isObject())
-                    continue;
-                auto pick = [&v](const char* key, int fallback) { return v.hasProperty(key) ? (int) v[key] : fallback; };
-                last.total = pick("total", last.total);
-                last.indexed = pick("indexed", last.indexed);
-                last.rendered = pick("rendered", last.rendered);
-                last.failed = pick("failed", last.failed);
-                last.pending = pick("pending", last.pending);
-                if (v.hasProperty("current_preset"))
-                    last.current = v["current_preset"].toString();
-                if (v.hasProperty("log"))
-                    last.log = v["log"].toString();
-                last.done = (bool) v.getProperty("done", false);
-                if (onProgress)
-                    onProgress(last);
+                handleLine(line);
             }
         }
+        if (auto tail = pending.trim(); tail.isNotEmpty())
+            handleLine(tail);
 
         if (threadShouldExit())
         {
@@ -557,7 +650,13 @@ public:
         if (last.done && code == 0)
             finish(true, false, "Done", last);
         else
-            finish(false, false, "The indexer stopped unexpectedly (exit code " + juce::String((int) code) + "). " + last.log, last);
+        {
+            const auto detail = last.log.isNotEmpty() ? last.log : lastErrorLine;
+            finish(false, false,
+                   "The indexer stopped unexpectedly (exit code " + juce::String((int) code) + ")."
+                       + (detail.isNotEmpty() ? (" " + detail) : juce::String()),
+                   last);
+        }
     }
 
 private:
@@ -1192,7 +1291,7 @@ public:
         const auto& p = paletteOf(*this);
         drawSectionTitle(g, p, pluginsTitle, "Serum plugins", "presets are rendered through these");
         drawSectionTitle(g, p, foldersTitle, "Preset folders", "every preset in them becomes searchable");
-        drawSectionTitle(g, p, destTitle, "Install to", juce::String());
+        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folder (works in FL Studio, Ableton, Reaper, Cubase, Studio One & other DAWs)");
         if (env.folders.isEmpty())
         {
             g.setColour(p.muted);
@@ -1502,7 +1601,7 @@ public:
              last.total > 0 ? withThousands(last.indexed) + " of " + withThousands(last.total) + " indexed" +
                                   (last.failed > 0 ? u8(" \xc2\xb7 ") + juce::String(last.failed) + " could not be rendered" : juce::String())
                             : "Scanning preset folders...");
-        item(finished ? 2 : 0, "Ready to use in FL Studio", "");
+        item(finished ? 2 : 0, "Ready to use in any VST3 DAW", "");
         r.removeFromTop(16);
 
         progressArea = r.removeFromTop(10);
@@ -1632,9 +1731,9 @@ public:
         g.drawRoundedRectangle(card.toFloat().reduced(0.5f), 12.0f, 1.0f);
         auto c = card.reduced(20, 16);
         const juce::StringArray steps {
-            u8("Open FL Studio \xe2\x86\x92 Options \xe2\x86\x92 Manage plugins \xe2\x86\x92 Find installed plugins."),
-            "Add \"Serum Finder\" to the Channel Rack (it's an instrument).",
-            "Drop any sample into it and pick the preset from the results."
+            "Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins.",
+            "Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
+            "Drop any sample into it and drag a matching preset straight into Serum."
         };
         for (int i = 0; i < steps.size(); ++i)
         {

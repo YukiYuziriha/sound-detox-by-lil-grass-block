@@ -1,8 +1,8 @@
 # Serum Finder — Algorithm Improvement Progress Log
 
-- **Current `FEATURE_VERSION`:** `3`
-- **Current `CLAP_WEIGHT`:** `0.3` (register-aware ramp `0.08..0.30`, `ANCHOR_SOFTMAX_TAU=0.05`)
-- **Indexed library:** 3,999 presets (3,760 non-arp; 1,102 non-arp bass)
+- **Current `FEATURE_VERSION`:** `4`
+- **Current Blend Weights:** `TIMBRE_WEIGHT = 1.0`, `FP_WEIGHT = 0.25`, register-aware `CLAP_WEIGHT` (`0.08..0.30`), `ANCHOR_SOFTMAX_TAU = 0.05`
+- **Indexed library:** 3,988 presets (3,749 non-arp / 3,744 unique groups; 17 silent/timed-out Serum 2 presets excluded)
 - **Benchmark protocol:** `eval_matching.py` (`seed=1234`, `n=200`, non-arp presets, non-anchor pitches, length `0.5–1.8s`, velocity `70–127`, MP3)
 
 ## Results Summary Table
@@ -14,6 +14,7 @@
 | Stage 2 — Parameter tuning | 3 | 94.0% / 97.5% / 98.0% | 79.0% / 88.5% / 91.0% | 67.5% / 80.5% / 82.5% | Softmax anchor agg (`tau=0.05`) + register-aware CLAP (`0.08..0.30`); `bass-low` +11.0 pp T1, `full` +3.5 pp T1 |
 | Stage 2 — Learned model (`full_all_b32`) | 4 *(eval)* | **100.0% / 100.0% / 100.0%** | **97.0% / 99.0% / 99.5%** | **97.5% / 99.5% / 99.5%** | Global blend `(1.0, 0.25, 1.0)` w/ FP32 ONNX `4.27 MB`; `queries-1234` +18.0 pp T1, `bass-low` +30.0 pp T1 |
 | Stage 3 — Real-world queries | 4 *(eval)* | — | **79.2% / 90.8% / 94.2%** *(realistic 120)* | **95.5% / 95.5% / 95.5%** *(user real 22)* | Realistic-120 +53.4 pp T1 vs v3 (`25.8%`); `src/preprocess.py` kept opt-in (see Stage 3 A/B) |
+| Stage 6 — Live `v4` production index | 4 *(live)* | **99.0% / 100.0% / 100.0%** | **98.0% / 98.5% / 98.5%** | **96.0% / 99.5% / 99.5%** | `3,988` indexed (`3,749` non-arp); `real_samples (22)` **95.5% / 95.5% / 95.5%**; warm search `392.3 ms` median |
 
 ## Stage Plan
 
@@ -295,4 +296,15 @@ Checked exact miss distributions of the shipped `full_all_b32` + `Fixed (1.0, 0.
 | `queries-realistic` | 120 | 79.2% | 94.2% | **18** (`15.0%`) | 7 (`5.8%`) | Mostly `chord` / `drum_mix` contexts where single-note re-rendering fails |
 
 - **Decision:** **Skip Stage 4.** Near-duplicate single-note and bass misses in `#2..#7` are only `2.0–6.1%` (with `0 / 22` in `#2..#7` on the user's real samples), while the `realistic-120` `#2..#7` misses are mostly polyphonic/mixed-drum contexts rather than single-note velocity/pitch mismatches. Maintaining a warm DawDreamer render worker + 2–5 s re-render path is not justified right now.
-- **Next:** **Stage 5/6 — Production Backend Integration & Re-Index (`FEATURE_VERSION = 4`)** after planning review.
+
+---
+
+## Stage 6 — Live Production Index Verification (`FEATURE_VERSION = 4`)
+
+- **Index State (`data/index/`):** `3,988` indexed (`3,749` non-arp / `3,744` unique groups; `17` Serum 2 silent/timeout presets failed), `0` pending, `0` rendered, `PRAGMA integrity_check = ok`, `timbre.npy` `float16 (39835, 192)` all finite, `fingerprints.npy` `float16 (39835, 864)`, `clap.npy` `float32 (3988, 512)`.
+- **Live Benchmarks (`eval_matching.py` `seed=1234` & `train.eval_real_samples`, `10` anchors, runtime blend `1.0 / 0.25 / 0.08..0.30`):**
+  - `subset200` (`n=199`, `pool=200`): **99.0% / 100.0% / 100.0%** (`med=1`; Serum1 `99.4%`, Serum2 `97.4%`; Model-only `98.5%`)
+  - `full` (`n=199`, `pool=3,749`): **98.0% / 98.5% / 98.5%** (`med=1`; Serum1 `98.1%`, Serum2 `97.4%`; Model-only `95.5%`; **+19.0 pp T1** vs Stage 2 `v3` `79.0%`)
+  - `bass-low` (`n=200`, `pool=3,749`): **96.0% / 99.5% / 99.5%** (`med=1`; Serum1 `97.1%`, Serum2 `88.0%`; Model-only `95.0%`; **+28.5 pp T1** vs Stage 2 `v3` `67.5%`)
+  - `real_samples` (`n=22`, `pool=3,749`): **95.5% / 95.5% / 95.5%** (`med=1`; In-dist `100.0%`, Held-out **`91.7%`** vs `v3` `58.3%`; only miss `17.wav` at `#14`)
+- **Warm Search Latency (`PresetSearchEngine.search()`, 5 real queries on full `3,988`-preset index):** `372.4 ms` min / **`392.3 ms` median** / `419.3 ms` max (`< 500 ms` target).

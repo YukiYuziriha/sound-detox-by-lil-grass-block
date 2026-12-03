@@ -85,6 +85,21 @@ def _resolve_index_dir() -> Path:
     return PROJECT_ROOT / "data" / "index"
 
 
+def _load_splits_by_path(samples_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load split assignments from splits.json, falling back to manifest.json when data/train is absent."""
+    if SPLITS_PATH.is_file():
+        return json.loads(SPLITS_PATH.read_text(encoding="utf-8"))["presets"]
+    manifest_path = samples_dir / "manifest.json"
+    if manifest_path.is_file():
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return {
+            str(Path(it["preset_path"]).resolve()): {"split": it.get("split", "unknown")}
+            for it in data.get("items", [])
+            if it.get("preset_path")
+        }
+    return {}
+
+
 def resolve_manifest(
     samples_dir: Path,
     presets: list[dict[str, Any]],
@@ -160,7 +175,7 @@ def _run_baseline(args: argparse.Namespace) -> int:
         raise RuntimeError("Index not loaded; run indexer first.")
 
     presets = engine._presets
-    splits_by_path = json.loads(SPLITS_PATH.read_text(encoding="utf-8"))["presets"]
+    splits_by_path = _load_splits_by_path(args.samples_dir)
     items = resolve_manifest(args.samples_dir, presets, splits_by_path)
 
     if args.save_manifest:
@@ -180,7 +195,7 @@ def _run_baseline(args: argparse.Namespace) -> int:
     clap_vecs: list[np.ndarray] = []
     clap_files: list[str] = []
 
-    print(f"\nEvaluating {len(items)} real samples against {valid.size} non-arp presets (v3 baseline):")
+    print(f"\nEvaluating {len(items)} real samples against {valid.size} non-arp presets (live v{F.FEATURE_VERSION}):")
     print(f"{'File':20s} | {'Target':38s} | {'S':2s} | {'Split':5s} | {'Rank':>5s} | {'Score':>6s} | Top-1 Prediction")
     print("-" * 125)
 
@@ -230,7 +245,7 @@ def _run_baseline(args: argparse.Namespace) -> int:
     all_ranks = [r["rank"] for r in results_rows]
     in_ranks = [r["rank"] for r in results_rows if r["split"] == "train"]
     ho_ranks = [r["rank"] for r in results_rows if r["split"] in ("val", "test")]
-    print("\nSummary (v3 baseline):")
+    print(f"\nSummary (live v{F.FEATURE_VERSION}):")
     print(f"  Overall         : {_summary(all_ranks)}")
     print(f"  In-dist (train) : {_summary(in_ranks)}")
     print(f"  Held-out (v+t)  : {_summary(ho_ranks)}")
@@ -269,7 +284,7 @@ def _run_ckpt(args: argparse.Namespace) -> int:
     fp_mat = np.load(str(index_dir / "fingerprints.npy")).astype(np.float32).reshape(-1, F.FEATURE_DIM)
     clap_mat = np.load(str(index_dir / "clap.npy")).astype(np.float32)
     a2p_fp = np.asarray(raw_meta["anchor_to_preset"], dtype=np.int64)
-    splits_by_path = json.loads(SPLITS_PATH.read_text(encoding="utf-8"))["presets"]
+    splits_by_path = _load_splits_by_path(args.samples_dir)
 
     items = resolve_manifest(args.samples_dir, presets, splits_by_path)
     valid = np.asarray([i for i, p in enumerate(presets) if not _is_arp_preset(p)], dtype=np.int64)

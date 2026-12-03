@@ -108,6 +108,63 @@ target_link_libraries(SerumFinderSetup
         juce::juce_recommended_warning_flags
 )
 
+if(WIN32)
+    set(SF_LOCAL_VENV_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/Scripts/python.exe")
+    if(EXISTS "${SF_LOCAL_VENV_PYTHON}")
+        set(SF_PYTHON_EXECUTABLE "${SF_LOCAL_VENV_PYTHON}")
+    else()
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(SF_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}")
+    endif()
+
+    set(SF_PAYLOAD_ZIP "${CMAKE_CURRENT_BINARY_DIR}/payload.zip")
+    set(SF_PAYLOAD_RC "${CMAKE_CURRENT_BINARY_DIR}/payload.rc")
+    if(NOT EXISTS "${SF_PAYLOAD_ZIP}")
+        file(WRITE "${SF_PAYLOAD_ZIP}" "")
+    endif()
+    if(NOT EXISTS "${SF_PAYLOAD_RC}")
+        file(TO_CMAKE_PATH "${SF_PAYLOAD_ZIP}" SF_PAYLOAD_ZIP_FWD)
+        file(WRITE "${SF_PAYLOAD_RC}"
+            "#undef WIN32_LEAN_AND_MEAN\n"
+            "#define WIN32_LEAN_AND_MEAN\n"
+            "#include <windows.h>\n"
+            "101 RCDATA \"${SF_PAYLOAD_ZIP_FWD}\"\n"
+        )
+    endif()
+
+    file(GLOB SF_PY_SRC_INPUTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../src/*.py")
+    add_custom_target(SerumFinderPayload
+        COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            --vst3-dir "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+            --out-zip "${SF_PAYLOAD_ZIP}"
+            --out-rc "${SF_PAYLOAD_RC}"
+        DEPENDS
+            SerumFinder_VST3
+            "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v1.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../requirements.txt"
+            ${SF_PY_SRC_INPUTS}
+        BYPRODUCTS "${SF_PAYLOAD_ZIP}" "${SF_PAYLOAD_RC}"
+        COMMENT "Packing standalone payload.zip for SerumFinderSetup.exe"
+        VERBATIM
+    )
+
+    target_include_directories(SerumFinderSetup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(SerumFinderSetup PRIVATE "JUCE_USER_DEFINED_RC_FILE=<payload.rc>")
+    if(TARGET SerumFinderSetup_rc_lib)
+        add_dependencies(SerumFinderSetup_rc_lib SerumFinderPayload)
+    endif()
+    add_dependencies(SerumFinderSetup SerumFinderPayload)
+    set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/SerumFinderSetup_artefacts/JuceLibraryCode/SerumFinderSetup_resources.rc"
+        PROPERTIES OBJECT_DEPENDS "${SF_PAYLOAD_ZIP};${SF_PAYLOAD_RC}"
+    )
+endif()
+
 add_custom_command(TARGET SerumFinderSetup POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:SerumFinderSetup>

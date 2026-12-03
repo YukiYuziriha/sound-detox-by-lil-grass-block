@@ -480,19 +480,44 @@ class PresetIndexer:
             if not ready:
                 continue
 
-            clap_vecs = self.embedder.embed_batch(
-                [Path(str(r["preview_wav"])) for r, _, _, _ in ready], batch_size=16, apply_dereverb=False
-            )
-            all_clips = np.vstack([clips for _, _, clips, _ in ready]).astype(np.float32)
-            all_timbre = self.timbre.embed_waveforms(all_clips, batch_size=64).astype(np.float16)
-
-            now = time.time()
-            t_offset = 0
-            with self._connect() as conn:
-                for (r, fps, clips, _), clap_vec in zip(ready, clap_vecs):
+            try:
+                clap_vecs = self.embedder.embed_batch(
+                    [Path(str(r["preview_wav"])) for r, _, _, _ in ready], batch_size=16, apply_dereverb=False
+                )
+                all_clips = np.vstack([clips for _, _, clips, _ in ready]).astype(np.float32)
+                all_timbre = self.timbre.embed_waveforms(all_clips, batch_size=64).astype(np.float16)
+                per_item_embs: list[tuple[sqlite3.Row, np.ndarray, np.ndarray, Path, np.ndarray, np.ndarray]] = []
+                t_offset = 0
+                for (r, fps, clips, feat_path), clap_vec in zip(ready, clap_vecs):
                     n_anc = int(clips.shape[0])
                     t_embs = all_timbre[t_offset : t_offset + n_anc]
                     t_offset += n_anc
+                    per_item_embs.append((r, fps, clips, feat_path, clap_vec, t_embs))
+            except Exception as batch_exc:
+                # Batch embedding failed (e.g. one corrupt WAV): isolate per preset instead of aborting
+                per_item_embs = []
+                for r, fps, clips, feat_path in ready:
+                    try:
+                        clap_vec = self.embedder.embed_batch(
+                            [Path(str(r["preview_wav"]))], batch_size=1, apply_dereverb=False
+                        )[0]
+                        t_embs = self.timbre.embed_waveforms(
+                            clips.astype(np.float32), batch_size=64
+                        ).astype(np.float16)
+                        per_item_embs.append((r, fps, clips, feat_path, clap_vec, t_embs))
+                    except Exception as item_exc:
+                        err_msg = f"Embed error ({type(item_exc).__name__}): {item_exc}"
+                        self._update_row(int(r["id"]), "failed", error=err_msg)
+                        feat_path.unlink(missing_ok=True)
+                        if progress_cb:
+                            progress_cb({**self.get_counts(), "log": f"{r['preset_name']}: {err_msg} (batch: {batch_exc})"})
+
+            if not per_item_embs:
+                continue
+
+            now = time.time()
+            with self._connect() as conn:
+                for r, fps, _clips, _feat_path, clap_vec, t_embs in per_item_embs:
                     conn.execute(
                         """
                         UPDATE presets
@@ -510,11 +535,11 @@ class PresetIndexer:
                         ),
                     )
                 conn.commit()
-            for _, _, _, feat_path in ready:
+            for _r, _fps, _clips, feat_path, _cv, _te in per_item_embs:
                 feat_path.unlink(missing_ok=True)
 
             if progress_cb:
-                last_name = str(ready[-1][0]["preset_name"])
+                last_name = str(per_item_embs[-1][0]["preset_name"])
                 progress_cb(
                     {
                         **self.get_counts(),
@@ -728,7 +753,15 @@ def main() -> int:
                 enc = sys.stdout.encoding or "utf-8"
                 print(line.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
-    counts = indexer.run(limit=args.limit, retry_failed=args.retry_failed, progress_cb=_print_progress)
+    try:
+        counts = indexer.run(limit=args.limit, retry_failed=args.retry_failed, progress_cb=_print_progress)
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        if args.json_progress:
+            print(json.dumps({"log": f"Error ({type(exc).__name__}): {exc}"}, ensure_ascii=True), flush=True)
+        return 1
     if args.json_progress:
         print(json.dumps({**counts, "done": True}), flush=True)
     else:

@@ -556,7 +556,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(searchNowBtn);
 
-    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser.", juce::dontSendNotification);
+    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer or your DAW browser.", juce::dontSendNotification);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(queryInfoLabel);
 
@@ -1092,7 +1092,7 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     clearInputBtn.setEnabled(false);
     searchNowBtn.setEnabled(false);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
-    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser.", juce::dontSendNotification);
+    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer or your DAW browser.", juce::dontSendNotification);
     repaint();
 }
 

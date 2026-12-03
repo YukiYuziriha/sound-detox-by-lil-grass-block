@@ -16,35 +16,38 @@ matching runs in a local Python service (FastAPI) that the plugin starts on its 
 ## How matching works
 
 1. **Indexing.** Every preset is rendered through your own Serum, with its FX as shipped, at 10 notes
-   (C1..F#5, every 6 semitones). The patch is reloaded before each note. Each render becomes a
-   fingerprint: a semitone-spaced constant-Q spectrogram of the first 0.6 s after the onset. A C4
-   preview is also rendered and embedded with CLAP (`laion/clap-htsat-unfused`).
-2. **Search.** The dropped sample gets the same fingerprint and is compared against every render,
-   transposed by up to ±4 semitones, so it matches whatever note it was played on. That score is
-   blended with CLAP similarity (weight `0.3`). A search takes about 0.2 s.
+   (C1..F#5, every 6 semitones). The patch is reloaded before each note. Each render becomes both a
+   semitone-spaced CQT fingerprint and a 192-dim learned ONNX timbre embedding (`models/timbre_encoder_v1.onnx`).
+   A C4 preview is also embedded with CLAP (`laion/clap-htsat-unfused`).
+2. **Search.** The dropped sample is scored across the learned ONNX timbre encoder (`1.0`),
+   pitch-shift-tolerant CQT fingerprint (`0.25`), and register-aware CLAP similarity (`0.08..0.30`).
+   A warm search takes ~0.4 s.
 3. **Duplicates.** Identical presets (same file, same Serum 1 chunk or Serum 2 parameter tree, or
    near-identical fingerprints) are collapsed into one result, shown as "also in: ...".
 
-Changing the fingerprint bumps `FEATURE_VERSION` in `src/features.py`; the indexer then re-renders
-the library automatically.
+Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `4`); the indexer
+then re-renders the library automatically.
 
 ### Accuracy
 
-Benchmark: 200 random non-arp presets, each bounced on a note that is not one of the render notes,
-0.5–1.8 s long, velocity 70–127, encoded to MP3, then searched (`eval-matching` skill, seed 1234).
+Benchmarks (`FEATURE_VERSION = 4`, 3,749 non-arp presets across 3,988 indexed patches, `10` anchors):
 
 | Searched against | #1 | Top 5 | Top 7 |
 | --- | --- | --- | --- |
-| Full library (3,760 presets) | 75.5% | 88.0% | 90.5% |
-| 200-preset library | 92.5% | 98.0% | 98.5% |
-| Bass presets played low (A0..D#2), full library | 56.5% | 74.0% | 77.5% |
+| Full library (`seed=1234`, `n=199`) | **98.0%** | **98.5%** | **98.5%** |
+| 200-preset subset (`seed=1234`) | **99.0%** | **100.0%** | **100.0%** |
+| Bass presets played low (A0..D#2, `n=200`) | **96.0%** | **99.5%** | **99.5%** |
+| Real-world contexts (`melody / chord / drums / cut tail`, `n=120`) | **79.2%** | **90.8%** | **94.2%** |
+| User real samples (`n=22`) | **95.5%** | **95.5%** | **95.5%** |
 
-Many misses are near-identical presets in other packs. Progress and the improvement plan are logged
-in [docs/ALGO_PROGRESS.md](docs/ALGO_PROGRESS.md).
+Progress, ablations, and training notes are logged in [docs/ALGO_PROGRESS.md](docs/ALGO_PROGRESS.md) and
+[docs/MODEL_TRAINING.md](docs/MODEL_TRAINING.md).
 
 ## Install (Windows)
 
-Run **`SerumFinderSetup.exe`** from the project root. It has three steps:
+Download and run the standalone **`SerumFinderSetup.exe`** anywhere on Windows (it bundles the VST3
+plugin, ONNX model, and Python backend inside a single executable and unpacks them automatically into
+`%LOCALAPPDATA%\SerumFinder`). It has three steps:
 
 1. **Setup.** Checks Python and installs the environment and packages if they are missing (it can
    also install Python 3.12 per user via `winget`, or link to python.org). Finds Serum 1, Serum 2
@@ -52,14 +55,15 @@ Run **`SerumFinderSetup.exe`** from the project root. It has three steps:
    Serum 2 presets it holds. An optional checkbox allows the Python renderer through Windows
    Defender Controlled Folder Access, so indexing does not trigger "blocked" alerts.
 2. **Install & index.** Copies `Serum Finder.vst3` to the VST3 folder (one UAC prompt for
-   `Program Files`), then renders and fingerprints every preset through your Serum: about 1 hour
+   `Program Files`), then renders and analyses every preset through your Serum: about 1 hour
    per 4,000 presets on 16 threads. You can pause and resume. Later runs index only new presets.
-3. **Done.** In FL Studio: `Options -> Manage plugins -> Find installed plugins`, then add
-   **Serum Finder** to the Channel Rack.
+3. **Done.** Open your DAW (FL Studio, Ableton Live, Reaper, Cubase, Studio One, or any 64-bit VST3
+   host), scan for new VST3 plugins, and load **Serum Finder** as a VST3 instrument.
 
 ## The plugin
 
-Load **Serum Finder** in the Channel Rack next to Serum or Serum 2.
+Load **Serum Finder** as a VST3 instrument in your DAW (for example, in the FL Studio Channel Rack or
+on an Instrument track) alongside Serum or Serum 2.
 
 - **Search:** drop a sample (up to 20 s) or browse for one, then get the top matches (Top-K 1–20,
   7 by default). Filter by synth (Serum 1 / Serum 2) and hide arp presets. Audition previews through
