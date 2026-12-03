@@ -130,6 +130,16 @@ Command run:
 - [`train/dataset.py`](file:///C:/Users/rando/Desktop/serum-finder/train/dataset.py): `ShardAudioIndex` (safe concurrent reading of completed shards), `compute_fp_hard_negatives`, `PresetBatchSampler` (hard-negative clusters + unstable repeat pairs), `ContrastivePresetDataset`, `EvalClipDataset`.
 - [`train/train_encoder.py`](file:///C:/Users/rando/Desktop/serum-finder/train/train_encoder.py): AMP SupCon trainer with duplicate-group masking, online hard-negative mining, and held-out `val_real` / `val_bass_low` / `val_random` tracking.
 - [`train/eval_model.py`](file:///C:/Users/rando/Desktop/serum-finder/train/eval_model.py): Stage 4 evaluator against cached `eval-matching` suites (`10/6/4/2` anchors, model-only & blended weight sweeps, split breakdowns, CPU latency).
+- [`train/build_realistic_eval.py`](file:///C:/Users/rando/Desktop/serum-finder/train/build_realistic_eval.py): Stage 3 realistic query suite builder (`120` queries: `30` melodies, `30` chords, `30` drum-mixed at SNR `+3/+6/+10 dB`, `30` cut-tail + heavy FX).
+- [`src/preprocess.py`](file:///C:/Users/rando/Desktop/serum-finder/src/preprocess.py): Stage 3 selective HPSS percussion cleaning (`perc_ratio >= 0.30`) + multi-note onset segmentation (`detect_note_segments`).
+
+### Early GPU Pilot Ablations (`max_shards=7`: `393` train, `138` held-out val, `50` epochs, `P=32, K=4`)
+
+| Run | Frontend | Pool | Params | Best Ep | `val_real` (`n=645`) T1 / T5 / T7 | `val_bass_low` (`n=108`) T1 / T5 / T7 | Status |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| `pilot_cqt_1ch` | `cqt` (1ch) | `attn_stat` | 637,155 | 39 | **83.1% / 94.0% / 95.2%** | **94.4% / 100.0% / 100.0%** | Done |
+| `pilot_mel_1ch` | `mel` (1ch) | `attn_stat` | 637,155 | 43 | 81.1% / 92.6% / 94.7% | 94.4% / 99.1% / 99.1% | Done |
+| `pilot_cqt_2ch` | `cqt+pitch` (2ch) | `attn_stat` | 637,371 | 30+ | 78.8% / 92.1% (at ep 36/50) | 91.7% / 100.0% | Running (`task-275`) |
 
 ### Unit & Smoke Test Verification (`.venv-train`, RTX 2060)
 - **Model footprint & CPU speed (`base_ch=24`, `emb_dim=192`, `pool=attn_stat`):**
