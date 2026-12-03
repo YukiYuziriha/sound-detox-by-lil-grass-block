@@ -244,6 +244,179 @@ private:
     SerumFinderAudioProcessorEditor& owner;
 };
 
+namespace
+{
+const juce::String kRepoUrl { "https://github.com/eternalyouthy/serum-finder" };
+const juce::String kPorterUrl { "https://github.com/eternalyouthy" };
+
+void drawLogo(juce::Graphics& g, juce::Rectangle<float> logo)
+{
+    g.setColour(gPal.accent);
+    g.fillRoundedRectangle(logo, logo.getWidth() * 0.27f);
+    g.setColour(gPal.accentText);
+    const float s = logo.getWidth() / 26.0f;
+    const float hs[] = { 5.0f, 12.0f, 8.0f, 15.0f, 6.0f };
+    for (int i = 0; i < 5; ++i)
+        g.fillRoundedRectangle(logo.getX() + (5.0f + i * 3.8f) * s, logo.getCentreY() - hs[i] * s * 0.5f,
+                               2.0f * s, hs[i] * s, 1.0f * s);
+}
+} // namespace
+
+// Logo + "Serum Finder" in the header; clicking it opens the About panel.
+class SerumFinderAudioProcessorEditor::BrandButton : public juce::Button
+{
+public:
+    BrandButton() : juce::Button("About Serum Finder")
+    {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        setTooltip("About Serum Finder");
+    }
+
+    void paintButton(juce::Graphics& g, bool highlighted, bool down) override
+    {
+        auto b = getLocalBounds().toFloat();
+        if (highlighted || down)
+        {
+            g.setColour(gPal.surfaceAlt.withAlpha(down ? 1.0f : 0.8f));
+            g.fillRoundedRectangle(b, 7.0f);
+        }
+        drawLogo(g, { b.getX() + 2.0f, b.getCentreY() - 13.0f, 26.0f, 26.0f });
+        g.setColour(gPal.text);
+        g.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
+        g.drawText("Serum Finder", b.withTrimmedLeft(38.0f).toNearestInt(), juce::Justification::centredLeft);
+    }
+};
+
+// Modal-style card drawn over the whole editor: version, credits, GitHub link.
+class SerumFinderAudioProcessorEditor::AboutOverlay : public juce::Component
+{
+public:
+    explicit AboutOverlay(SerumFinderAudioProcessorEditor& ownerRef) : owner(ownerRef)
+    {
+        setWantsKeyboardFocus(true);
+        githubBtn.getProperties().set(sf::kRole, sf::kPrimary);
+        githubBtn.onClick = [] { juce::URL(kRepoUrl).launchInDefaultBrowser(); };
+        closeBtn.getProperties().set(sf::kRole, sf::kGhost);
+        closeBtn.onClick = [this] { owner.showAbout(false); };
+        addAndMakeVisible(githubBtn);
+        addAndMakeVisible(closeBtn);
+    }
+
+    juce::Rectangle<int> cardBounds() const
+    {
+        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(372, getHeight() - 32));
+    }
+
+    void resized() override
+    {
+        auto buttons = cardBounds().reduced(24).removeFromBottom(34);
+        closeBtn.setBounds(buttons.removeFromRight(90));
+        buttons.removeFromRight(8);
+        githubBtn.setBounds(buttons.removeFromRight(170));
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colours::black.withAlpha(gPal.dark ? 0.55f : 0.35f));
+
+        auto card = cardBounds().toFloat();
+        g.setColour(gPal.surface);
+        g.fillRoundedRectangle(card, 12.0f);
+        g.setColour(gPal.border);
+        g.drawRoundedRectangle(card, 12.0f, 1.0f);
+
+        auto r = card.reduced(24.0f);
+        auto top = r.removeFromTop(44.0f);
+        drawLogo(g, top.removeFromLeft(44.0f));
+        top.removeFromLeft(14.0f);
+        g.setColour(gPal.text);
+        g.setFont(juce::Font(juce::FontOptions(21.0f, juce::Font::bold)));
+        g.drawText("Serum Finder", top.removeFromTop(24.0f).toNearestInt(), juce::Justification::centredLeft);
+        g.setColour(gPal.muted);
+        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        g.drawText("Version " + juce::String(JucePlugin_VersionString), top.toNearestInt(), juce::Justification::centredLeft);
+
+        r.removeFromTop(18.0f);
+        const float labelW = 92.0f;
+        auto creditRow = [&](const juce::String& label, const juce::String& value, juce::Rectangle<float>* linkOut) {
+            auto row = r.removeFromTop(22.0f);
+            g.setColour(gPal.muted);
+            g.setFont(juce::Font(juce::FontOptions(13.0f)));
+            g.drawText(label, row.removeFromLeft(labelW).toNearestInt(), juce::Justification::centredLeft);
+            const auto font = juce::Font(juce::FontOptions(13.5f, juce::Font::bold));
+            g.setFont(font);
+            g.setColour(linkOut != nullptr ? gPal.accent : gPal.text);
+            g.drawText(value, row.toNearestInt(), juce::Justification::centredLeft);
+            if (linkOut != nullptr)
+            {
+                const float w = juce::GlyphArrangement::getStringWidth(font, value);
+                *linkOut = row.withWidth(w);
+                if (porterHover)
+                    g.fillRect(row.getX(), row.getCentreY() + 8.0f, w, 1.0f);
+            }
+        };
+        creditRow("Idea", "iBenji", nullptr);
+        creditRow("Built by", "Claude & Gemini", nullptr);
+        creditRow("Port & upkeep", "eternalyouthy", &porterLink);
+
+        r.removeFromTop(14.0f);
+        g.setColour(gPal.border);
+        g.fillRect(r.removeFromTop(1.0f));
+        r.removeFromTop(12.0f);
+
+        r.removeFromBottom(46.0f);  // buttons
+        g.setColour(gPal.muted);
+        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        g.drawFittedText("Works fully offline on your computer - it never goes online "
+                         "and doesn't update itself. New versions are posted on GitHub.\n\n"
+                         "Found a bug or know a fix? Open an issue or a pull request there.",
+                         r.toNearestInt(), juce::Justification::topLeft, 6, 1.0f);
+    }
+
+    void mouseMove(const juce::MouseEvent& e) override
+    {
+        const bool over = porterLink.contains(e.position);
+        if (over != porterHover)
+        {
+            porterHover = over;
+            setMouseCursor(over ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+            repaint();
+        }
+    }
+
+    void mouseExit(const juce::MouseEvent&) override
+    {
+        porterHover = false;
+        setMouseCursor(juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        if (porterLink.contains(e.position))
+            juce::URL(kPorterUrl).launchInDefaultBrowser();
+        else if (!cardBounds().contains(e.getPosition()))
+            owner.showAbout(false);  // click on the dimmed backdrop closes the panel
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::escapeKey)
+        {
+            owner.showAbout(false);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    SerumFinderAudioProcessorEditor& owner;
+    juce::TextButton githubBtn { "Open on GitHub" };
+    juce::TextButton closeBtn { "Close" };
+    juce::Rectangle<float> porterLink;
+    bool porterHover { false };
+};
+
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
@@ -257,9 +430,9 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     setResizeLimits(680, 480, 1400, 1000);
 
     // Header
-    titleLabel.setText("Serum Finder", juce::dontSendNotification);
-    titleLabel.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
-    addAndMakeVisible(titleLabel);
+    brandButton = std::make_unique<BrandButton>();
+    brandButton->onClick = [this] { showAbout(true); };
+    addAndMakeVisible(*brandButton);
 
     statusLabel.setText("Connecting to backend...", juce::dontSendNotification);
     statusLabel.setColour(juce::Label::textColourId, kTextMuted);
@@ -414,6 +587,28 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
     setLookAndFeel(nullptr);
 }
 
+void SerumFinderAudioProcessorEditor::showAbout(bool shouldShow)
+{
+    if (!shouldShow)
+    {
+        // Deferred: this is usually called from inside the overlay's own click handler.
+        juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+        juce::MessageManager::callAsync([safeThis] {
+            if (safeThis != nullptr)
+                safeThis->aboutOverlay.reset();
+        });
+        return;
+    }
+    if (aboutOverlay == nullptr)
+    {
+        aboutOverlay = std::make_unique<AboutOverlay>(*this);
+        addAndMakeVisible(*aboutOverlay);
+    }
+    aboutOverlay->setBounds(getLocalBounds());
+    aboutOverlay->toFront(true);
+    aboutOverlay->grabKeyboardFocus();
+}
+
 void SerumFinderAudioProcessorEditor::setDarkTheme(bool dark)
 {
     gPal = dark ? sf::makeDarkPalette() : sf::makeLightPalette();
@@ -437,7 +632,7 @@ void SerumFinderAudioProcessorEditor::applyThemeColours()
 {
     for (auto* l : { &statusLabel, &volumeLabel, &topKLabel, &queryInfoLabel, &indexStatsLabel })
         l->setColour(juce::Label::textColourId, kTextMuted);
-    for (auto* l : { &titleLabel, &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
+    for (auto* l : { &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
         l->setColour(juce::Label::textColourId, kTextMain);
 }
 
@@ -450,13 +645,6 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRect(0, 0, getWidth(), 48);
     g.setColour(gPal.border);
     g.fillRect(0, 48, getWidth(), 1);
-    auto logo = juce::Rectangle<float>(14.0f, 11.0f, 26.0f, 26.0f);
-    g.setColour(gPal.accent);
-    g.fillRoundedRectangle(logo, 7.0f);
-    g.setColour(gPal.accentText);
-    const float hs[] = { 5.0f, 12.0f, 8.0f, 15.0f, 6.0f };
-    for (int i = 0; i < 5; ++i)
-        g.fillRoundedRectangle(logo.getX() + 5.0f + i * 3.8f, logo.getCentreY() - hs[i] * 0.5f, 2.0f, hs[i], 1.0f);
 
     if (activeTab == ActiveTab::Search)
     {
@@ -520,8 +708,9 @@ void SerumFinderAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds();
     auto header = area.removeFromTop(48).reduced(12, 8);
-    header.removeFromLeft(34);  // logo
-    titleLabel.setBounds(header.removeFromLeft(120));
+    brandButton->setBounds(header.removeFromLeft(158));  // logo + title
+    if (aboutOverlay != nullptr)
+        aboutOverlay->setBounds(getLocalBounds());
     themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
     header.removeFromRight(8);
     settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));

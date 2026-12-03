@@ -107,6 +107,8 @@ private:
     class ResultRowComponent;
     class LibrariesListModel;
     class LibraryRowComponent;
+    class BrandButton;
+    class AboutOverlay;
 
     enum class ActiveTab
     {
@@ -119,6 +121,7 @@ private:
     void applyThemeColours();
     static void repaintAll(juce::Component& c);
     void switchTab(ActiveTab tab);
+    void showAbout(bool shouldShow);
     void updateBackendHealthAsync(bool autoStartIfDown);
     void loadSampleFile(const juce::File& file, bool autoSearch);
     void clearLoadedSample();
@@ -160,8 +163,9 @@ private:
     std::vector<float> loadedWaveformPeaks;
     juce::String currentlyPlayingPath;
 
-    // Header
-    juce::Label titleLabel;
+    // Header (logo + title is a button that opens the About panel)
+    std::unique_ptr<BrandButton> brandButton;
+    std::unique_ptr<AboutOverlay> aboutOverlay;
     juce::Label statusLabel;
     juce::TextButton searchTabBtn { "Search" };
     juce::TextButton settingsTabBtn { "Libraries & Indexer" };
