@@ -3,7 +3,7 @@
 // Shared look for the Serum Finder plugin and SerumFinderSetup.exe:
 // two palettes (dark / light), a LookAndFeel that draws every stock control from the
 // active palette, and the theme choice persisted in %APPDATA%/SerumFinder/ui.json so the
-// installer and the plugin always match.
+// plugin remembers the user's choice (dark by default); the installer always opens light.
 
 #include <JuceHeader.h>
 
@@ -69,7 +69,7 @@ inline bool loadDarkPreference()
 {
     auto v = juce::JSON::parse(uiSettingsFile());
     if (auto* obj = v.getDynamicObject())
-        return obj->getProperty("theme").toString() != "light";
+        return obj->getProperty("plugin_theme").toString() != "light";
     return true;  // dark by default
 }
 
@@ -81,7 +81,7 @@ inline void saveDarkPreference(bool dark)
     auto* obj = v.getDynamicObject();
     if (obj == nullptr)
         v = juce::var(obj = new juce::DynamicObject());
-    obj->setProperty("theme", dark ? "dark" : "light");
+    obj->setProperty("plugin_theme", dark ? "dark" : "light");
     f.replaceWithText(juce::JSON::toString(v, false));
 }
 

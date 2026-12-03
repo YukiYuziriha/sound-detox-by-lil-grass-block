@@ -1067,7 +1067,7 @@ public:
         pyBanner.setBounds(r.removeFromTop(58));
         r.removeFromTop(16);
         auto footer = r.removeFromBottom(44);
-        footerLine = juce::Rectangle<int>(r.getX(), r.getBottom() + 8, r.getWidth(), 1);
+        footerLine = juce::Rectangle<int>(r.getX(), footer.getY() - 8, r.getWidth(), 1);  // in the gap above the buttons
         installBtn.setBounds(footer.removeFromRight(150).reduced(0, 4));
         uninstallBtn.setBounds(footer.removeFromLeft(80).reduced(0, 8));
         summaryArea = footer.reduced(12, 0);
@@ -1465,14 +1465,13 @@ private:
 class InstallerContentComponent : public juce::Component
 {
 public:
-    InstallerContentComponent() : lf(sf::loadDarkPreference())
+    InstallerContentComponent() : lf(false)  // setup always opens in the light theme
     {
         setLookAndFeel(&lf);
         setSize(780, 700);
 
         themeToggle.onClick = [this] {
             lf.setDark(!lf.isDark());
-            sf::saveDarkPreference(lf.isDark());
             sendLookAndFeelChange();
             repaint();
         };

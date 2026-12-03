@@ -25,7 +25,7 @@ Run **`SerumFinderSetup.exe`** from the project root. It walks through three ste
 3. **Done** - FL Studio: `Options -> Manage plugins -> Find installed plugins`, then add
    **Serum Finder** to the Channel Rack.
 
-Dark and light themes (sun / moon button) are shared by the installer and the plugin.
+Both apps have dark and light themes (sun / moon button): setup opens light, the plugin opens dark and remembers your choice.
 
 ## The Plugin
 
