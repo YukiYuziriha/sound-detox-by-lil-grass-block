@@ -376,8 +376,22 @@ def _mutate_s2_tree(tree: dict[str, Any], np_rng: np.random.Generator) -> dict[s
     return mutated
 
 
+def _suppress_windows_crash_dialogs() -> None:
+    """Prevent Windows GPF modal popups from blocking crash-isolated render workers."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        # SEM_FAILCRITICALERRORS (0x0001) | SEM_NOGPFAULTERRORBOX (0x0002)
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+    except Exception:
+        pass
+
+
 def _worker_main(synth_kind: str, plugin_path: str, sample_rate: int, tmp_dir: str) -> int:
     """Crash-isolated worker process: keeps one Serum host alive and renders preset view batches."""
+    _suppress_windows_crash_dialogs()
     tmp_root = Path(tmp_dir)
     tmp_root.mkdir(parents=True, exist_ok=True)
     init_state_path: Path | None = None

@@ -33,7 +33,21 @@ def _exit_when_parent_dies() -> None:
     threading.Thread(target=_watch, daemon=True).start()
 
 
+def _suppress_windows_crash_dialogs() -> None:
+    """Prevent Windows GPF modal popups from blocking crash-isolated render workers."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        # SEM_FAILCRITICALERRORS (0x0001) | SEM_NOGPFAULTERRORBOX (0x0002)
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _suppress_windows_crash_dialogs()
     _exit_when_parent_dies()
     if len(sys.argv) < 2:
         print(json.dumps({"fatal": "Missing job manifest path"}), flush=True)
