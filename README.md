@@ -4,7 +4,7 @@ Local, offline audio-similarity preset finder for **Xfer Serum 1** (`.fxp`) and 
 
 ## How Matching Works
 
-Every preset is rendered (with its own FX, exactly as it ships) at 8 notes, C2..F#5 every 6 semitones, reloading the patch before each note. Each render becomes a fingerprint: a semitone-spaced constant-Q spectrogram of the first 0.6 s after the onset. A dropped sample is fingerprinted the same way and compared against every render, transposed by up to +-4 semitones, so it matches whatever note it was played on. That score is blended with CLAP similarity (`0.3` weight) of the preset preview, which helps rank near-identical patches.
+Every preset is rendered (with its own FX, exactly as it ships) at 10 notes, C1..F#5 every 6 semitones, reloading the patch before each note. Each render becomes a fingerprint: a semitone-spaced constant-Q spectrogram of the first 0.6 s after the onset. A dropped sample is fingerprinted the same way and compared against every render, transposed by up to +-4 semitones, so it matches whatever note it was played on. That score is blended with CLAP similarity (`0.3` weight) of the preset preview, which helps rank near-identical patches.
 
 Matching accuracy on 187 random library presets bounced on non-anchor notes with random length (0.5-1.8 s), velocity and MP3 encoding: **94% correct preset at #1, 98% in the Top-5** (fingerprint alone 91%, CLAP alone 72%, the previous dry-render CLAP pipeline lower still).
 

@@ -6,9 +6,11 @@ To find the actual preset we compare the sound itself:
 
 * Audio is analysed on a semitone-spaced constant-Q axis (MIDI 24..95), so transposing a
   note is a plain shift along the frequency axis.
-* Every preset is rendered at ANCHOR_NOTES (every 6 semitones). A query is compared against
+* Every preset is rendered at ANCHOR_NOTES (C1..F#5, every 6 semitones). A query is compared against
   each anchor with a +-MAX_SHIFT semitone search, so any played note lands within a few
-  semitones of a real render and filter/formant mismatch stays small.
+  semitones of a real render and filter/formant mismatch stays small. In the bass register
+  an anchor *below* the played note matches far better than one above it (0.93 vs 0.76 at
+  3 semitones around A0), so the grid starts at C1 to keep 808s and sub basses covered.
 * Only the first WINDOW_SEC after the onset is used: that part is present in short and long
   notes alike (later on, a released note no longer resembles a held one).
 
@@ -23,7 +25,7 @@ from pathlib import Path
 import librosa
 import numpy as np
 
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
 
 FEATURE_SR = 22050
 HOP = 256
@@ -35,7 +37,7 @@ DB_RANGE = 60.0
 MAX_SHIFT = 4
 FEATURE_DIM = N_BINS * N_SEGMENTS
 
-ANCHOR_NOTES = [36, 42, 48, 54, 60, 66, 72, 78]
+ANCHOR_NOTES = [24, 30, 36, 42, 48, 54, 60, 66, 72, 78]
 ANCHOR_NOTE_SEC = 0.7  # longer than WINDOW_SEC so the release never reaches the window
 ANCHOR_TAIL_SEC = 0.05
 
