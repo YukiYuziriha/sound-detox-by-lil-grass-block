@@ -113,7 +113,7 @@ Command run:
 | **Option B (Larger)** | ~3,999 real + 6,000 `mutated_s1` + 2,000 `mutated_s2` + 4,000 `random_s1` (~15,999) | 12 | ~192,000 | **~8.0 hours** | **~11.7 GB** |
 
 ### Full Render Run (Option A — Approved & Launched)
-- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Live progress: `45` shards (`4,500 / 9,999` presets, `44,949` views, `13` failed/silent, `36.9 presets/min`). All `3,993` `real` presets (`train`/`val`/`test`) are complete; currently rendering `mutated_s1` / `mutated_s2` / `random_s1`.
+- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Live progress: `90` shards (`9,000 / 9,999` presets, `89,907` views, `61` failed/silent, `41.6 presets/min`). All `3,993` `real` presets are complete; finishing the final `~999` synthetic patches.
 - **Command:** `.venv\Scripts\python.exe -m train.render_dataset --out data/train/dataset --mutated-s1 3000 --mutated-s2 1000 --random-s1 2000 --views 10 --workers 8 --shard-size 100 --seed 42`
 
 ---
@@ -165,6 +165,36 @@ Command run:
   - `Ep 02/2`: `loss=3.3614` (`1.9s`), `val_real(n=625)=28.0% / 45.1%`, `bass_low(n=108)=44.4% / 70.4%`
   - Saved `best.pt` and `summary.json` cleanly (smoke artifacts cleaned afterward).
 
-### Full Real-Only Run & Next
-- **Launched `full_real_only_b32`** (`--sources real`, `base_ch=32`, `emb_dim=192`, `P=48/K=4`, `60` epochs) + automatic Stage 4 evaluation via `eval_model.py` (`10/6/4/2` anchors) and `eval_real_samples.py` (with & without `src/preprocess.py`).
-- Once `task-181` completes all `~9,999` presets (`real + mutated + random`), train `full_all_b32` and compare directly against `full_real_only_b32` and the `FEATURE_VERSION=3` baseline.
+### Full Real-Only Model (`full_real_only_b32`) — Stage 4 Eval Results
+
+- **Training:** `--sources real` (`train=2,614` presets / `26,112` views, `val=630` presets / `6,291` views), `cqt`, `base_ch=32`, `emb_dim=192`, `attn_stat`, `P=48/K=4`, `60` epochs, `1,113,529` params.
+- **Validation (`val` split):** Best epoch `56` (`val_real(n=3078) = 89.1% / 95.7%`, `val_bass_low(n=382) = 92.7% / 98.2%`; ep `60` reached `val_bass_low = 93.7% / 98.7%`).
+- **CPU query embedding latency (with render workers active):** `~21–28 ms/query` in PyTorch CPU (`8.04 ms` in ONNX at 8 threads).
+
+#### Benchmark Comparison (`10` anchors, `T1 / T5 / T7`, pool=`3,760` or `200`)
+
+| Suite | `n` | Baseline (`v3`) | Model Only (`full_real_only_b32`) | Best Blend (`model + fp + clap`) | Blend Weights `(m, fp, c)` | Held-out (`val+test`) Blend |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `subset200` (`seed=1234`) | 199 | 94.5% / 97.5% / 98.0% | 97.0% / 99.5% / 99.5% | **98.5% / 100.0% / 100.0%** | `(1.0, 0.75, 1.0)` | 98.6% / 100.0% / 100.0% |
+| `subset200` (`seed=5678`) | 98 | 93.9% / 98.0% / 98.0% | 99.0% / 100.0% / 100.0% | **100.0% / 100.0% / 100.0%** | `(1.0, 0.0, 0.5)` | 100.0% / 100.0% / 100.0% |
+| `full` (`seed=1234`) | 199 | 79.4% / 88.9% / 91.5% | 89.9% / 96.5% / 97.0% | **96.0% / 98.0% / 98.0%** | `(1.0, 0.5, 1.0)` | **97.3% / 98.6% / 98.6%** |
+| `full` (`seed=5678`) | 98 | 73.5% / 87.8% / 91.8% | 88.8% / 95.9% / 98.0% | **95.9% / 98.0% / 99.0%** | `(1.0, 0.75, 1.0)` | **96.4% / 100.0% / 100.0%** |
+| `bass-low` (`seed=1234`) | 200 | 67.5% / 80.5% / 82.5% | 89.0% / 97.5% / 99.0% | **93.0% / 99.5% / 99.5%** | `(1.0, 0.75, 0.0)` | **94.9% / 100.0% / 100.0%** |
+| `bass-low` (`seed=5678`) | 100 | 74.0% / 85.0% / 85.0% | 89.0% / 98.0% / 98.0% | **96.0% / 98.0% / 98.0%** | `(1.0, 0.75, 0.0)` | **96.6% / 96.6% / 96.6%** |
+| `real_samples` (user, clean) | 22 | 77.3% / 81.8% / 81.8% | 86.4% / 90.9% / 90.9% | **90.9% / 95.5% / 95.5%** | `(1.0, 0.5, 1.0)` | **83.3% / 91.7% / 91.7%** *(vs 58.3%)* |
+
+#### Anchor-Count Reduction Ablation (`full_real_only_b32`, Blend `T1 / T5 / T7`, `Model-only T1`)
+
+| Anchors | `subset200 (1234)` | `full (1234)` | `bass-low (1234)` | `full (5678)` | `bass-low (5678)` |
+| ---: | --- | --- | --- | --- | --- |
+| **10** | 98.5% / 100.0% / 100.0% *(m 97.0%)* | **96.0% / 98.0% / 98.0%** *(m 89.9%)* | 93.0% / 99.5% / 99.5% *(m 89.0%)* | **95.9% / 98.0% / 99.0%** *(m 88.8%)* | 96.0% / 98.0% / 98.0% *(m 89.0%)* |
+| **6** | **99.0% / 100.0% / 100.0%** *(m 97.0%)* | 93.0% / 97.5% / 98.0% *(m 86.9%)* | 93.0% / 99.5% / 100.0% *(m 87.5%)* | 93.9% / 96.9% / 98.0% *(m 87.8%)* | **97.0% / 98.0% / 98.0%** *(m 88.0%)* |
+| **4** | — | 92.5% / 96.5% / 97.0% *(m 83.4%)* | **93.5% / 99.0% / 99.5%** *(m 86.0%)* | 90.8% / 98.0% / 99.0% *(m 83.7%)* | 95.0% / 98.0% / 98.0% *(m 86.0%)* |
+| **2** | — | 87.4% / 95.0% / 95.0% *(m 68.3%)* | 91.0% / 99.0% / 99.0% *(m 78.5%)* | 86.7% / 94.9% / 96.9% *(m 68.4%)* | 91.0% / 96.0% / 97.0% *(m 76.0%)* |
+
+- **User Real Samples (`eval_real22.json`, `n=22`) highlights:**
+  - `3.wav` (`LD - Just Dance`, val): rank `8 -> 1`; `7.wav` (`TSP_S2PH_Lead_hype`, Serum 2 val): rank `25 -> 1`; `20.wav` (`CHRD - Got The Loot`, chords val): rank `15 -> 1`; `2.wav` (`PD - Detuned & Sad `, val): rank `5 -> 4`. Only `17.wav` (`BA - Reese's Pieces`, val) slipped (`11 -> 35`, beaten by `BA - Insanity Reese`).
+  - **Stage 3 preprocessing finding:** Enabling `src/preprocess.py` (`--use-preprocess`) on those 22 mostly-clean samples dropped accuracy (`90.9% -> 81.8%` blend, `86.4% -> 59.1%` model) because `detect_note_segments()` over-split pads/leads into short fragments and `max` aggregation let noisy slices match unrelated presets. Stage 3 segmentation needs stricter multi-note gating and score voting/averaging instead of `max`.
+
+### Next
+- Wait for `task-181` to finish the last `~999` synthetic presets (`90/100` shards done), then train `full_all_b32` (`real + mutated_s1 + mutated_s2 + random_s1`) to measure the gain from synthetic patches, and build `queries-realistic-1234-120` via `train/build_realistic_eval.py`.
