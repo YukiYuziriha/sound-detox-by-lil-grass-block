@@ -334,7 +334,7 @@ public:
 
     juce::Rectangle<int> cardBounds() const
     {
-        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(372, getHeight() - 32));
+        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(436, getHeight() - 32));
     }
 
     void resized() override
@@ -399,8 +399,10 @@ public:
         g.setFont(juce::Font(juce::FontOptions(13.0f)));
         g.drawFittedText("Works fully offline on your computer - it never goes online "
                          "and doesn't update itself. New versions are posted on GitHub.\n\n"
+                         "New preset folders or a new version? Just run the setup again (download it "
+                         "from GitHub if you lost it) - only new presets get indexed.\n\n"
                          "Found a bug or know a fix? Open an issue or a pull request there.",
-                         r.toNearestInt(), juce::Justification::topLeft, 6, 1.0f);
+                         r.toNearestInt(), juce::Justification::topLeft, 9, 1.0f);
     }
 
     void mouseMove(const juce::MouseEvent& e) override

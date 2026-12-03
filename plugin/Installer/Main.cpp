@@ -464,14 +464,22 @@ public:
     std::function<void(bool ok, bool paused, const juce::String& message, const Progress& last)> onFinished;
 
     explicit IndexRunner(juce::File root) : juce::Thread("SerumFinderIndexer"), projectRoot(std::move(root)) {}
-    ~IndexRunner() override { stop(); }
-
-    void stop()
+    ~IndexRunner() override
     {
-        // run() polls threadShouldExit() every 50 ms and kills the process itself; killing it
-        // here as well would race the reader thread on the same ChildProcess.
-        signalThreadShouldExit();
+        requestStop();
         stopThread(5000);
+    }
+
+    // Non-blocking: safe to call on the message thread. Killing the indexer unblocks the reader
+    // (readProcessOutput waits for data or process exit), so run() then reports "paused" through
+    // onFinished. On Windows ChildProcess::kill() is just TerminateProcess, so it doesn't race the
+    // reader; the lock only covers process.start() vs kill().
+    void requestStop()
+    {
+        signalThreadShouldExit();
+        const juce::ScopedLock sl(processLock);
+        if (started)
+            process.kill();
     }
 
     void run() override
@@ -484,15 +492,26 @@ public:
             finish(false, false, "Python environment not found: " + pyExe.getFullPathName(), last);
             return;
         }
-        if (!process.start(juce::StringArray { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" },
-                           juce::ChildProcess::wantStdOut))
+        {
+            const juce::ScopedLock sl(processLock);
+            if (threadShouldExit())
+            {
+                finish(false, true, "Paused", last);
+                return;
+            }
+            started = process.start(juce::StringArray { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" },
+                                    juce::ChildProcess::wantStdOut);
+        }
+        if (!started)
         {
             finish(false, false, "Failed to start the indexer.", last);
             return;
         }
 
         juce::String pending;
-        char buf[4096];
+        // JUCE's Windows readProcessOutput() blocks until the whole buffer is filled (or the process
+        // exits), so read a byte at a time: progress lines then arrive as soon as they're printed.
+        char buf[1];
         while (!threadShouldExit())
         {
             const int n = process.readProcessOutput(buf, (int) sizeof(buf));
@@ -550,6 +569,8 @@ private:
 
     juce::File projectRoot;
     juce::ChildProcess process;
+    juce::CriticalSection processLock;
+    bool started = false;
 };
 
 const sf::Palette& paletteOf(const juce::Component& c)
@@ -1347,7 +1368,7 @@ private:
 class IndexPage : public juce::Component
 {
 public:
-    std::function<void()> onPauseResume, onFinishLater;
+    std::function<void()> onPauseResume, onFinishLater, onContinueAnyway;
 
     IndexPage()
     {
@@ -1356,6 +1377,10 @@ public:
         styleButton(pauseBtn, sf::kGhost);
         pauseBtn.onClick = [this] { if (onPauseResume) onPauseResume(); };
         addAndMakeVisible(pauseBtn);
+        styleButton(skipBtn, sf::kGhost);
+        skipBtn.setTooltip("Stop indexing and use the plugin with the presets indexed so far");
+        skipBtn.onClick = [this] { if (onContinueAnyway) onContinueAnyway(); };
+        addAndMakeVisible(skipBtn);
         styleButton(laterBtn, sf::kLink);
         laterBtn.onClick = [this] { if (onFinishLater) onFinishLater(); };
         addChildComponent(laterBtn);
@@ -1366,6 +1391,9 @@ public:
     void setRunning(bool running)
     {
         paused = !running;
+        pausing = false;
+        pauseBtn.setEnabled(true);
+        skipBtn.setEnabled(true);
         pauseBtn.setButtonText(running ? "Pause" : "Resume");
         styleButton(pauseBtn, running ? sf::kGhost : sf::kPrimary);
         laterBtn.setVisible(!running);
@@ -1374,6 +1402,18 @@ public:
         pauseBtn.repaint();
         repaint();
     }
+
+    // Pause was clicked: the indexer is being stopped. Locks the buttons until it reports back.
+    void setPausing()
+    {
+        pausing = true;
+        pauseBtn.setEnabled(false);
+        skipBtn.setEnabled(false);
+        pauseBtn.setButtonText(u8("Pausing\xe2\x80\xa6"));
+        repaint();
+    }
+
+    bool isPausing() const { return pausing; }
 
     void setError(const juce::String& message)
     {
@@ -1471,16 +1511,43 @@ public:
         g.setColour(p.text);
         g.setFont(uiFont(13.0f, true));
         g.drawText(progress >= 0.0 ? juce::String(juce::roundToInt(progress * 100.0)) + "%" : "", info, juce::Justification::centredLeft);
+        const bool halted = paused || pausing;
+        g.setColour(halted ? p.warning : p.muted);
+        g.setFont(uiFont(13.0f, halted));
+        g.drawText(pausing ? u8("Pausing\xe2\x80\xa6") : (paused ? "Paused" : etaText), info, juce::Justification::centredRight);
+        auto cur = r.removeFromTop(20);
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawText(paused ? "Paused" : etaText, info, juce::Justification::centredRight);
-        auto cur = r.removeFromTop(20);
-        g.drawText(errorText.isNotEmpty() ? juce::String() : (paused ? juce::String() : last.current), cur, juce::Justification::centredLeft, true);
+        if (errorText.isEmpty() && !halted)
+            g.drawText(last.current, cur, juce::Justification::centredLeft, true);
+        r.removeFromTop(6);
+
         if (errorText.isNotEmpty())
         {
             g.setColour(p.danger);
             g.drawFittedText(errorText, r.removeFromTop(40), juce::Justification::topLeft, 2);
         }
+        else if (halted)
+        {
+            // yellow status strip, same style as the banner above
+            auto strip = r.removeFromTop(34);
+            g.setColour(p.warning.withAlpha(p.dark ? 0.12f : 0.14f));
+            g.fillRoundedRectangle(strip.toFloat(), 8.0f);
+            g.setColour(p.warning);
+            g.fillRoundedRectangle(strip.removeFromLeft(4).toFloat(), 2.0f);
+            g.setColour(p.text);
+            g.setFont(uiFont(13.0f, true));
+            g.drawText(pausing ? u8("Pausing\xe2\x80\xa6 stopping the presets in progress.")
+                               : u8("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue."),
+                       strip.reduced(12, 0), juce::Justification::centredLeft, true);
+            r.removeFromTop(10);
+        }
+
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawFittedText("This can take a while: every preset has to be played and analysed once, so the time depends on "
+                         "how many presets you have. It's what lets the plugin find matches instantly later.",
+                         r.removeFromTop(40), juce::Justification::topLeft, 2);
     }
 
     void resized() override
@@ -1491,6 +1558,8 @@ public:
         progressBar.setBounds(r.removeFromTop(10));
         auto footer = getLocalBounds().reduced(28, 18).removeFromBottom(44);
         pauseBtn.setBounds(footer.removeFromRight(130).reduced(0, 4));
+        footer.removeFromRight(10);
+        skipBtn.setBounds(footer.removeFromRight(160).reduced(0, 4));
         laterBtn.setBounds(footer.removeFromLeft(220).reduced(0, 8));
     }
 
@@ -1498,11 +1567,11 @@ public:
 
 private:
     juce::ProgressBar progressBar { progress };
-    juce::TextButton pauseBtn { "Pause" }, laterBtn { "Close and finish later" };
+    juce::TextButton pauseBtn { "Pause" }, skipBtn { "Continue anyway" }, laterBtn { "Close and finish later" };
     IndexRunner::Progress last;
     juce::String installedTo, etaText, errorText;
     juce::Rectangle<int> progressArea;
-    bool paused = false;
+    bool paused = false, pausing = false;
 };
 
 // ---------------------------------------------------------------- Step 3
@@ -1518,10 +1587,15 @@ public:
         addAndMakeVisible(finishBtn);
     }
 
-    void setSummary(int indexed, int skipped)
+    // total > 0 means indexing was cut short with "Continue anyway".
+    void setSummary(int indexed, int skipped, int total = 0)
     {
-        summary = withThousands(indexed) + " presets indexed" +
-                  (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped (silent or failed to render)" : juce::String());
+        if (total > 0)
+            summary = withThousands(indexed) + " of " + withThousands(total) + " presets indexed" +
+                      u8(" \xc2\xb7 ") + "the plugin searches only these for now";
+        else
+            summary = withThousands(indexed) + " presets indexed" +
+                      (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped (silent or failed to render)" : juce::String());
         repaint();
     }
 
@@ -1768,7 +1842,12 @@ public:
 
         setup.onInstall = [this] { install(); };
         setup.onUninstall = [this] { uninstall(); };
-        indexPage.onPauseResume = [this] { runner != nullptr ? pauseIndexing() : startIndexing(); };
+        indexPage.onPauseResume = [this] {
+            if (indexPage.isPausing())
+                return;
+            runner != nullptr ? pauseIndexing() : startIndexing();
+        };
+        indexPage.onContinueAnyway = [this] { confirmContinueAnyway(); };
         indexPage.onFinishLater = [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); };
         done.onFinish = [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); };
         addAndMakeVisible(setup);
@@ -1932,11 +2011,51 @@ private:
 
     void pauseIndexing()
     {
+        if (runner == nullptr)
+            return;
+        indexPage.setPausing();
+        runner->requestStop();  // non-blocking; run() then reports "paused" through onFinished
+    }
+
+    void confirmContinueAnyway()
+    {
+        if (dialog.isShowing())
+            return;
+        const int indexed = lastProgress.indexed, total = lastProgress.total;
+        ConfirmOverlay::Spec s;
+        s.title = "Continue without the rest?";
+        s.message = (total > 0 ? "Only " + withThousands(indexed) + " of " + withThousands(total) + " presets are indexed. "
+                               : juce::String("Indexing hasn't finished. "))
+                    + "The plugin will search only among the presets indexed so far.\n\n"
+                      "To add the rest (or new preset folders) later, just run this setup again - "
+                      "it picks up where it left off.";
+        s.primary = "Keep indexing";
+        s.secondary = "Continue anyway";
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
-        juce::MessageManager::callAsync([safe] {
-            if (safe != nullptr && safe->runner != nullptr)
-                safe->runner->stop();  // run() then reports "paused" through onFinished
+        dialog.show(s, [safe](bool keep) {
+            if (safe == nullptr || keep)
+                return;
+            safe->finishEarly();
         });
+    }
+
+    void finishEarly()
+    {
+        if (runner != nullptr)
+        {
+            skipToDone = true;
+            indexPage.setPausing();
+            runner->requestStop();  // onFinished then shows the Done page
+            return;
+        }
+        showDonePartial();
+    }
+
+    void showDonePartial()
+    {
+        skipToDone = false;
+        done.setSummary(lastProgress.indexed, lastProgress.failed, lastProgress.total);
+        showStep(2);
     }
 
     void onProgress(const IndexRunner::Progress& p)
@@ -1953,7 +2072,8 @@ private:
         juce::String eta;
         const double elapsedSec = (juce::Time::getMillisecondCounterHiRes() - runStartMs) / 1000.0;
         const int doneThisRun = doneCount - doneAtStart;
-        if (doneThisRun >= 20 && elapsedSec > 5.0)
+        const int needSamples = juce::jlimit(1, 20, p.total - doneAtStart);  // fewer than 20 left: don't wait for 20
+        if (doneThisRun >= needSamples && elapsedSec > 5.0)
         {
             const int minutes = (int) std::ceil((p.total - doneCount) * (elapsedSec / doneThisRun) / 60.0);
             eta = "about " + juce::String(juce::jmax(1, minutes)) + " min left";
@@ -1970,8 +2090,14 @@ private:
             lastProgress = p;
         if (ok)
         {
+            skipToDone = false;
             done.setSummary(lastProgress.indexed, lastProgress.failed);
             showStep(2);
+            return;
+        }
+        if (skipToDone)
+        {
+            showDonePartial();
             return;
         }
         indexPage.setRunning(false);
@@ -1992,6 +2118,7 @@ private:
     IndexRunner::Progress lastProgress;
     double runStartMs = 0.0;
     int doneAtStart = -1;
+    bool skipToDone = false;
 };
 
 class InstallerWindow : public juce::DocumentWindow
