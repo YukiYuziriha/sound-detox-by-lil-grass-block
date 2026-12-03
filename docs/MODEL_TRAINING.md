@@ -133,13 +133,24 @@ Command run:
 - [`train/build_realistic_eval.py`](file:///C:/Users/rando/Desktop/serum-finder/train/build_realistic_eval.py): Stage 3 realistic query suite builder (`120` queries: `30` melodies, `30` chords, `30` drum-mixed at SNR `+3/+6/+10 dB`, `30` cut-tail + heavy FX).
 - [`src/preprocess.py`](file:///C:/Users/rando/Desktop/serum-finder/src/preprocess.py): Stage 3 selective HPSS percussion cleaning (`perc_ratio >= 0.30`) + multi-note onset segmentation (`detect_note_segments`).
 
-### Early GPU Pilot Ablations (`max_shards=7`: `393` train, `138` held-out val, `50` epochs, `P=32, K=4`)
+### Early GPU Pilot Ablations (`max_shards=7`: `393` train, `138` held-out val, `50` epochs)
 
-| Run | Frontend | Pool | Params | Best Ep | `val_real` (`n=645`) T1 / T5 / T7 | `val_bass_low` (`n=108`) T1 / T5 / T7 | Status |
-| --- | --- | --- | ---: | ---: | --- | --- | --- |
-| `pilot_cqt_1ch` | `cqt` (1ch) | `attn_stat` | 637,155 | 39 | **83.1% / 94.0% / 95.2%** | **94.4% / 100.0% / 100.0%** | Done |
-| `pilot_mel_1ch` | `mel` (1ch) | `attn_stat` | 637,155 | 43 | 81.1% / 92.6% / 94.7% | 94.4% / 99.1% / 99.1% | Done |
-| `pilot_cqt_2ch` | `cqt+pitch` (2ch) | `attn_stat` | 637,371 | 30+ | 78.8% / 92.1% (at ep 36/50) | 91.7% / 100.0% | Running (`task-275`) |
+| Run | Config | Params | Best Ep | `val_real` (`n=645`) T1 / T5 / T7 | `val_bass_low` (`n=108`) T1 / T5 / T7 | CPU ONNX (4t) |
+| --- | --- | ---: | ---: | --- | --- | ---: |
+| `pilot_cqt_1ch` | `cqt`, `b24`, `e192`, `attn_stat`, `P32/K4` | 637,155 | 39 | 83.1% / 94.0% / 95.2% | 94.4% / 100.0% / 100.0% | 8.05 ms (`2.57 MB`) |
+| `pilot_mel_1ch` | `mel`, `b24`, `e192`, `attn_stat`, `P32/K4` | 637,155 | 43 | 81.1% / 92.6% / 94.7% | 94.4% / 99.1% / 99.1% | — |
+| `pilot_cqt_2ch` | `cqt+pitch`, `b24`, `e192`, `attn_stat`, `P32/K4` | 637,371 | 44 | 78.8% / 93.8% / 94.9% | 88.9% / 100.0% / 100.0% | — |
+| `pilot_gem` | `cqt`, `b24`, `e192`, `gem`, `P32/K4` | 618,435 | 44 | 82.8% / 93.6% / 94.7% | 95.4% / 100.0% / 100.0% | — |
+| `pilot_emb128` | `cqt`, `b24`, `e128`, `attn_stat`, `P32/K4` | 624,803 | 50 | 83.1% / 93.8% / 95.5% | 95.4% / 100.0% / 100.0% | 7.91 ms (`2.52 MB`) |
+| `pilot_emb256` | `cqt`, `b24`, `e256`, `attn_stat`, `P32/K4` | 649,507 | 50 | 82.8% / 94.3% / 95.5% | **96.3% / 100.0% / 100.0%** | 8.68 ms (`2.62 MB`) |
+| **`pilot_base32`** | `cqt`, `b32`, `e192`, `attn_stat`, `P32/K4` | 1,113,529 | 42 | **84.0% / 94.6% / 95.7%** | 94.4% / 100.0% / 100.0% | 11.86 ms (`4.47 MB`; `8.04 ms` at 8t) |
+| `pilot_p64_k2` | `cqt`, `b24`, `e192`, `attn_stat`, `P64/K2` | 637,155 | 50 | 68.5% / 88.4% / 90.7% | 82.4% / 97.2% / 99.1% | — |
+
+**Key pilot takeaways:**
+1. **`cqt` (1ch) > `mel` (+2.0 pp T1) > `cqt+pitch` (+4.3 pp T1).** Adding an explicit pitch-salience channel hurts held-out generalization.
+2. **`K=4` views/preset (`P32/K4`) beats `K=2` (`P64/K2`) by +14.6 pp Top-1** (`83.1%` vs `68.5%`) at identical 128-clip batch size.
+3. **`attn_stat` pooling slightly outperforms `gem`** (`83.1%` vs `82.8%`).
+4. **`base_ch=32` (`pilot_base32`) wins overall** (**84.0% / 94.6% / 95.7%** `val_real`), staying `~8.0 ms` on 8 CPU threads (`4.47 MB` ONNX), while `base_ch=24` (`emb128`/`emb192`) runs `< 8.1 ms` even on 4 threads.
 
 ### Unit & Smoke Test Verification (`.venv-train`, RTX 2060)
 - **Model footprint & CPU speed (`base_ch=24`, `emb_dim=192`, `pool=attn_stat`):**
@@ -152,4 +163,4 @@ Command run:
   - Saved `best.pt` and `summary.json` cleanly (smoke artifacts cleaned afterward).
 
 ### Next
-- Wait for Option A dataset render (`task-181`, ~4 hours remaining) to finish, then run the full training + ablation matrix (`CQT` vs `Mel`, `pitch_channel`, `emb_dim`, `with/without random_s1`, `views/preset`, `10/6/4/2` anchors) and evaluate on `eval_model.py`.
+- Once `task-181` finishes the `~4,000` real presets (~10 more shards), run an intermediate full-real-library training (`--sources real`) and benchmark via `eval_model.py` + `eval_real_samples.py`; then once all `~9,999` presets complete, run the final training + `with vs without random/mutated` and `views/preset` and `10/6/4/2` anchor ablations.
