@@ -8,8 +8,8 @@
 
 - [done] **Stage 0: Baseline and plan** — Verify GPU/CUDA training environment, establish pack-level zero-leakage split (`train`/`val`/`test`), and record full baseline breakdown (`subset200`, `full`, `bass-low`, `seed=1234` & `seed=5678`).
 - [in_progress] **Stage 1: Dataset generation** — Build resumable crash-isolated `train/render_dataset.py` (real + factory + train-only mutated S1/S2 + random S1 patches), run dry-run benchmark, and confirm time/disk estimate with the user before full rendering.
-- [pending] **Stage 2: Input features and augmentation** — Log-CQT / log-mel + optional pitch channel + on-the-fly augmentations (gain, MP3, EQ tilt, reverb/delay, time/onset jitter, noise, truncation, drum-loop mixing).
-- [pending] **Stage 3: Model and training** — Small CNN + GeM/attention pooling (<5M params, <10 ms CPU) with supervised contrastive / NT-Xent loss + hard-negative mining; ablations on CQT vs mel, embedding size, random patches, views/preset, and 10/6/4/2 anchor counts.
+- [in_progress] **Stage 2: Input features and augmentation** — Log-CQT / log-mel + optional pitch channel + on-the-fly augmentations (gain, MP3, EQ tilt, reverb/delay, time/onset jitter, noise, truncation, drum-loop mixing).
+- [in_progress] **Stage 3: Model and training** — Small CNN + GeM/attention pooling (<5M params, <10 ms CPU) with supervised contrastive / NT-Xent loss + hard-negative mining; ablations on CQT vs mel, embedding size, random patches, views/preset, and 10/6/4/2 anchor counts.
 - [pending] **Stage 4: Evaluation against the current system** — Benchmark model alone and blended with fingerprint + CLAP across in-distribution, held-out, bass-low, and fewer-anchor variants; check <0.5 s latency.
 - [pending] **Stage 5: Integration** — Export ONNX/TorchScript, integrate into `src/features.py`, `src/renderer.py`, `src/indexer.py`, `src/search.py`, bump `FEATURE_VERSION` once, update installer time estimate (`plugin/Installer/Main.cpp`), keep API fields compatible.
 - [pending] **Stage 6: Ship** — Ask user before full re-index, run final full benchmark, update `docs/MODEL_TRAINING.md`, `docs/ALGO_PROGRESS.md`, and `README.md`, commit and push.
@@ -111,3 +111,35 @@ Command run:
 | --- | --- | ---: | ---: | --- | ---: |
 | **Option A (Recommended)** | ~3,999 real + 3,000 `mutated_s1` + 1,000 `mutated_s2` + 2,000 `random_s1` (~9,999) | 10 | ~100,000 | **~4.1–4.5 hours** | **~6.1 GB** |
 | **Option B (Larger)** | ~3,999 real + 6,000 `mutated_s1` + 2,000 `mutated_s2` + 4,000 `random_s1` (~15,999) | 12 | ~192,000 | **~8.0 hours** | **~11.7 GB** |
+
+### Full Render Run (Option A — Approved & Launched)
+- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Progress at pipeline smoke-test time: `4` shards (`400 / 9,999` presets, `3,988` views, `227.5 MB`, `0` failures, `28.3 presets/min`).
+- **Command:** `.venv\Scripts\python.exe -m train.render_dataset --out data/train/dataset --mutated-s1 3000 --mutated-s2 1000 --random-s1 2000 --views 10 --workers 8 --shard-size 100 --seed 42`
+
+---
+
+## Stage 2 & Stage 3 — Training Pipeline & Smoke Test
+
+### Implemented Modules
+- [`train/drums.py`](file:///C:/Users/rando/Desktop/serum-finder/train/drums.py): deterministic procedural generator caching `128` 2.0-second `22,050 Hz` drum loops (`data/train/drum_bank.npz`, house/trap/breakbeat/pop, 90–175 BPM).
+- [`train/features_aug.py`](file:///C:/Users/rando/Desktop/serum-finder/train/features_aug.py):
+  - `AudioFrontend`: pure-PyTorch multi-resolution semitone CQT (`96` bins, MIDI `21..116`, `88` frames) and 96-bin Mel spectrogram, forced in `float32` (preventing STFT power overflow under fp16 AMP), plus optional 2nd harmonic-salience pitch channel.
+  - `WaveformAugmentor`: gain (`-12..+12 dB`), truncation (`0.18..0.85 s`), onset jitter (`-15..+25 ms`), EQ tilt + bell, synthetic reverb IR bank (64 IRs), slap/sync delay, white/pink noise, RAM MP3 roundtrip, drum-loop mixing (`0..15 dB` SNR), and same-preset chord layering (`5.07 ms/clip` CPU avg).
+  - `SpecAugment`: mild GPU time/freq masking.
+- [`train/model.py`](file:///C:/Users/rando/Desktop/serum-finder/train/model.py): `TimbreEncoder` (4-stage SE-ResNet + `attn_stat` or `gem` pooling, L2-normalized `192`-dim embedding) + ONNX export (`opset 17`) & CPU `onnxruntime` benchmark.
+- [`train/dataset.py`](file:///C:/Users/rando/Desktop/serum-finder/train/dataset.py): `ShardAudioIndex` (safe concurrent reading of completed shards), `compute_fp_hard_negatives`, `PresetBatchSampler` (hard-negative clusters + unstable repeat pairs), `ContrastivePresetDataset`, `EvalClipDataset`.
+- [`train/train_encoder.py`](file:///C:/Users/rando/Desktop/serum-finder/train/train_encoder.py): AMP SupCon trainer with duplicate-group masking, online hard-negative mining, and held-out `val_real` / `val_bass_low` / `val_random` tracking.
+- [`train/eval_model.py`](file:///C:/Users/rando/Desktop/serum-finder/train/eval_model.py): Stage 4 evaluator against cached `eval-matching` suites (`10/6/4/2` anchors, model-only & blended weight sweeps, split breakdowns, CPU latency).
+
+### Unit & Smoke Test Verification (`.venv-train`, RTX 2060)
+- **Model footprint & CPU speed (`base_ch=24`, `emb_dim=192`, `pool=attn_stat`):**
+  - Parameters: **`637,155`** (`< 5M` target).
+  - ONNX size: **`2.57 MB`**.
+  - CPU `onnxruntime` median latency (while 8 render workers run in background): **`8.32 ms/clip`** (`4` threads; `5.62 ms/clip` at `8` threads for `base_ch=24`, vs `12.15 ms` for `base_ch=32` at `4` threads).
+- **2-epoch smoke test on first 4 shards (`train=108` presets / `1,072` views, `val=134` presets / `1,336` views):**
+  - `Ep 01/2`: `loss=4.1364` (`2.8s`), `val_real(n=625)=26.9% / 48.2%`, `bass_low(n=108)=46.3% / 69.4%`
+  - `Ep 02/2`: `loss=3.3614` (`1.9s`), `val_real(n=625)=28.0% / 45.1%`, `bass_low(n=108)=44.4% / 70.4%`
+  - Saved `best.pt` and `summary.json` cleanly (smoke artifacts cleaned afterward).
+
+### Next
+- Wait for Option A dataset render (`task-181`, ~4 hours remaining) to finish, then run the full training + ablation matrix (`CQT` vs `Mel`, `pitch_channel`, `emb_dim`, `with/without random_s1`, `views/preset`, `10/6/4/2` anchors) and evaluate on `eval_model.py`.
