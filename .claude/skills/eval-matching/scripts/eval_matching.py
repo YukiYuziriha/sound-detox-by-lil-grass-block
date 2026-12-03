@@ -19,6 +19,7 @@ import argparse
 import json
 import random
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -50,6 +51,49 @@ def is_bass_preset(item: dict) -> bool:
     return bool(_BASS_PATTERN.search(name) or _BASS_PATTERN.search(parent_name))
 
 
+_WORKER_PREFIX = "__SF_JSON__:"
+
+
+def _run_render_worker(synth: str, plugin_path: str, sample_rate: int) -> int:
+    """Persistent crash-isolated subprocess that renders single-note MP3 queries over stdin/stdout."""
+    try:
+        sess = BatchHostSession(synth, Path(plugin_path), sample_rate=sample_rate)
+        print(_WORKER_PREFIX + json.dumps({"event": "ready"}), flush=True)
+    except Exception as exc:
+        print(_WORKER_PREFIX + json.dumps({"event": "init_error", "error": str(exc)}), flush=True)
+        return 1
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        try:
+            sess.load_preset(Path(req["preset_path"]))
+            audio = postprocess_audio(
+                sess.render_note(int(req["note"]), float(req["length"]), 0.4, int(req["velocity"])),
+                sample_rate,
+            )
+            sf.write(str(req["out_path"]), audio.T, sample_rate, format="MP3")
+            print(_WORKER_PREFIX + json.dumps({"ok": True}), flush=True)
+        except SilentRenderError:
+            print(_WORKER_PREFIX + json.dumps({"ok": False, "silent": True}), flush=True)
+        except Exception as exc:
+            print(_WORKER_PREFIX + json.dumps({"ok": False, "silent": False, "error": str(exc)}), flush=True)
+    return 0
+
+
+def _read_worker_msg(proc: subprocess.Popen[str]) -> dict | None:
+    assert proc.stdout is not None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if line.startswith(_WORKER_PREFIX):
+            return json.loads(line[len(_WORKER_PREFIX) :])
+
+
 def render_queries(
     engine: PresetSearchEngine,
     candidates: list[int],
@@ -58,7 +102,7 @@ def render_queries(
     out_dir: Path,
     notes: list[int] = QUERY_NOTES,
 ) -> list[dict]:
-    """Bounce up to n presets (in seeded order) to MP3 queries; returns manifest items."""
+    """Bounce up to n presets (in seeded order) to MP3 queries in crash-isolated workers."""
     cfg = engine.config
     rng = random.Random(seed)
     order = candidates[:]
@@ -66,40 +110,112 @@ def render_queries(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     plugins = {"serum1": cfg.serum1_plugin_path, "serum2": cfg.serum2_plugin_path}
-    sessions: dict[str, BatchHostSession] = {}
-    items: list[dict] = []
-    for idx in order:
-        if len(items) >= n:
-            break
-        meta = engine._presets[idx]
-        synth = meta.get("synth", "serum1")
-        preset_path = Path(meta["preset_path"])
-        if not preset_path.is_file() or plugins.get(synth) is None:
-            continue
-        if synth not in sessions:
-            sessions[synth] = BatchHostSession(synth, plugins[synth], sample_rate=cfg.sample_rate)
-        sess = sessions[synth]
+    workers: dict[str, subprocess.Popen[str]] = {}
 
-        note = rng.choice(notes)
-        length = round(rng.uniform(0.5, 1.8), 2)
-        velocity = rng.randint(70, 127)
-        try:
-            sess.load_preset(preset_path)
-            audio = postprocess_audio(sess.render_note(note, length, 0.4, velocity), cfg.sample_rate)
-        except SilentRenderError:
-            continue
-        except Exception as exc:  # a broken preset should not end the benchmark
-            print(f"  skip {meta['preset_name']}: {exc}", file=sys.stderr)
-            continue
-
-        out = out_dir / f"q{len(items):04d}.mp3"
-        sf.write(str(out), audio.T, cfg.sample_rate, format="MP3")
-        items.append(
-            {"file": out.name, "preset_path": str(preset_path), "preset_name": meta["preset_name"],
-             "synth": synth, "note": note, "length": length, "velocity": velocity}
+    def _get_worker(synth_kind: str) -> subprocess.Popen[str] | None:
+        proc = workers.get(synth_kind)
+        if proc is not None and proc.poll() is None:
+            return proc
+        plugin_path = plugins.get(synth_kind)
+        if plugin_path is None:
+            return None
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                str(Path(__file__).resolve()),
+                "--render-worker",
+                synth_kind,
+                str(plugin_path),
+                str(cfg.sample_rate),
+            ],
+            cwd=str(REPO_ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-        if len(items) % 25 == 0:
-            print(f"  rendered {len(items)}/{n}", flush=True)
+        msg = _read_worker_msg(proc)
+        if not msg or msg.get("event") != "ready":
+            proc.kill()
+            proc.wait(timeout=3)
+            raise RuntimeError(f"Render worker init failed for {synth_kind}: {msg}")
+        workers[synth_kind] = proc
+        return proc
+
+    items: list[dict] = []
+    try:
+        for idx in order:
+            if len(items) >= n:
+                break
+            meta = engine._presets[idx]
+            synth = meta.get("synth", "serum1")
+            preset_path = Path(meta["preset_path"])
+            if not preset_path.is_file() or plugins.get(synth) is None:
+                continue
+
+            note = rng.choice(notes)
+            length = round(rng.uniform(0.5, 1.8), 2)
+            velocity = rng.randint(70, 127)
+            out = out_dir / f"q{len(items):04d}.mp3"
+
+            proc = _get_worker(synth)
+            if proc is None or proc.stdin is None:
+                continue
+            try:
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "preset_path": str(preset_path),
+                            "note": note,
+                            "length": length,
+                            "velocity": velocity,
+                            "out_path": str(out),
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+                resp = _read_worker_msg(proc)
+            except Exception as exc:
+                resp = None
+                print(f"  skip {meta['preset_name']}: worker I/O error ({exc})", file=sys.stderr)
+
+            if resp is None:
+                code = proc.poll()
+                proc.kill()
+                proc.wait(timeout=3)
+                workers.pop(synth, None)
+                print(f"  skip {meta['preset_name']}: worker crashed (code {code})", file=sys.stderr)
+                continue
+            if not resp.get("ok"):
+                if not resp.get("silent"):
+                    print(f"  skip {meta['preset_name']}: {resp.get('error', 'render failed')}", file=sys.stderr)
+                continue
+
+            items.append(
+                {
+                    "file": out.name,
+                    "preset_path": str(preset_path),
+                    "preset_name": meta["preset_name"],
+                    "synth": synth,
+                    "note": note,
+                    "length": length,
+                    "velocity": velocity,
+                }
+            )
+            if len(items) % 25 == 0:
+                print(f"  rendered {len(items)}/{n}", flush=True)
+    finally:
+        for proc in workers.values():
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
     return items
 
 
@@ -107,6 +223,9 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+
+    if len(sys.argv) >= 5 and sys.argv[1] == "--render-worker":
+        return _run_render_worker(sys.argv[2], sys.argv[3], int(sys.argv[4]))
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-n", type=int, default=200, help="number of query presets (default 200)")
@@ -240,22 +359,24 @@ def main() -> int:
 
     # Score components separately (same math as PresetSearchEngine.score_all) so the
     # fingerprint-only / CLAP-only numbers and the weight sweep come for free.
-    fp_all, clap_all, targets, kept = [], [], [], []
+    fp_all, clap_all, cw_all, targets, kept = [], [], [], [], []
     for it, tgt in scored_items:
         qpath = qdir / it["file"]
         q = F.query_fingerprints(F.load_mono(qpath))
         anchor_scores = (engine._fingerprints @ q.T).max(axis=1)
-        fp = np.full(len(presets), -1.0, dtype=np.float32)
-        np.maximum.at(fp, engine._anchor_to_preset, anchor_scores)
+        fp, best_slot = engine.aggregate_anchor_scores(anchor_scores)
+        cw_q = engine.effective_clap_weight(fp, best_slot)
         clap = engine._clap @ clap_by_file[it["file"]]
         fp_all.append(fp[pool])
         clap_all.append(clap[pool])
+        cw_all.append(cw_q)
         targets.append(pool_pos[tgt])
         kept.append(it)
     if not kept:
         print("ERROR: no queries could be scored.", file=sys.stderr)
         return 2
     fp_m, clap_m, tg = np.stack(fp_all), np.stack(clap_all), np.asarray(targets)
+    cw_vec = np.asarray(cw_all, dtype=np.float32)[:, None]
     tg_group = inv_idx[tg]
 
     def ranks(scores: np.ndarray) -> np.ndarray:
@@ -277,11 +398,11 @@ def main() -> int:
         )
 
     w = engine.CLAP_WEIGHT
-    blended = (fp_m + w * clap_m) / (1.0 + w)
+    blended = (fp_m + cw_vec * clap_m) / (1.0 + cw_vec)
     r_blend, r_fp, r_clap = ranks(blended), ranks(fp_m), ranks(clap_m)
 
     print(f"\nResults on {len(kept)} queries (seed {args.seed}, mode={mode}, pool={pool.size}):")
-    print(f"  blended (CLAP_WEIGHT={w}): {summary(r_blend)}")
+    print(f"  blended (smax_tau={engine.ANCHOR_SOFTMAX_TAU}, cw={engine.CLAP_WEIGHT_LOW}..{w}): {summary(r_blend)}")
     print(f"  fingerprint only:        {summary(r_fp)}")
     print(f"  CLAP only:               {summary(r_clap)}")
     for synth in sorted({it["synth"] for it in kept}):
@@ -306,6 +427,8 @@ def main() -> int:
         args.json.write_text(json.dumps({
             "feature_version": F.FEATURE_VERSION,
             "clap_weight": w,
+            "clap_weight_low": engine.CLAP_WEIGHT_LOW,
+            "anchor_softmax_tau": engine.ANCHOR_SOFTMAX_TAU,
             "seed": args.seed,
             "mode": mode,
             "subset": args.subset,

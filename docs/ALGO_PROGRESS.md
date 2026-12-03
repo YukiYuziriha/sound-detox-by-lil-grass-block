@@ -1,7 +1,7 @@
 # Serum Finder — Algorithm Improvement Progress Log
 
 - **Current `FEATURE_VERSION`:** `3`
-- **Current `CLAP_WEIGHT`:** `0.3`
+- **Current `CLAP_WEIGHT`:** `0.3` (register-aware ramp `0.08..0.30`, `ANCHOR_SOFTMAX_TAU=0.05`)
 - **Indexed library:** 3,999 presets (3,760 non-arp; 1,102 non-arp bass)
 - **Benchmark protocol:** `eval_matching.py` (`seed=1234`, `n=200`, non-arp presets, non-anchor pitches, length `0.5–1.8s`, velocity `70–127`, MP3)
 
@@ -11,12 +11,13 @@
 | --- | --- | --- | --- | --- | --- |
 | Stage 0 — Baseline | 3 | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% | Initial baseline (`CLAP_WEIGHT=0.3`, `seed=1234`, `n=200`) |
 | Stage 1 — Collapse duplicates | 3 | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% | 6 duplicate groups collapsed (no re-index); bass-low fp-only T1 +0.5% (66.0% -> 66.5%) |
+| Stage 2 — Parameter tuning | 3 | 94.0% / 97.5% / 98.0% | 79.0% / 88.5% / 91.0% | 67.5% / 80.5% / 82.5% | Softmax anchor agg (`tau=0.05`) + register-aware CLAP (`0.08..0.30`); `bass-low` +11.0 pp T1, `full` +3.5 pp T1 |
 
 ## Stage Plan
 
 - [done] **Stage 0 — Baseline:** Set up `docs/ALGO_PROGRESS.md`. Run the benchmark on the 200-preset subset, on the full library and on the bass subset (extend the benchmark with a `--bass-low` mode if it lacks one). Record the numbers.
 - [done] **Stage 1 — Collapse duplicate presets (no re-index):** Detect identical presets: same file hash, same Serum 1 FXP chunk, or same Serum 2 parameter tree, ignoring the name. Optionally treat fingerprint similarity > 0.99 at all anchors as a duplicate. Group them in `metadata.json`. In search, return one row per group, showing the other locations as "also in: ..." (extend the API response; keep old fields). Update the plugin row UI to show the extra locations compactly. Measure: count a hit if the true preset or any of its duplicates is returned.
-- [pending] **Stage 2 — Parameter tuning with the benchmark:** Sweep, one at a time and then jointly on the best values: `CLAP_WEIGHT` (0–0.6), `MAX_SHIFT` (3–5), `WINDOW_SEC` (0.45–0.8), `N_SEGMENTS`, `DB_RANGE` (40–70), bins per octave (12/24), and how scores are aggregated across anchors (max vs. a soft-max / top-2 mean). Use cached anchor audio so sweeps don't re-render. Ship only clear wins. If the change needs a `FEATURE_VERSION` bump, hold it for the next batched re-index.
+- [done] **Stage 2 — Parameter tuning with the benchmark:** Sweep, one at a time and then jointly on the best values: `CLAP_WEIGHT` (0–0.6), `MAX_SHIFT` (3–5), `WINDOW_SEC` (0.45–0.8), `N_SEGMENTS`, `DB_RANGE` (40–70), bins per octave (12/24), and how scores are aggregated across anchors (max vs. a soft-max / top-2 mean). Use cached anchor audio so sweeps don't re-render. Ship only clear wins. If the change needs a `FEATURE_VERSION` bump, hold it for the next batched re-index.
 - [pending] **Stage 3 — Re-rank by re-rendering ("Refine"):** After the normal search, estimate the query's pitch (median YIN/pYIN over the sustained part), note length (onset to release) and loudness / velocity. Re-render the top 10–20 candidates with exactly that note, length and a velocity guess, using a crash-isolated render worker kept warm by the backend. Compare query vs. render with the same fingerprint (no shift search needed), maybe also a longer window, and re-order the candidates. Expose it as a backend option plus a plugin button "Refine" or an automatic second pass. Target: a large top-1 gain on near-duplicates and low basses, in <= 5 s. Measure on all three benchmark sets.
 - [pending] **Stage 4 — Velocity and stability robustness (batched re-index):** Render anchors at two or three velocities (for example 80 / 100 / 127), or at least at 100 and 127 (max over them). For unstable presets, render each anchor twice: detect instability by the similarity between the two renders; store both or a mean fingerprint with lower-weighted time detail. Batch these with any Stage 2 changes into one `FEATURE_VERSION` bump. Ask the user before the full re-index, then run it and re-benchmark.
 - [pending] **Stage 5 — Real-world samples:** Build a realistic test set first (2–4 note melodies and chords, reverb/delay, drum loops, cut tails, optional real samples). Then implement query preprocessing: cleanest single-note segment or note-wise voting, chord handling, optional source separation (Demucs, CPU). Measure on the realistic set and on the synthetic set (must not regress).
@@ -138,3 +139,75 @@
 ### Decisions & What Is Next
 - **Stage 1 complete.** Infrastructure for exact + acoustic duplicate collapsing is active end-to-end (indexer, search API, eval benchmark, VST3 UI). Notice that many "near-duplicate" patches in the library (e.g., `PAD Haze I` vs `PAD Haze II`, or `[AM] Legendary ReeseBass` variants) differ slightly more than `> 0.99` across all anchors (`0.95–0.985`), so they remain distinct results and are better resolved via parameter tuning (Stage 2) and re-render refinement (Stage 3).
 - **Next:** **Stage 2 — Parameter tuning with the benchmark** (`CLAP_WEIGHT`, `MAX_SHIFT`, `WINDOW_SEC`, `N_SEGMENTS`, `DB_RANGE`, bins/octave, anchor aggregation), sweeping first without re-rendering and holding any `FEATURE_VERSION`-bumping changes for the batched Stage 4 re-index.
+
+---
+
+## Stage 2 — Parameter Tuning with the Benchmark
+
+### Plan
+- **Category A — Search-time parameters (no `FEATURE_VERSION` bump, no re-index):**
+  - Sweep `MAX_SHIFT` (`3, 4, 5`), anchor aggregation (`max`, `top2_mean`, weighted top-2, log-sum-exp, softmax-weighted mean `tau=0.02..0.2`), `CLAP_WEIGHT` (`0.0..0.6`), and register-aware CLAP attenuation for low-bass queries (far from the C4 preview).
+  - Ship clear search-time wins in `src/search.py` and mirror in `eval_matching.py`.
+  - Validate on all 3 primary benchmark sets (`seed=1234, n=200`) AND on a fresh out-of-sample second seed (`seed=5678, n=100`), plus warm search latency (`< 500 ms`).
+- **Category B — Feature-extraction parameters (cached anchor audio, no index mutation):**
+  - Render & cache raw mono 22,050 Hz anchor audio (`note_dur=0.9s, tail_dur=0.1s`) for ~290 presets (`subset200` + 100 `bass-low` presets) in `data/eval/anchor_audio_stage2/`.
+  - Sweep one at a time and jointly: `WINDOW_SEC` (`0.45..0.80`), `N_SEGMENTS` (`6..20`), `DB_RANGE` (`40..70`), `bins_per_octave` (`12/24`).
+  - Do NOT edit `src/features.py` yet — record any clear feature-extraction wins to batch into Stage 4's re-index.
+
+### What Was Done
+- **Search-time tuning shipped in `src/search.py` (no `FEATURE_VERSION` bump, no re-index):**
+  - `ANCHOR_SOFTMAX_TAU = 0.05`: replaced hard `max` across anchors with softmax-weighted anchor mean (`aggregate_anchor_scores`), rewarding presets that match smoothly across neighboring anchor notes rather than spiking on a single anchor.
+  - Register-aware CLAP attenuation (`CLAP_WEIGHT = 0.30` -> `CLAP_WEIGHT_LOW = 0.08` over anchor slot ramp `1.5..3.5`): uses the median best-matching anchor slot of the top-5 fingerprint candidates (`effective_clap_weight`) to detect low-bass queries far from the `C4` CLAP preview and smoothly attenuate CLAP's influence so it stops pulling low basses away from the true timbre match.
+  - Kept `MAX_SHIFT = 4` (confirmed optimal vs `3` and `5`).
+- **Benchmark reliability & installer Defender fix:**
+  - Updated `.claude/skills/eval-matching/scripts/eval_matching.py` to mirror `aggregate_anchor_scores` / `effective_clap_weight` and isolate query rendering inside persistent `--render-worker` subprocesses so single-preset DawDreamer crashes (e.g., `OR - Fantasia Organ` on `seed=5678`) never abort a benchmark run.
+  - Updated `plugin/Installer/Main.cpp` and rebuilt `SerumFinderSetup.exe` with an opt-in checkbox (`Allow Python renderer in Windows Defender Controlled Folder Access`) that registers `.venv\Scripts\python*.exe` and the base Python executable via Microsoft's documented `Add-MpPreference -ControlledFolderAccessAllowedApplications` inside the single UAC install step (preventing Defender alerts when Serum writes to `Documents\Xfer\Serum Presets\System\`).
+- **Cached-audio feature parameter sweep (`data/eval/sweep_stage2_features.py`):**
+  - Rendered and cached raw 10-anchor mono 22,050 Hz audio (`note_dur=0.9s`, `tail_dur=0.1s`) for all 292 unique presets from `queries-1234-200` (200 presets) + first 100 presets of `queries-bass-low-1234-200` into `data/eval/anchor_audio_stage2/`.
+  - Ran one-at-a-time and joint sweeps for `WINDOW_SEC`, `N_SEGMENTS`, `DB_RANGE`, and `bins_per_octave` (`src/features.py` left untouched at `FEATURE_VERSION=3`).
+
+### Category A — Search-Time Sweep Highlights (`seed=1234`, `n=200`, `T1 / T5 / T7`)
+
+| Setting | 200-subset | Full library | Bass-low (`A0..D#2`) |
+| --- | --- | --- | --- |
+| `MAX_SHIFT=3` (`max`, `cw=0.15`) | 90.0% / 97.5% / 97.5% | 77.0% / 87.5% / 89.0% | 62.5% / 79.0% / 80.0% |
+| `MAX_SHIFT=4` (`max`, `cw=0.15`) | 91.0% / 97.5% / 97.5% | 77.5% / 88.5% / 89.5% | 62.0% / 79.5% / 80.0% |
+| `MAX_SHIFT=5` (`max`, `cw=0.15`) | 91.0% / 97.0% / 97.5% | 76.5% / 88.0% / 90.0% | 61.5% / 79.0% / 81.5% |
+| `agg=max`, `cw=0.30` (Stage 1) | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% |
+| `agg=top2_mean`, `cw=0.15` | 89.5% / 96.5% / 97.0% | 70.5% / 84.0% / 87.0% | 60.0% / 75.0% / 77.0% |
+| `agg=smax_0.05`, `cw=0.15` | 90.5% / 97.5% / 98.0% | 79.0% / 88.5% / 89.5% | 64.5% / 79.0% / 81.5% |
+| `agg=smax_0.05`, `cw=0.20` | 92.5% / 97.5% / 98.0% | 78.5% / 90.5% / 91.0% | 63.0% / 79.5% / 81.0% |
+| **Shipped:** `smax_0.05`, register `cw=0.08..0.30` (`[1.5, 3.5]`) | **94.0% / 97.5% / 98.0%** | **79.0% / 88.5% / 91.0%** | **67.5% / 80.5% / 82.5%** |
+
+### Primary & Out-of-Sample Validation (`FEATURE_VERSION=3`, warm search latency: `353.1 ms`)
+
+| Suite | Stage 1 (`seed=1234`, `n=200`) | Stage 2 (`seed=1234`, `n=200`) | Delta (`seed=1234`) | Stage 1 (`seed=5678`, `n=100`) | Stage 2 (`seed=5678`, `n=100`) | Delta (`seed=5678`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 200-subset (`standard`) | 92.5% / 98.0% / 98.5% | **94.0%** / 97.5% / 98.0% | **+1.5** / -0.5 / -0.5 pp | 90.0% / 96.0% / 96.0% | **90.0% / 96.0% / 96.0%** | 0.0 / 0.0 / 0.0 pp |
+| Full library (`standard`) | 75.5% / 88.0% / 90.5% | **79.0% / 88.5% / 91.0%** | **+3.5 / +0.5 / +0.5 pp** | 70.0% / 87.0% / 89.0% | **72.0%** / 86.0% / **90.0%** | **+2.0** / -1.0 / **+1.0 pp** |
+| Bass-low (`A0..D#2`) | 56.5% / 74.0% / 77.5% | **67.5% / 80.5% / 82.5%** | **+11.0 / +6.5 / +5.0 pp** | 60.0% / 76.0% / 79.0% | **74.0% / 85.0% / 85.0%** | **+14.0 / +9.0 / +6.0 pp** |
+
+### Category B — Cached-Audio Feature Sweep (292-preset pool, `std200` + `bass100`)
+
+| Experiment | `std200` T1 / T5 / T7 (fp T1) | `bass100` T1 / T5 / T7 (fp T1) | Verdict |
+| --- | --- | --- | --- |
+| **Baseline** (`0.6s`, `12`, `60 dB`, `12 bpo`) | **90.5% / 97.5% / 98.5%** (83.5%) | 76.0% / **92.0% / 93.0%** (74.0%) | Optimal overall balance |
+| `WINDOW_SEC=0.45` | 89.0% / 96.5% / 96.5% (77.0%) | 78.0% / 91.0% / 91.0% (73.0%) | Hurts `std200` (-1.5 pp T1, -6.5 pp fp) |
+| `WINDOW_SEC=0.50` | 90.0% / 97.5% / 98.5% (81.0%) | 76.0% / 88.0% / 89.0% (74.0%) | Hurts `bass100` T5/T7 |
+| `WINDOW_SEC=0.70` | 90.5% / 96.0% / 98.5% (84.0%) | 75.0% / 91.0% / 91.0% (71.0%) | Slightly worse overall |
+| `WINDOW_SEC=0.80` | 89.0% / 94.0% / 95.5% (79.5%) | 73.0% / 83.0% / 88.0% (69.0%) | Dead end (short notes suffer) |
+| `N_SEGMENTS=6` | 91.0% / 97.5% / 98.5% (84.0%) | 75.0% / 91.0% / 92.0% (73.0%) | Neutral / -1 pp on bass |
+| `N_SEGMENTS=8` | 90.5% / 97.5% / 98.5% (83.0%) | **79.0%** / 91.0% / 91.0% (**76.0%**) | Candidate for Stage 4 (+3 pp bass T1, -1 pp T5; 33% smaller) |
+| `N_SEGMENTS=16` | 89.5% / 97.5% / 98.5% (82.5%) | 75.0% / 90.0% / 91.0% (74.0%) | Worse |
+| `N_SEGMENTS=20` | 90.5% / 97.5% / 98.5% (82.0%) | 74.0% / 88.0% / 89.0% (71.0%) | Overfits time alignment |
+| `DB_RANGE=40.0` | 88.5% / 94.5% / 95.5% (79.0%) | 77.0% / 89.0% / 90.0% (74.0%) | Hurts `std200` |
+| `DB_RANGE=50.0` | 89.5% / 96.5% / 98.0% (78.5%) | 78.0% / 92.0% / 92.0% (76.0%) | Hurts `std200` fp (-5.0 pp) |
+| `DB_RANGE=70.0` | 88.5% / 98.0% / 98.5% (84.0%) | 70.0% / 89.0% / 92.0% (72.0%) | Hurts `bass100` (-6.0 pp) |
+| `BPO=24` (`step=2` / `step=1`) | 89.0% / 95.0–95.5% / 96.0–96.5% | 74.0–75.0% / 92.0% / 93.0% | Worse + 2x larger |
+| Joint `w=0.45 s=12 db=50` | 86.0% / 95.0% / 95.5% (76.5%) | 82.0% / 91.0% / 91.0% (74.0%) | Hurts `std200` (-4.5 pp) |
+| Joint `w=0.6 s=8 db=50` | 90.0% / 96.0% / 98.0% (80.5%) | 80.0% / 91.0% / 92.0% (80.0%) | Slightly hurts `std200` (-0.5 pp T1, -1.5 pp T5) |
+
+### Decisions & What Is Next
+- **Stage 2 complete.** Search-time tuning (`ANCHOR_SOFTMAX_TAU=0.05` + register-aware `CLAP_WEIGHT` `0.08..0.30`) delivers big gains on both seeds (`+3.5 pp` full T1, `+11.0 pp` bass-low T1 on `seed=1234`; `+2.0 pp` full T1, `+14.0 pp` bass-low T1 on `seed=5678`) with zero re-indexing and `353.1 ms` warm latency.
+- **Feature parameters verdict:** Current `src/features.py` settings (`WINDOW_SEC=0.6`, `DB_RANGE=60.0`, `BINS_PER_OCTAVE=12`, `MAX_SHIFT=4`) are already at the sweet spot; only `N_SEGMENTS=8` is worth re-checking during Stage 4's batched re-index. `FEATURE_VERSION` remains `3`.
+- **Next:** **Stage 3 — Re-rank by re-rendering ("Refine")** (pitch/length/velocity estimation on the query, warm crash-isolated render worker for top 10–20 candidates, exact-pitch re-ranking within `<= 5 s`).

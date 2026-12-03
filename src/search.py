@@ -45,8 +45,12 @@ class PresetSearchEngine:
     """Loads fingerprints.npy + clap.npy + metadata.json and finds Top-K matching presets."""
 
     # Weight of CLAP (overall "kind of sound") next to the timbre fingerprint (exact patch).
-    # On the evaluation set: fingerprint alone 91% top-1, CLAP alone 72%, blended 94% / 98% top-5.
+    # Mid/high notes use CLAP_WEIGHT=0.3; low bass queries far from the C4 preview attenuate down to CLAP_WEIGHT_LOW.
     CLAP_WEIGHT = 0.3
+    CLAP_WEIGHT_LOW = 0.08
+    CLAP_RAMP_SLOT_LO = 1.5  # <= ~A1 -> CLAP_WEIGHT_LOW
+    CLAP_RAMP_SLOT_HI = 3.5  # >= ~A2 -> CLAP_WEIGHT
+    ANCHOR_SOFTMAX_TAU = 0.05
 
     def __init__(self, config: AppConfig | None = None, embedder: ClapEmbedder | None = None) -> None:
         self.config = config or load_config()
@@ -55,6 +59,8 @@ class PresetSearchEngine:
         self._clap: np.ndarray | None = None
         self._presets: list[dict[str, Any]] = []
         self._anchor_to_preset: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._anchor_slots: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._max_anchors: int = 0
         self._group_ids: np.ndarray = np.zeros(0, dtype=np.int64)
         self._group_members: dict[int, list[int]] = {}
         self._loaded_mtime: float = 0.0
@@ -76,6 +82,8 @@ class PresetSearchEngine:
         self._clap = None
         self._presets = []
         self._anchor_to_preset = np.zeros(0, dtype=np.int64)
+        self._anchor_slots = np.zeros(0, dtype=np.int64)
+        self._max_anchors = 0
         self._group_ids = np.zeros(0, dtype=np.int64)
         self._group_members = {}
         self._loaded_mtime = 0.0
@@ -100,6 +108,15 @@ class PresetSearchEngine:
         self._clap = np.load(str(self.clap_path)).astype(np.float32)
         self._presets = list(raw_meta.get("presets", []))
         self._anchor_to_preset = np.asarray(raw_meta.get("anchor_to_preset", []), dtype=np.int64)
+        n_presets = len(self._presets)
+        slots = np.zeros(self._anchor_to_preset.size, dtype=np.int64)
+        seen = np.zeros(n_presets, dtype=np.int64)
+        for idx, pidx in enumerate(self._anchor_to_preset.tolist()):
+            if 0 <= pidx < n_presets:
+                slots[idx] = seen[pidx]
+                seen[pidx] += 1
+        self._anchor_slots = slots
+        self._max_anchors = int(seen.max()) if seen.size else 0
         group_ids = [int(p.get("group_id", i)) for i, p in enumerate(self._presets)]
         self._group_ids = np.asarray(group_ids, dtype=np.int64)
         members: dict[int, list[int]] = {}
@@ -127,6 +144,42 @@ class PresetSearchEngine:
             and (a2p.size == 0 or (int(a2p.min()) >= 0 and int(a2p.max()) < n))
         )
 
+    def aggregate_anchor_scores(self, anchor_scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Aggregate per-anchor similarities into (preset_scores, best_anchor_slot)."""
+        n_presets = len(self._presets)
+        if n_presets == 0:
+            return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.int64)
+        if self._max_anchors <= 1:
+            fp_scores = np.full(n_presets, -1.0, dtype=np.float32)
+            np.maximum.at(fp_scores, self._anchor_to_preset, anchor_scores)
+            return fp_scores, np.zeros(n_presets, dtype=np.int64)
+
+        mat = np.full((n_presets, self._max_anchors), -1e9, dtype=np.float32)
+        mat[self._anchor_to_preset, self._anchor_slots] = anchor_scores
+        valid_mask = mat > -1e8
+        mx = mat.max(axis=1, keepdims=True)
+        ex = np.where(valid_mask, np.exp((mat - mx) / self.ANCHOR_SOFTMAX_TAU), 0.0)
+        denom = np.maximum(ex.sum(axis=1, keepdims=True), 1e-12)
+        has_any = valid_mask.any(axis=1)
+        fp_scores = np.where(
+            has_any,
+            (ex * np.where(valid_mask, mat, 0.0)).sum(axis=1) / denom[:, 0],
+            -1.0,
+        ).astype(np.float32)
+        best_slot = mat.argmax(axis=1)
+        return fp_scores, best_slot
+
+    def effective_clap_weight(self, fp_scores: np.ndarray, best_slot: np.ndarray) -> float:
+        """Attenuate CLAP weight when the query lands in the low bass register far from C4."""
+        if self._max_anchors < len(F.ANCHOR_NOTES) // 2 or fp_scores.size == 0:
+            return float(self.CLAP_WEIGHT)
+        m = min(5, int(fp_scores.size))
+        top_idx = np.argpartition(-fp_scores, m - 1)[:m]
+        med_slot = float(np.median(best_slot[top_idx]))
+        span = max(self.CLAP_RAMP_SLOT_HI - self.CLAP_RAMP_SLOT_LO, 1e-6)
+        alpha = float(np.clip((med_slot - self.CLAP_RAMP_SLOT_LO) / span, 0.0, 1.0))
+        return float(self.CLAP_WEIGHT_LOW + alpha * (self.CLAP_WEIGHT - self.CLAP_WEIGHT_LOW))
+
     def score_all(self, query_audio: Path) -> np.ndarray:
         """Blended similarity (roughly 0..1) of the query against every indexed preset."""
         if not self._index_consistent():
@@ -141,12 +194,12 @@ class PresetSearchEngine:
             raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
         q = F.query_fingerprints(y)  # [n_shifts, D]
         anchor_scores = (self._fingerprints @ q.T).max(axis=1)
-        fp_scores = np.full(len(self._presets), -1.0, dtype=np.float32)
-        np.maximum.at(fp_scores, self._anchor_to_preset, anchor_scores)
+        fp_scores, best_slot = self.aggregate_anchor_scores(anchor_scores)
 
         clap_q = self.embedder.embed_file(query_audio, apply_dereverb=False)
         clap_scores = self._clap @ clap_q
-        return (fp_scores + self.CLAP_WEIGHT * clap_scores) / (1.0 + self.CLAP_WEIGHT)
+        cw = self.effective_clap_weight(fp_scores, best_slot)
+        return (fp_scores + cw * clap_scores) / (1.0 + cw)
 
     def _format_also_in(self, primary_idx: int, gid: int) -> tuple[list[dict[str, str]], str]:
         """Return structured sibling locations and compact summary text for duplicates in gid."""
