@@ -3,9 +3,6 @@
 
 SerumFinderAudioProcessor::SerumFinderAudioProcessor()
     : AudioProcessor(BusesProperties()
-#if !JucePlugin_IsSynth
-                         .withInput("Input", juce::AudioChannelSet::stereo(), true)
-#endif
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true))
 {
     formatManager.registerBasicFormats();
@@ -19,11 +16,6 @@ SerumFinderAudioProcessor::~SerumFinderAudioProcessor()
 void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
-    const int maxCaptureSamples = static_cast<int>(currentSampleRate * 4.0);
-    captureBuffer.setSize(2, maxCaptureSamples, false, true, true);
-    captureWritePos.store(0);
-    captureState.store(static_cast<int>(CaptureState::Idle));
-
     const juce::ScopedLock sl(previewLock);
     previewMixBuffer.setSize(2, juce::jmax(1024, samplesPerBlock), false, true, true);
     smoothedPreviewGain.reset(currentSampleRate, 0.02);
@@ -39,15 +31,7 @@ void SerumFinderAudioProcessor::releaseResources()
 
 bool SerumFinderAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
-    const auto& mainOut = layouts.getMainOutputChannelSet();
-    if (mainOut != juce::AudioChannelSet::stereo())
-        return false;
-#if JucePlugin_IsSynth
-    return true;
-#else
-    const auto& mainIn = layouts.getMainInputChannelSet();
-    return mainIn == juce::AudioChannelSet::stereo() || mainIn == juce::AudioChannelSet::mono() || mainIn.isDisabled();
-#endif
+    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
 }
 
 void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -57,30 +41,9 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
 
-#if JucePlugin_IsSynth
     buffer.clear();
-#else
-    // 1. Capture incoming DAW audio if active (zero-allocation, lock-free)
-    if (captureState.load(std::memory_order_acquire) == static_cast<int>(CaptureState::Capturing))
-    {
-        int pos = captureWritePos.load(std::memory_order_relaxed);
-        const int remaining = captureTargetSamples - pos;
-        const int toCopy = juce::jmin(numSamples, remaining);
-        if (toCopy > 0 && numChannels > 0)
-        {
-            const float* srcL = buffer.getReadPointer(0);
-            const float* srcR = numChannels > 1 ? buffer.getReadPointer(1) : srcL;
-            captureBuffer.copyFrom(0, pos, srcL, toCopy);
-            captureBuffer.copyFrom(1, pos, srcR, toCopy);
-            pos += toCopy;
-            captureWritePos.store(pos, std::memory_order_relaxed);
-        }
-        if (pos >= captureTargetSamples)
-            captureState.store(static_cast<int>(CaptureState::Ready), std::memory_order_release);
-    }
-#endif
 
-    // 2. Mix preview playback non-blockingly into stereo output
+    // Mix preview playback non-blockingly into stereo output
     const juce::ScopedTryLock tryLock(previewLock);
     if (tryLock.isLocked())
     {
@@ -106,51 +69,6 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
             previewPlayingFlag.store(false, std::memory_order_release);
         }
     }
-}
-
-void SerumFinderAudioProcessor::startTrackCapture(double seconds)
-{
-    captureTargetSamples = juce::jlimit(1024, captureBuffer.getNumSamples(),
-                                        static_cast<int>(currentSampleRate * seconds));
-    captureWritePos.store(0, std::memory_order_relaxed);
-    captureState.store(static_cast<int>(CaptureState::Capturing), std::memory_order_release);
-}
-
-float SerumFinderAudioProcessor::getCaptureProgress() const
-{
-    if (captureTargetSamples <= 0)
-        return 0.0f;
-    return juce::jlimit(0.0f, 1.0f, static_cast<float>(captureWritePos.load()) / static_cast<float>(captureTargetSamples));
-}
-
-bool SerumFinderAudioProcessor::consumeCapturedAudioToWav(const juce::File& targetWav)
-{
-    if (captureState.load(std::memory_order_acquire) != static_cast<int>(CaptureState::Ready))
-        return false;
-
-    const int nSamples = captureTargetSamples;
-    juce::WavAudioFormat wav;
-    targetWav.deleteFile();
-    std::unique_ptr<juce::FileOutputStream> outStream(targetWav.createOutputStream());
-    if (outStream == nullptr)
-    {
-        captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
-        return false;
-    }
-
-    std::unique_ptr<juce::AudioFormatWriter> writer(
-        wav.createWriterFor(outStream.get(), currentSampleRate, 2, 16, {}, 0));
-    if (writer == nullptr)
-    {
-        captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
-        return false;
-    }
-    outStream.release();
-    writer->writeFromAudioSampleBuffer(captureBuffer, 0, nSamples);
-    writer.reset();
-
-    captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
-    return true;
 }
 
 bool SerumFinderAudioProcessor::playPreviewFile(const juce::File& wavFile)

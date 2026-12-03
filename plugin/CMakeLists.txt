@@ -34,7 +34,7 @@ juce_add_plugin(SerumFinder
     PLUGIN_MANUFACTURER_CODE Srfm
     PLUGIN_CODE Srf1
     VST3_CATEGORIES Instrument Synth Tools
-    FORMATS VST3
+    FORMATS VST3 Standalone  # Standalone is for UI checks only; the installer ships the VST3
     PRODUCT_NAME "Serum Finder"
 )
 
@@ -59,44 +59,7 @@ target_link_libraries(SerumFinder
         juce::juce_recommended_warning_flags
 )
 
-# 2. Effect VST3 (loads on Mixer / Master for live Track Capture + pass-through)
-juce_add_plugin(SerumFinderFX
-    COMPANY_NAME "SerumFinder"
-    IS_SYNTH FALSE
-    NEEDS_MIDI_INPUT FALSE
-    NEEDS_MIDI_OUTPUT FALSE
-    IS_MIDI_EFFECT FALSE
-    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    COPY_PLUGIN_AFTER_BUILD FALSE
-    PLUGIN_MANUFACTURER_CODE Srfm
-    PLUGIN_CODE Srf2
-    VST3_CATEGORIES Fx Tools
-    FORMATS VST3
-    PRODUCT_NAME "Serum Finder FX"
-)
-
-juce_generate_juce_header(SerumFinderFX)
-target_sources(SerumFinderFX PRIVATE ${SERUM_FINDER_SOURCES})
-target_compile_options(SerumFinderFX PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-target_compile_definitions(SerumFinderFX PUBLIC
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0
-    JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
-    JUCE_STRICT_REFCOUNTEDPOINTER=1
-)
-target_link_libraries(SerumFinderFX
-    PRIVATE
-        juce::juce_audio_utils
-        juce::juce_audio_formats
-        juce::juce_gui_extra
-    PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
-        juce::juce_recommended_warning_flags
-)
-
-# 3. Minimalist Native Windows GUI Installer (SerumFinderSetup.exe)
+# 2. Minimalist Native Windows GUI Installer (SerumFinderSetup.exe)
 juce_add_gui_app(SerumFinderSetup
     COMPANY_NAME "SerumFinder"
     PRODUCT_NAME "SerumFinderSetup"

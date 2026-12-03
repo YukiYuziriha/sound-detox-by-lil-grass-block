@@ -1,4 +1,12 @@
+// SerumFinderSetup.exe: three-step installer.
+//   1. Setup    - Serum plugin paths, preset folders, VST3 destination
+//   2. Install  - copies the VST3, then indexes every preset (progress, pause/resume)
+//   3. Done     - how to open the plugin in FL Studio
+// The window refuses to close silently while indexing: the plugin can only find presets
+// that are already indexed, so leaving early is a common reason for "it finds nothing".
+
 #include <JuceHeader.h>
+#include "../Source/SFTheme.h"
 
 #if JUCE_WINDOWS
  #ifndef WIN32_LEAN_AND_MEAN
@@ -13,23 +21,36 @@
 
 namespace
 {
-const juce::Colour kBgDark      = juce::Colour(0xff14171d);
-const juce::Colour kPanelBg     = juce::Colour(0xff1d222b);
-const juce::Colour kAccent      = juce::Colour(0xff38bdf8);
-const juce::Colour kAccentGreen = juce::Colour(0xff10b981);
-const juce::Colour kTextMain    = juce::Colour(0xffe6edf3);
-const juce::Colour kTextMuted   = juce::Colour(0xff8b949e);
+juce::String u8(const char* text) { return juce::String(juce::CharPointer_UTF8(text)); }
+
+juce::String withThousands(int n)
+{
+    auto s = juce::String(n);
+    for (int i = s.length() - 3; i > 0; i -= 3)
+        s = s.substring(0, i) + "," + s.substring(i);
+    return s;
+}
+
+const juce::StringArray kPluginBundleNames { "Serum Finder.vst3" };
+const juce::StringArray kLegacyBundleNames { "Serum Finder FX.vst3" };  // removed effect, cleaned up on install
+
+struct PresetFolder
+{
+    juce::String name;
+    juce::String synth { "serum1" };  // "serum1" (.fxp) or "serum2" (.SerumPreset)
+    juce::String path;
+    int presetCount { -1 };  // all presets
+    int serum1Count { 0 }, serum2Count { 0 };
+};
 
 struct DetectedEnv
 {
     juce::File projectRoot;
     juce::File synthVst3;
-    juce::File fxVst3;
     juce::String defaultVst3Dir { "C:\\Program Files\\Common Files\\VST3" };
     juce::String s1Plugin;
     juce::String s2Plugin;
-    juce::String s1Presets;
-    juce::String s2Presets;
+    juce::Array<PresetFolder> folders;
 };
 
 juce::File findProjectRoot()
@@ -50,90 +71,96 @@ juce::File findProjectRoot()
     return juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
 }
 
+// The indexer picks the synth per file (.fxp -> Serum 1, .SerumPreset -> Serum 2), whatever the folder
+void countPresets(PresetFolder& f)
+{
+    juce::File dir(f.path);
+    if (!dir.isDirectory())
+    {
+        f.presetCount = -1;
+        f.serum1Count = f.serum2Count = 0;
+        return;
+    }
+    f.serum1Count = (int) dir.findChildFiles(juce::File::findFiles, true, "*.fxp", juce::File::FollowSymlinks::no).size();
+    f.serum2Count = (int) dir.findChildFiles(juce::File::findFiles, true, "*.SerumPreset", juce::File::FollowSymlinks::no).size();
+    f.presetCount = f.serum1Count + f.serum2Count;
+    f.synth = f.serum2Count > f.serum1Count ? "serum2" : "serum1";
+}
+
+juce::File findDocsSubdir(const juce::String& relative)
+{
+    auto docs = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(relative);
+    if (docs.isDirectory())
+        return docs;
+    auto od = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                  .getChildFile("OneDrive").getChildFile("Documents").getChildFile(relative);
+    return od.isDirectory() ? od : juce::File();
+}
+
 DetectedEnv detectEnvironment()
 {
     DetectedEnv env;
     env.projectRoot = findProjectRoot();
 
-    auto buildDir = env.projectRoot
-                        .getChildFile("plugin")
-                        .getChildFile("build");
-
-    auto synthInBuild = buildDir
-                            .getChildFile("SerumFinder_artefacts")
-                            .getChildFile("Release")
-                            .getChildFile("VST3")
-                            .getChildFile("Serum Finder.vst3");
-    auto fxInBuild = buildDir
-                         .getChildFile("SerumFinderFX_artefacts")
-                         .getChildFile("Release")
-                         .getChildFile("VST3")
-                         .getChildFile("Serum Finder FX.vst3");
+    auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3");
     auto localDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
-
     env.synthVst3 = synthInBuild.exists() ? synthInBuild : localDir.getChildFile("Serum Finder.vst3");
-    env.fxVst3 = fxInBuild.exists() ? fxInBuild : localDir.getChildFile("Serum Finder FX.vst3");
 
     auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
     auto commonVst3 = progFiles.getChildFile("Common Files").getChildFile("VST3");
     if (commonVst3.exists())
         env.defaultVst3Dir = commonVst3.getFullPathName();
 
-    juce::Array<juce::File> s1Candidates {
-        progFiles.getChildFile("VstPlugins").getChildFile("Xfer").getChildFile("Serum_x64.dll"),
-        progFiles.getChildFile("VstPlugins").getChildFile("Serum_x64.dll"),
-        progFiles.getChildFile("Steinberg").getChildFile("VstPlugins").getChildFile("Xfer").getChildFile("Serum_x64.dll"),
-        commonVst3.getChildFile("Xfer").getChildFile("Serum.vst3"),
-        commonVst3.getChildFile("Serum.vst3")
-    };
-    for (const auto& c : s1Candidates)
-    {
-        if (c.exists())
-        {
-            env.s1Plugin = c.getFullPathName();
-            break;
-        }
-    }
+    for (const auto& c : { progFiles.getChildFile("VstPlugins/Xfer/Serum_x64.dll"),
+                           progFiles.getChildFile("VstPlugins/Serum_x64.dll"),
+                           progFiles.getChildFile("Steinberg/VstPlugins/Xfer/Serum_x64.dll"),
+                           progFiles.getChildFile("Steinberg/VstPlugins/Serum_x64.dll"),
+                           commonVst3.getChildFile("Xfer/Serum.vst3"),
+                           commonVst3.getChildFile("Serum.vst3") })
+        if (c.exists()) { env.s1Plugin = c.getFullPathName(); break; }
 
-    juce::Array<juce::File> s2Candidates {
-        commonVst3.getChildFile("Serum2.vst3"),
-        commonVst3.getChildFile("Xfer").getChildFile("Serum2.vst3")
-    };
-    for (const auto& c : s2Candidates)
-    {
-        if (c.exists())
-        {
-            env.s2Plugin = c.getFullPathName();
-            break;
-        }
-    }
+    for (const auto& c : { commonVst3.getChildFile("Serum2.vst3"), commonVst3.getChildFile("Xfer/Serum2.vst3") })
+        if (c.exists()) { env.s2Plugin = c.getFullPathName(); break; }
 
-    auto docs = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-    auto s1Dir = docs.getChildFile("Xfer").getChildFile("Serum Presets").getChildFile("Presets");
-    if (!s1Dir.isDirectory())
-    {
-        auto od = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
-                      .getChildFile("OneDrive").getChildFile("Documents")
-                      .getChildFile("Xfer").getChildFile("Serum Presets").getChildFile("Presets");
-        if (od.isDirectory())
-            s1Dir = od;
-    }
-    if (s1Dir.isDirectory())
-        env.s1Presets = s1Dir.getFullPathName();
-
-    auto s2Dir = docs.getChildFile("Xfer").getChildFile("Serum 2 Presets").getChildFile("Presets");
-    if (!s2Dir.isDirectory())
-    {
-        auto od = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
-                      .getChildFile("OneDrive").getChildFile("Documents")
-                      .getChildFile("Xfer").getChildFile("Serum 2 Presets").getChildFile("Presets");
-        if (od.isDirectory())
-            s2Dir = od;
-    }
-    if (s2Dir.isDirectory())
-        env.s2Presets = s2Dir.getFullPathName();
-
+    if (auto d = findDocsSubdir("Xfer/Serum Presets/Presets"); d.isDirectory())
+        env.folders.add({ "Serum 1 Presets", "serum1", d.getFullPathName() });
+    if (auto d = findDocsSubdir("Xfer/Serum 2 Presets/Presets"); d.isDirectory())
+        env.folders.add({ "Serum 2 Presets", "serum2", d.getFullPathName() });
     return env;
+}
+
+// Settings from an earlier install win over auto-detection, so re-running setup keeps the user's folders.
+void mergeExistingConfig(DetectedEnv& env)
+{
+    auto v = juce::JSON::parse(env.projectRoot.getChildFile("config.json"));
+    auto* obj = v.getDynamicObject();
+    if (obj == nullptr)
+        return;
+    if (auto s = obj->getProperty("serum1_plugin_path").toString(); s.isNotEmpty() && juce::File(s).exists())
+        env.s1Plugin = s;
+    if (auto s = obj->getProperty("serum2_plugin_path").toString(); s.isNotEmpty() && juce::File(s).exists())
+        env.s2Plugin = s;
+    if (auto* libs = obj->getProperty("preset_libraries").getArray(); libs != nullptr && !libs->isEmpty())
+    {
+        env.folders.clear();
+        for (const auto& lib : *libs)
+        {
+            PresetFolder f;
+            f.name = lib["name"].toString();
+            f.synth = lib["synth"].toString() == "serum2" ? "serum2" : "serum1";
+            f.path = lib["path"].toString();
+            if (f.path.isNotEmpty())
+                env.folders.add(f);
+        }
+    }
+}
+
+int countIndexedPresets(const juce::File& projectRoot)
+{
+    auto v = juce::JSON::parse(projectRoot.getChildFile("data/index/metadata.json"));
+    if (auto* arr = v["presets"].getArray())
+        return arr->size();
+    return 0;
 }
 
 bool isDirectoryDirectlyWritable(const juce::File& dir)
@@ -149,14 +176,12 @@ bool isDirectoryDirectlyWritable(const juce::File& dir)
 
 bool writeBackendDiscovery(const juce::File& projectRoot, juce::String& outError)
 {
-    auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
-    auto sfDir = appData.getChildFile("SerumFinder");
+    auto sfDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("SerumFinder");
     if (!sfDir.createDirectory())
     {
         outError = "Failed to create " + sfDir.getFullPathName();
         return false;
     }
-
     auto venvScripts = projectRoot.getChildFile(".venv").getChildFile("Scripts");
     auto pyExe = venvScripts.getChildFile("python.exe");
     auto pywExe = venvScripts.getChildFile("pythonw.exe");
@@ -180,43 +205,26 @@ bool writeBackendDiscovery(const juce::File& projectRoot, juce::String& outError
     return true;
 }
 
-bool writeProjectConfig(const juce::File& projectRoot,
-                        const juce::String& s1Plugin,
-                        const juce::String& s2Plugin,
-                        const juce::String& s1Presets,
-                        const juce::String& s2Presets,
-                        juce::String& outError)
+bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plugin, const juce::String& s2Plugin,
+                        const juce::Array<PresetFolder>& folders, juce::String& outError)
 {
     auto cfgFile = projectRoot.getChildFile("config.json");
-    juce::var existing;
-    if (cfgFile.existsAsFile())
-        existing = juce::JSON::parse(cfgFile);
-
+    juce::var existing = cfgFile.existsAsFile() ? juce::JSON::parse(cfgFile) : juce::var();
     auto* obj = existing.getDynamicObject();
     if (obj == nullptr)
         existing = juce::var(obj = new juce::DynamicObject());
 
     obj->setProperty("serum1_plugin_path", s1Plugin.trim());
     obj->setProperty("serum2_plugin_path", s2Plugin.trim());
-
     juce::Array<juce::var> libs;
-    if (s1Presets.trim().isNotEmpty())
+    for (const auto& f : folders)
     {
-        auto* l1 = new juce::DynamicObject();
-        l1->setProperty("name", "Serum 1 Presets");
-        l1->setProperty("synth", "serum1");
-        l1->setProperty("path", s1Presets.trim());
-        l1->setProperty("enabled", true);
-        libs.add(juce::var(l1));
-    }
-    if (s2Presets.trim().isNotEmpty())
-    {
-        auto* l2 = new juce::DynamicObject();
-        l2->setProperty("name", "Serum 2 Presets");
-        l2->setProperty("synth", "serum2");
-        l2->setProperty("path", s2Presets.trim());
-        l2->setProperty("enabled", true);
-        libs.add(juce::var(l2));
+        auto* l = new juce::DynamicObject();
+        l->setProperty("name", f.name.isNotEmpty() ? f.name : juce::File(f.path).getFileName());
+        l->setProperty("synth", f.synth);
+        l->setProperty("path", f.path);
+        l->setProperty("enabled", true);
+        libs.add(juce::var(l));
     }
     obj->setProperty("preset_libraries", libs);
 
@@ -245,15 +253,14 @@ bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outErro
     sei.lpVerb = L"runas";
     sei.lpFile = L"cmd.exe";
     juce::String params = "/c \"" + batFile.getFullPathName() + "\"";
-    auto paramsW = params.toWideCharPointer();
-    sei.lpParameters = paramsW;
+    sei.lpParameters = params.toWideCharPointer();
     sei.nShow = SW_HIDE;
 
     if (!ShellExecuteExW(&sei))
     {
         const DWORD err = GetLastError();
         batFile.deleteFile();
-        outError = (err == ERROR_CANCELLED) ? "Administrator prompt was cancelled." : ("UAC launch failed (code " + juce::String((int) err) + ").");
+        outError = (err == ERROR_CANCELLED) ? "The administrator prompt was cancelled." : ("UAC launch failed (code " + juce::String((int) err) + ").");
         return false;
     }
 
@@ -278,137 +285,84 @@ bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outErro
 #endif
 }
 
-bool performInstall(const DetectedEnv& env,
-                    const juce::File& targetVst3Dir,
-                    bool installSynth,
-                    bool installFx,
-                    bool writeConfig,
-                    const juce::String& s1Plugin,
-                    const juce::String& s2Plugin,
-                    const juce::String& s1Presets,
-                    const juce::String& s2Presets,
-                    juce::String& outMessage)
+// Removes `names` from targetDir and copies `sources` into it, elevating only when needed.
+bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sources, const juce::StringArray& removeNames,
+                 juce::String& outError)
 {
-    if (!installSynth && !installFx)
+    if (isDirectoryDirectlyWritable(targetDir))
     {
-        outMessage = "Select at least one VST3 plugin to install.";
+        for (const auto& n : removeNames)
+            if (auto f = targetDir.getChildFile(n); f.exists() && !f.deleteRecursively())
+            {
+                outError = "Failed to remove " + f.getFullPathName();
+                return false;
+            }
+        for (const auto& src : sources)
+            if (!src.copyDirectoryTo(targetDir.getChildFile(src.getFileName())))
+            {
+                outError = "Failed to copy " + src.getFileName() + " to " + targetDir.getFullPathName();
+                return false;
+            }
+        return true;
+    }
+
+    juce::String bat;
+    bat << "if not exist \"" << targetDir.getFullPathName() << "\" mkdir \"" << targetDir.getFullPathName() << "\" || exit /b 1\r\n";
+    for (const auto& n : removeNames)
+    {
+        auto dst = targetDir.getChildFile(n).getFullPathName();
+        bat << "if exist \"" << dst << "\" rmdir /s /q \"" << dst << "\"\r\n";
+    }
+    for (const auto& src : sources)
+        bat << "xcopy \"" << src.getFullPathName() << "\" \"" << targetDir.getChildFile(src.getFileName()).getFullPathName()
+            << "\\\" /E /I /H /Y >nul || exit /b 1\r\n";
+    return runElevatedBatchScript(bat, outError);
+}
+
+bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::String& s1Plugin,
+                    const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage)
+{
+    if (!env.synthVst3.exists())
+    {
+        outMessage = "Plugin build not found: " + env.synthVst3.getFullPathName();
         return false;
     }
-
-    juce::Array<juce::File> bundles;
-    if (installSynth)
-    {
-        if (!env.synthVst3.exists())
-        {
-            outMessage = "Missing built bundle: " + env.synthVst3.getFullPathName();
-            return false;
-        }
-        bundles.add(env.synthVst3);
-    }
-    if (installFx)
-    {
-        if (!env.fxVst3.exists())
-        {
-            outMessage = "Missing built bundle: " + env.fxVst3.getFullPathName();
-            return false;
-        }
-        bundles.add(env.fxVst3);
-    }
-
     juce::String err;
-    if (!writeBackendDiscovery(env.projectRoot, err))
+    if (!writeBackendDiscovery(env.projectRoot, err) ||
+        (env.projectRoot.getChildFile("server.py").existsAsFile() &&
+         !writeProjectConfig(env.projectRoot, s1Plugin, s2Plugin, folders, err)))
     {
         outMessage = err;
         return false;
     }
 
-    if (writeConfig && env.projectRoot.getChildFile("server.py").existsAsFile())
+    juce::StringArray removeNames(kPluginBundleNames);
+    removeNames.addArray(kLegacyBundleNames);
+    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err))
     {
-        if (!writeProjectConfig(env.projectRoot, s1Plugin, s2Plugin, s1Presets, s2Presets, err))
+        outMessage = err;
+        return false;
+    }
+    for (const auto& n : kPluginBundleNames)
+        if (!targetVst3Dir.getChildFile(n).exists())
         {
-            outMessage = err;
+            outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
             return false;
         }
-    }
-
-    if (isDirectoryDirectlyWritable(targetVst3Dir))
-    {
-        for (const auto& src : bundles)
-        {
-            auto dst = targetVst3Dir.getChildFile(src.getFileName());
-            if (dst.exists())
-                dst.deleteRecursively();
-            if (!src.copyDirectoryTo(dst))
-            {
-                outMessage = "Failed to copy " + src.getFileName() + " to " + targetVst3Dir.getFullPathName();
-                return false;
-            }
-        }
-    }
-    else
-    {
-        juce::String bat;
-        bat << "if not exist \"" << targetVst3Dir.getFullPathName() << "\" mkdir \"" << targetVst3Dir.getFullPathName() << "\" || exit /b 1\r\n";
-        for (const auto& src : bundles)
-        {
-            auto dst = targetVst3Dir.getChildFile(src.getFileName());
-            bat << "if exist \"" << dst.getFullPathName() << "\" rmdir /s /q \"" << dst.getFullPathName() << "\"\r\n";
-            bat << "xcopy \"" << src.getFullPathName() << "\" \"" << dst.getFullPathName() << "\\\" /E /I /H /Y >nul || exit /b 1\r\n";
-        }
-        if (!runElevatedBatchScript(bat, err))
-        {
-            outMessage = err;
-            return false;
-        }
-    }
-
-    for (const auto& src : bundles)
-    {
-        auto dst = targetVst3Dir.getChildFile(src.getFileName());
-        if (!dst.exists())
-        {
-            outMessage = "Verification failed: " + dst.getFullPathName() + " not found after install.";
-            return false;
-        }
-    }
-
-    outMessage = "Installed! In FL Studio: Options -> Manage plugins -> Find installed plugins.";
+    outMessage = "Installed to " + targetVst3Dir.getFullPathName();
     return true;
 }
 
 bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage)
 {
-    juce::StringArray names { "Serum Finder.vst3", "Serum Finder FX.vst3" };
-    if (isDirectoryDirectlyWritable(targetVst3Dir))
-    {
-        for (const auto& n : names)
-        {
-            auto dst = targetVst3Dir.getChildFile(n);
-            if (dst.exists() && !dst.deleteRecursively())
-            {
-                outMessage = "Failed to remove " + dst.getFullPathName();
-                return false;
-            }
-        }
-    }
-    else
-    {
-        juce::String bat;
-        for (const auto& n : names)
-        {
-            auto dst = targetVst3Dir.getChildFile(n);
-            bat << "if exist \"" << dst.getFullPathName() << "\" rmdir /s /q \"" << dst.getFullPathName() << "\"\r\n";
-        }
-        juce::String err;
-        if (!runElevatedBatchScript(bat, err))
-        {
-            outMessage = err;
-            return false;
-        }
-    }
-    outMessage = "Uninstalled Serum Finder VST3 plugins from " + targetVst3Dir.getFullPathName();
+    juce::StringArray names(kPluginBundleNames);
+    names.addArray(kLegacyBundleNames);
+    if (!syncBundles(targetVst3Dir, {}, names, outMessage))
+        return false;
+    outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName() + ".";
     return true;
 }
+
 // Runs `python index_library.py --json-progress` and reports parsed progress lines.
 // Indexing is resumable, so stopping (or closing the installer) loses at most the presets in flight.
 class IndexRunner : public juce::Thread
@@ -423,7 +377,7 @@ public:
 
     // Both are called on the indexer thread; the owner hops to the message thread itself.
     std::function<void(const Progress&)> onProgress;
-    std::function<void(bool ok, const juce::String& message)> onFinished;
+    std::function<void(bool ok, bool paused, const juce::String& message, const Progress& last)> onFinished;
 
     explicit IndexRunner(juce::File root) : juce::Thread("SerumFinderIndexer"), projectRoot(std::move(root)) {}
     ~IndexRunner() override { stop(); }
@@ -437,22 +391,21 @@ public:
 
     void run() override
     {
+        Progress last;
         auto pyExe = projectRoot.getChildFile(".venv").getChildFile("Scripts").getChildFile("python.exe");
         auto script = projectRoot.getChildFile("index_library.py");
         if (!pyExe.existsAsFile() || !script.existsAsFile())
         {
-            finish(false, "Python environment not found: " + pyExe.getFullPathName());
+            finish(false, false, "Python environment not found: " + pyExe.getFullPathName(), last);
             return;
         }
-
-        juce::StringArray cmd { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" };
-        if (!process.start(cmd, juce::ChildProcess::wantStdOut))
+        if (!process.start(juce::StringArray { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" },
+                           juce::ChildProcess::wantStdOut))
         {
-            finish(false, "Failed to start the indexer.");
+            finish(false, false, "Failed to start the indexer.", last);
             return;
         }
 
-        Progress last;
         juce::String pending;
         char buf[4096];
         while (!threadShouldExit())
@@ -474,9 +427,7 @@ public:
                 auto v = juce::JSON::parse(line);
                 if (!v.isObject())
                     continue;
-                auto pick = [&v](const char* key, int fallback) {
-                    return v.hasProperty(key) ? (int) v[key] : fallback;
-                };
+                auto pick = [&v](const char* key, int fallback) { return v.hasProperty(key) ? (int) v[key] : fallback; };
                 last.total = pick("total", last.total);
                 last.indexed = pick("indexed", last.indexed);
                 last.failed = pick("failed", last.failed);
@@ -494,225 +445,1212 @@ public:
         if (threadShouldExit())
         {
             process.kill();
-            finish(false, "Indexing paused. Press Index Presets to continue where it stopped.");
+            finish(false, true, "Paused", last);
             return;
         }
         const auto code = process.getExitCode();
         if (last.done && code == 0)
-            finish(true, "Library indexed: " + juce::String(last.indexed) + " presets ready"
-                             + (last.failed > 0 ? " (" + juce::String(last.failed) + " could not be rendered)." : "."));
+            finish(true, false, "Done", last);
         else
-            finish(false, "Indexer stopped with exit code " + juce::String((int) code) + ". Last: " + last.log);
+            finish(false, false, "The indexer stopped unexpectedly (exit code " + juce::String((int) code) + "). " + last.log, last);
     }
 
 private:
-    void finish(bool ok, const juce::String& message)
+    void finish(bool ok, bool paused, const juce::String& message, const Progress& last)
     {
         if (onFinished)
-            onFinished(ok, message);
+            onFinished(ok, paused, message, last);
     }
 
     juce::File projectRoot;
     juce::ChildProcess process;
 };
+
+const sf::Palette& paletteOf(const juce::Component& c)
+{
+    static const sf::Palette fallback = sf::makeDarkPalette();
+    if (auto* lf = dynamic_cast<sf::LookAndFeel*>(&c.getLookAndFeel()))
+        return lf->palette();
+    return fallback;
+}
+
+void styleButton(juce::Button& b, const juce::String& role) { b.getProperties().set(sf::kRole, role); }
+
+juce::Font uiFont(float size, bool bold = false) { return juce::Font(juce::FontOptions(size, bold ? juce::Font::bold : juce::Font::plain)); }
+
+// One "label: path  [Change]" line with a found / missing dot.
+class PathRow : public juce::Component
+{
+public:
+    std::function<void()> onChange;
+
+    PathRow(const juce::String& title, bool folder) : isFolder(folder)
+    {
+        caption = title;
+        styleButton(changeBtn, sf::kGhost);
+        changeBtn.onClick = [this] { if (onChange) onChange(); };
+        addAndMakeVisible(changeBtn);
+    }
+
+    void setPath(const juce::String& p)
+    {
+        path = p.trim();
+        repaint();
+    }
+    const juce::String& getPath() const { return path; }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        auto r = getLocalBounds().withTrimmedRight(changeBtn.getWidth() + 10);
+        const bool ok = path.isNotEmpty() && (isFolder ? juce::File(path).isDirectory() : juce::File(path).exists());
+        g.setColour(ok ? p.success : p.warning);
+        g.fillEllipse((float) r.getX(), r.getCentreY() - 4.0f, 8.0f, 8.0f);
+        r.removeFromLeft(18);
+        g.setColour(p.text);
+        g.setFont(uiFont(14.0f, true));
+        g.drawText(caption, r.removeFromLeft(110), juce::Justification::centredLeft);
+        g.setColour(ok ? p.muted : p.warning);
+        g.setFont(uiFont(13.0f));
+        g.drawText(ok ? path : (path.isEmpty() ? "Not found - click Change" : "Missing: " + path), r,
+                   juce::Justification::centredLeft, true);
+    }
+
+    void resized() override { changeBtn.setBounds(getLocalBounds().removeFromRight(84).reduced(0, 3)); }
+
+private:
+    juce::String caption, path;
+    bool isFolder;
+    juce::TextButton changeBtn { "Change" };
+};
+
+class SetupPage;
+
+class FolderRow : public juce::Component
+{
+public:
+    std::function<void()> onRemove;
+
+    FolderRow()
+    {
+        styleButton(removeBtn, sf::kLink);
+        removeBtn.setTooltip("Remove this folder from the library");
+        removeBtn.onClick = [this] { if (onRemove) onRemove(); };
+        addAndMakeVisible(removeBtn);
+    }
+
+    void setFolder(const PresetFolder& f)
+    {
+        folder = f;
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        g.setColour(p.surfaceAlt);
+        g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(0, 2), 8.0f);
+
+        // folder glyph
+        auto icon = juce::Rectangle<float>(14.0f, getHeight() * 0.5f - 10.0f, 24.0f, 20.0f);
+        g.setColour(p.accent.withAlpha(0.85f));
+        juce::Path folderPath;
+        folderPath.addRoundedRectangle(icon.getX(), icon.getY() + 4.0f, icon.getWidth(), icon.getHeight() - 4.0f, 3.0f);
+        folderPath.addRoundedRectangle(icon.getX(), icon.getY(), icon.getWidth() * 0.45f, 8.0f, 2.0f);
+        g.fillPath(folderPath);
+
+        auto r = getLocalBounds().reduced(12, 4).withTrimmedLeft(40).withTrimmedRight(40);
+        auto countArea = r.removeFromRight(200);
+        const bool exists = juce::File(folder.path).isDirectory();
+        g.setColour(p.text);
+        g.setFont(uiFont(14.0f, true));
+        g.drawText(folder.name.isNotEmpty() ? folder.name : juce::File(folder.path).getFileName(),
+                   r.removeFromTop(r.getHeight() / 2), juce::Justification::bottomLeft, true);
+        g.setColour(exists ? p.muted : p.warning);
+        g.setFont(uiFont(12.0f));
+        g.drawText(exists ? folder.path : "Folder not found: " + folder.path, r, juce::Justification::topLeft, true);
+
+        if (folder.presetCount < 0)
+            return;
+        // "1,779 Serum 1   638 Serum 2" as two coloured chips, right-aligned
+        auto chip = [&](int count, const juce::String& label, juce::Colour c) {
+            if (count <= 0)
+                return;
+            auto text = withThousands(count) + " " + label;
+            const int w = (int) uiFont(12.0f, true).getStringWidthFloat(text) + 18;
+            auto rr = countArea.removeFromRight(w).withSizeKeepingCentre(w, 22).toFloat();
+            g.setColour(c.withAlpha(0.16f));
+            g.fillRoundedRectangle(rr, 11.0f);
+            g.setColour(c);
+            g.setFont(uiFont(12.0f, true));
+            g.drawText(text, rr, juce::Justification::centred);
+            countArea.removeFromRight(6);
+        };
+        chip(folder.serum2Count, "Serum 2", p.serum2);
+        chip(folder.serum1Count, "Serum 1", p.serum1);
+        if (folder.presetCount == 0)
+        {
+            g.setColour(p.warning);
+            g.setFont(uiFont(12.0f));
+            g.drawText("no presets found", countArea, juce::Justification::centredRight);
+        }
+    }
+
+    void resized() override { removeBtn.setBounds(getLocalBounds().reduced(10, 9).removeFromRight(30)); }
+
+private:
+    PresetFolder folder;
+    juce::TextButton removeBtn { u8("\xc3\x97") };
+};
+
+class Stepper : public juce::Component
+{
+public:
+    void setStep(int s)
+    {
+        step = s;
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        const juce::StringArray names { "Setup", "Install & index", "Done" };
+        const float w = (float) getWidth() / names.size();
+        for (int i = 0; i < names.size(); ++i)
+        {
+            const float cx = w * i + 16.0f;
+            const float cy = getHeight() * 0.5f;
+            const bool done = i < step, active = i == step;
+            if (i > 0)
+            {
+                const float prevCx = w * (i - 1) + 16.0f;
+                const float lineStart = prevCx + 18.0f + uiFont(14.0f, i - 1 == step).getStringWidthFloat(names[i - 1]) + 12.0f;
+                g.setColour(i <= step ? p.accent : p.border);
+                g.fillRoundedRectangle(lineStart, cy - 1.0f, juce::jmax(0.0f, cx - 20.0f - lineStart), 2.0f, 1.0f);
+            }
+            g.setColour(done ? p.success : (active ? p.accent : p.surfaceAlt));
+            g.fillEllipse(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f);
+            if (done)
+            {
+                juce::Path tick;
+                tick.startNewSubPath(cx - 5.0f, cy);
+                tick.lineTo(cx - 1.5f, cy + 4.0f);
+                tick.lineTo(cx + 5.5f, cy - 4.0f);
+                g.setColour(p.dark ? p.bg : juce::Colours::white);
+                g.strokePath(tick, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+            else
+            {
+                g.setColour(active ? p.accentText : p.muted);
+                g.setFont(uiFont(13.0f, true));
+                g.drawText(juce::String(i + 1), juce::Rectangle<float>(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f), juce::Justification::centred);
+            }
+            g.setColour(active ? p.text : p.muted);
+            g.setFont(uiFont(14.0f, active));
+            g.drawText(names[i], juce::Rectangle<float>(cx + 18.0f, 0.0f, 110.0f, (float) getHeight()), juce::Justification::centredLeft);
+        }
+    }
+
+private:
+    int step = 0;
+};
+
+void drawSectionTitle(juce::Graphics& g, const sf::Palette& p, juce::Rectangle<int> r, const juce::String& title,
+                      const juce::String& hint = {})
+{
+    g.setColour(p.text);
+    g.setFont(uiFont(15.0f, true));
+    g.drawText(title, r, juce::Justification::centredLeft);
+    if (hint.isNotEmpty())
+    {
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawText(hint, r.withTrimmedLeft((int) uiFont(15.0f, true).getStringWidthFloat(title) + 12), juce::Justification::centredLeft, true);
+    }
+}
+
+// Checks / prepares the Python side the plugin needs (.venv with requirements.txt).
+// Modes: Check (is the venv importable?), Setup (create venv + pip install),
+// InstallPython (winget, per-user Python 3.12; no admin needed).
+class PythonEnvJob : public juce::Thread
+{
+public:
+    enum class Mode { Check, Setup, InstallPython };
+    enum class State { Unknown, Ready, NeedsSetup, NoPython, Failed };
+
+    std::function<void(const juce::String& line)> onLine;  // indexer thread
+    std::function<void(State state, const juce::String& basePython, const juce::String& message)> onDone;  // indexer thread
+
+    PythonEnvJob(juce::File root, Mode m) : juce::Thread("SerumFinderPythonEnv"), projectRoot(std::move(root)), mode(m) {}
+    ~PythonEnvJob() override
+    {
+        signalThreadShouldExit();
+        proc.kill();
+        stopThread(4000);
+    }
+
+    juce::File venvPython() const { return projectRoot.getChildFile(".venv/Scripts/python.exe"); }
+
+    void run() override
+    {
+        if (mode == Mode::InstallPython)
+        {
+            emit("Installing Python 3.12 with winget (this can take a few minutes)...");
+            const int code = runStreaming({ "winget", "install", "-e", "--id", "Python.Python.3.12", "--scope", "user",
+                                            "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity" });
+            if (threadShouldExit())
+                return;
+            if (code != 0 && findBasePython().isEmpty())
+            {
+                done(State::NoPython, {}, "winget could not install Python (exit code " + juce::String(code) +
+                                              "). Download it from python.org, then press Check again.");
+                return;
+            }
+            // fall through to Setup with the freshly installed Python
+        }
+
+        if (mode == Mode::Check)
+        {
+            if (venvPython().existsAsFile() && depsImport())
+            {
+                done(State::Ready, {}, "Python environment is ready.");
+                return;
+            }
+            const auto base = findBasePython();
+            done(base.isEmpty() ? State::NoPython : State::NeedsSetup, base,
+                 base.isEmpty() ? "Python 3.10+ is required and was not found."
+                                : "Python found. Serum Finder's components still need to be installed.");
+            return;
+        }
+
+        // Setup
+        auto base = findBasePython();
+        if (!venvPython().existsAsFile())
+        {
+            if (base.isEmpty())
+            {
+                done(State::NoPython, {}, "Python 3.10+ is required and was not found.");
+                return;
+            }
+            emit("Creating Python environment...");
+            if (runStreaming({ base, "-m", "venv", projectRoot.getChildFile(".venv").getFullPathName() }) != 0 || threadShouldExit())
+            {
+                done(State::Failed, base, "Could not create the Python environment.");
+                return;
+            }
+        }
+        emit("Installing components (numpy, librosa, torch, DawDreamer...). First time can take 5-15 minutes.");
+        const int code = runStreaming({ venvPython().getFullPathName(), "-m", "pip", "install", "--disable-pip-version-check",
+                                        "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() });
+        if (threadShouldExit())
+            return;
+        if (code != 0 || !depsImport())
+        {
+            done(State::Failed, base, "Installing components failed: " + lastLine);
+            return;
+        }
+        done(State::Ready, base, "Python environment is ready.");
+    }
+
+private:
+    void emit(const juce::String& line)
+    {
+        lastLine = line;
+        if (onLine)
+            onLine(line);
+    }
+
+    void done(State s, const juce::String& base, const juce::String& msg)
+    {
+        if (onDone && !threadShouldExit())
+            onDone(s, base, msg);
+    }
+
+    int runStreaming(const juce::StringArray& cmd)
+    {
+        if (!proc.start(cmd, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
+            return -1;
+        juce::String pending;
+        char buf[2048];
+        while (!threadShouldExit())
+        {
+            const int n = proc.readProcessOutput(buf, (int) sizeof(buf));
+            if (n <= 0)
+            {
+                if (!proc.isRunning())
+                    break;
+                wait(50);
+                continue;
+            }
+            pending += juce::String::fromUTF8(buf, n);
+            int nl;
+            while ((nl = pending.indexOfAnyOf("\r\n")) >= 0)
+            {
+                auto line = pending.substring(0, nl).trim();
+                pending = pending.substring(nl + 1);
+                if (line.length() > 2)
+                    emit(line.substring(0, 140));
+            }
+        }
+        if (threadShouldExit())
+        {
+            proc.kill();
+            return -1;
+        }
+        return (int) proc.getExitCode();
+    }
+
+    juce::String captureOutput(const juce::StringArray& cmd, int timeoutMs)
+    {
+        juce::ChildProcess p;
+        if (!p.start(cmd, juce::ChildProcess::wantStdOut))
+            return {};
+        auto out = p.readAllProcessOutput();
+        p.waitForProcessToFinish(timeoutMs);
+        return p.getExitCode() == 0 ? out.trim() : juce::String();
+    }
+
+    bool depsImport()
+    {
+        emit("Checking Python components...");
+        return captureOutput({ venvPython().getFullPathName(), "-c",
+                               "import numpy, librosa, soundfile, torch, transformers, dawdreamer, pedalboard, fastapi, uvicorn; print('ok')" },
+                             120000)
+                   .endsWith("ok");
+    }
+
+    // A real Python >= 3.10 (not the Microsoft Store stub), as an absolute path.
+    juce::String findBasePython()
+    {
+        const auto probe = "import sys; print(sys.executable if sys.version_info >= (3, 10) else '')";
+        for (const auto& cmd : { juce::StringArray { "py", "-3", "-c", probe }, juce::StringArray { "python", "-c", probe } })
+        {
+            auto out = captureOutput(cmd, 15000);
+            if (out.isNotEmpty() && juce::File(out).existsAsFile() && !out.containsIgnoreCase("WindowsApps"))
+                return out;
+        }
+        auto programs = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                            .getParentDirectory().getChildFile("Local/Programs/Python");
+        for (const auto& dir : programs.findChildFiles(juce::File::findDirectories, false, "Python3*"))
+            if (auto exe = dir.getChildFile("python.exe"); exe.existsAsFile())
+                return exe.getFullPathName();
+        return {};
+    }
+
+    juce::File projectRoot;
+    Mode mode;
+    juce::ChildProcess proc;
+    juce::String lastLine;
+};
+
+// Status strip at the top of the setup page.
+class PythonBanner : public juce::Component
+{
+public:
+    std::function<void()> onSetup, onInstallPython, onDownload, onRecheck;
+
+    PythonBanner()
+    {
+        for (auto* b : { &primaryBtn, &secondaryBtn })
+            addChildComponent(b);
+        styleButton(primaryBtn, sf::kPrimary);
+        styleButton(secondaryBtn, sf::kGhost);
+        progress.setPercentageDisplay(false);
+        addChildComponent(progress);
+    }
+
+    void setState(PythonEnvJob::State s, bool busy, const juce::String& message)
+    {
+        state = s;
+        isBusy = busy;
+        text = message;
+        detail.clear();
+        primaryBtn.setVisible(false);
+        secondaryBtn.setVisible(false);
+        progress.setVisible(busy);
+        if (!busy && s == PythonEnvJob::State::NeedsSetup)
+            show(primaryBtn, "Install components", onSetup);
+        else if (!busy && s == PythonEnvJob::State::NoPython)
+        {
+            show(primaryBtn, "Install Python for me", onInstallPython);
+            show(secondaryBtn, "Check again", onRecheck);
+        }
+        else if (!busy && s == PythonEnvJob::State::Failed)
+        {
+            show(primaryBtn, "Try again", onSetup);
+            show(secondaryBtn, "Get Python", onDownload);
+        }
+        resized();
+        repaint();
+    }
+
+    void setDetail(const juce::String& d)
+    {
+        detail = d;
+        repaint();
+    }
+
+    bool isReady() const { return state == PythonEnvJob::State::Ready && !isBusy; }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        auto col = isBusy ? p.accent
+                          : (state == PythonEnvJob::State::Ready ? p.success
+                                                                 : (state == PythonEnvJob::State::Unknown ? p.muted : p.warning));
+        if (state == PythonEnvJob::State::Failed && !isBusy)
+            col = p.danger;
+        auto r = getLocalBounds().toFloat();
+        g.setColour(col.withAlpha(p.dark ? 0.12f : 0.12f));
+        g.fillRoundedRectangle(r, 10.0f);
+        g.setColour(col);
+        g.fillRoundedRectangle(r.removeFromLeft(4.0f), 2.0f);
+
+        auto t = textArea;
+        g.setColour(p.text);
+        g.setFont(uiFont(14.0f, true));
+        g.drawText(text, t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
+        g.setColour(p.muted);
+        g.setFont(uiFont(12.5f));
+        auto sub = detail.isNotEmpty() ? detail
+                                       : (state == PythonEnvJob::State::NoPython
+                                              ? "Installs per-user, no admin needed. Or get it from python.org and press Check again."
+                                              : (state == PythonEnvJob::State::Ready ? "Python and all components found." : juce::String()));
+        g.drawText(sub, t, juce::Justification::topLeft, true);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced(16, 10);
+        r.removeFromLeft(4);
+        if (secondaryBtn.isVisible())
+        {
+            secondaryBtn.setBounds(r.removeFromRight(110).withSizeKeepingCentre(110, 32));
+            r.removeFromRight(8);
+        }
+        if (primaryBtn.isVisible())
+        {
+            primaryBtn.setBounds(r.removeFromRight(170).withSizeKeepingCentre(170, 32));
+            r.removeFromRight(12);
+        }
+        if (progress.isVisible())
+        {
+            progress.setBounds(r.removeFromRight(140).withSizeKeepingCentre(140, 6));
+            r.removeFromRight(12);
+        }
+        textArea = r;
+    }
+
+private:
+    void show(juce::TextButton& b, const juce::String& label, std::function<void()>& action)
+    {
+        b.setButtonText(label);
+        b.onClick = [&action] { if (action) action(); };
+        b.setVisible(true);
+    }
+
+    PythonEnvJob::State state = PythonEnvJob::State::Unknown;
+    bool isBusy = false;
+    juce::String text { "Checking Python environment..." }, detail;
+    double progressValue = -1.0;
+    juce::ProgressBar progress { progressValue };
+    juce::TextButton primaryBtn, secondaryBtn;
+    juce::Rectangle<int> textArea;
+};
+
+// ---------------------------------------------------------------- Step 1
+class SetupPage : public juce::Component, private juce::ListBoxModel
+{
+public:
+    std::function<void()> onInstall, onUninstall;
+    DetectedEnv env;
+
+    SetupPage()
+    {
+        env = detectEnvironment();
+        mergeExistingConfig(env);
+        alreadyIndexed = countIndexedPresets(env.projectRoot);
+
+        s1Row.setPath(env.s1Plugin);
+        s2Row.setPath(env.s2Plugin);
+        vst3Row.setPath(env.defaultVst3Dir);
+        s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum_x64.dll or Serum.vst3)", "*.dll;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
+        s2Row.onChange = [this] { choose(false, "Select Serum2.vst3", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
+        vst3Row.onChange = [this] { choose(true, "Select the VST3 plugin folder", {}, [this](juce::File f) { vst3Row.setPath(f.getFullPathName()); }); };
+        for (auto* c : { &s1Row, &s2Row, &vst3Row })
+            addAndMakeVisible(c);
+
+        folderList.setModel(this);
+        folderList.setRowHeight(52);
+        addAndMakeVisible(folderList);
+
+        styleButton(addFolderBtn, sf::kGhost);
+        addFolderBtn.onClick = [this] { addFolder(); };
+        addAndMakeVisible(addFolderBtn);
+
+        styleButton(installBtn, sf::kPrimary);
+        installBtn.onClick = [this] { if (onInstall) onInstall(); };
+        addAndMakeVisible(installBtn);
+
+        styleButton(uninstallBtn, sf::kLink);
+        uninstallBtn.onClick = [this] { if (onUninstall) onUninstall(); };
+        addAndMakeVisible(uninstallBtn);
+
+        errorLabel.setColour(juce::Label::textColourId, juce::Colours::transparentBlack);
+        errorLabel.setJustificationType(juce::Justification::centredLeft);
+        addAndMakeVisible(errorLabel);
+
+        pyBanner.onSetup = [this] { runPythonJob(PythonEnvJob::Mode::Setup); };
+        pyBanner.onInstallPython = [this] { runPythonJob(PythonEnvJob::Mode::InstallPython); };
+        pyBanner.onRecheck = [this] { runPythonJob(PythonEnvJob::Mode::Check); };
+        pyBanner.onDownload = [] { juce::URL("https://www.python.org/downloads/windows/").launchInDefaultBrowser(); };
+        addAndMakeVisible(pyBanner);
+
+        recount();
+        runPythonJob(PythonEnvJob::Mode::Check);
+    }
+
+    ~SetupPage() override { pyJob.reset(); }
+
+    bool isPreparingPython() const { return pyJob != nullptr; }
+
+    juce::String s1Plugin() const { return s1Row.getPath(); }
+    juce::String s2Plugin() const { return s2Row.getPath(); }
+    juce::File vst3Dir() const { return juce::File(vst3Row.getPath()); }
+    const juce::Array<PresetFolder>& folders() const { return env.folders; }
+    int totalPresets() const { return total; }
+
+    void showError(const juce::String& message)
+    {
+        errorLabel.setText(message, juce::dontSendNotification);
+        errorLabel.setColour(juce::Label::textColourId, paletteOf(*this).danger);
+    }
+
+    void setBusy(bool busy)
+    {
+        installBusy = busy;
+        updateInstallEnabled();
+        installBtn.setButtonText(busy ? "Installing..." : "Install");
+    }
+
+    void lookAndFeelChanged() override
+    {
+        folderList.updateContent();
+        folderList.repaint();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        drawSectionTitle(g, p, pluginsTitle, "Serum plugins", "presets are rendered through these");
+        drawSectionTitle(g, p, foldersTitle, "Preset folders", "every preset in them becomes searchable");
+        drawSectionTitle(g, p, destTitle, "Install to", juce::String());
+        if (env.folders.isEmpty())
+        {
+            g.setColour(p.muted);
+            g.setFont(uiFont(13.0f));
+            g.drawText("No preset folders yet - add the folders that contain your .fxp / .SerumPreset files.",
+                       folderList.getBounds(), juce::Justification::centred);
+        }
+
+        g.setColour(p.border);
+        g.fillRect(footerLine);
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawText(summaryText(), summaryArea, juce::Justification::centredRight, true);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced(28, 18);
+        pyBanner.setBounds(r.removeFromTop(58));
+        r.removeFromTop(16);
+        auto footer = r.removeFromBottom(44);
+        footerLine = juce::Rectangle<int>(r.getX(), r.getBottom() + 8, r.getWidth(), 1);
+        installBtn.setBounds(footer.removeFromRight(150).reduced(0, 4));
+        uninstallBtn.setBounds(footer.removeFromLeft(80).reduced(0, 8));
+        summaryArea = footer.reduced(12, 0);
+        r.removeFromBottom(14);
+
+        pluginsTitle = r.removeFromTop(24);
+        r.removeFromTop(4);
+        s1Row.setBounds(r.removeFromTop(34));
+        s2Row.setBounds(r.removeFromTop(34));
+        r.removeFromTop(14);
+
+        destTitle = r.removeFromBottom(34);
+        vst3Row.setBounds(destTitle);
+        destTitle = r.removeFromBottom(24);
+        r.removeFromBottom(14);
+
+        auto ftitle = r.removeFromTop(24);
+        addFolderBtn.setBounds(ftitle.removeFromRight(120).reduced(0, -2));
+        foldersTitle = ftitle;
+        r.removeFromTop(6);
+        errorLabel.setBounds(r.removeFromBottom(22));
+        folderList.setBounds(r);
+    }
+
+private:
+    int getNumRows() override { return env.folders.size(); }
+    void paintListBoxItem(int, juce::Graphics&, int, int, bool) override {}
+
+    juce::Component* refreshComponentForRow(int row, bool, juce::Component* existing) override
+    {
+        if (row < 0 || row >= env.folders.size())
+        {
+            delete existing;
+            return nullptr;
+        }
+        auto* comp = dynamic_cast<FolderRow*>(existing);
+        if (comp == nullptr)
+        {
+            delete existing;
+            comp = new FolderRow();
+        }
+        comp->setFolder(env.folders[row]);
+        comp->onRemove = [this, row] {
+            env.folders.remove(row);
+            recount();
+        };
+        return comp;
+    }
+
+    void addFolder()
+    {
+        choose(true, "Add a preset folder", {}, [this](juce::File dir) {
+            for (const auto& f : env.folders)
+                if (juce::File(f.path) == dir)
+                    return;
+            env.folders.add({ dir.getFileName(), "serum1", dir.getFullPathName() });
+            recount();
+        });
+    }
+
+    void recount()
+    {
+        total = 0;
+        for (auto& f : env.folders)
+        {
+            countPresets(f);
+            total += juce::jmax(0, f.presetCount);
+        }
+        folderList.updateContent();
+        folderList.repaint();
+        updateInstallEnabled();
+        repaint();
+    }
+
+    void updateInstallEnabled()
+    {
+        installBtn.setEnabled(!installBusy && !env.folders.isEmpty() && pyBanner.isReady());
+        installBtn.setTooltip(pyBanner.isReady() ? juce::String() : "Set up Python first (see the banner above)");
+    }
+
+    void runPythonJob(PythonEnvJob::Mode mode)
+    {
+        pyJob = std::make_unique<PythonEnvJob>(env.projectRoot, mode);
+        juce::Component::SafePointer<SetupPage> safe(this);
+        pyJob->onLine = [safe](const juce::String& line) {
+            juce::MessageManager::callAsync([safe, line] { if (safe != nullptr) safe->pyBanner.setDetail(line); });
+        };
+        pyJob->onDone = [safe](PythonEnvJob::State st, const juce::String&, const juce::String& msg) {
+            juce::MessageManager::callAsync([safe, st, msg] {
+                if (safe == nullptr)
+                    return;
+                safe->pyJob.reset();
+                safe->pyBanner.setState(st, false, msg);
+                safe->updateInstallEnabled();
+            });
+        };
+        const juce::String title = mode == PythonEnvJob::Mode::Check ? "Checking Python environment..."
+                                 : mode == PythonEnvJob::Mode::Setup ? "Installing Serum Finder components..."
+                                                                     : "Installing Python...";
+        pyBanner.setState(PythonEnvJob::State::Unknown, true, title);
+        updateInstallEnabled();
+        pyJob->startThread();
+    }
+
+    juce::String summaryText() const
+    {
+        if (total == 0)
+            return {};
+        const int toRender = juce::jmax(0, total - alreadyIndexed);
+        const int workers = juce::jlimit(1, 8, juce::SystemStats::getNumCpus() / 2);
+        const int minutes = juce::jmax(1, (int) std::ceil(toRender * 8.0 / workers / 60.0));
+        auto s = withThousands(total) + " presets";
+        if (alreadyIndexed > 0 && toRender < 20)  // a handful are presets that render silent
+            return s + u8(" \xc2\xb7 already indexed");
+        if (alreadyIndexed > 0)
+            return s + u8(" \xc2\xb7 ") + withThousands(toRender) + u8(" new \xc2\xb7 indexing ~") + juce::String(minutes) + " min";
+        return s + u8(" \xc2\xb7 first indexing ~") + juce::String(minutes) + " min";
+    }
+
+    void choose(bool folder, const juce::String& title, const juce::String& patterns, std::function<void(juce::File)> done)
+    {
+        chooser = std::make_unique<juce::FileChooser>(title, juce::File(), patterns);
+        const int flags = juce::FileBrowserComponent::openMode |
+                          (folder ? juce::FileBrowserComponent::canSelectDirectories
+                                  : (juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectDirectories));
+        chooser->launchAsync(flags, [done](const juce::FileChooser& fc) {
+            auto f = fc.getResult();
+            if (f != juce::File())
+                done(f);
+        });
+    }
+
+    PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
+    juce::ListBox folderList;
+    juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
+    juce::Label errorLabel;
+    juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, footerLine, summaryArea;
+    std::unique_ptr<juce::FileChooser> chooser;
+    int total = 0, alreadyIndexed = 0;
+    bool installBusy = false;
+    PythonBanner pyBanner;
+    std::unique_ptr<PythonEnvJob> pyJob;
+};
+
+// ---------------------------------------------------------------- Step 2
+class IndexPage : public juce::Component
+{
+public:
+    std::function<void()> onPauseResume, onFinishLater;
+
+    IndexPage()
+    {
+        progressBar.setPercentageDisplay(false);
+        addAndMakeVisible(progressBar);
+        styleButton(pauseBtn, sf::kGhost);
+        pauseBtn.onClick = [this] { if (onPauseResume) onPauseResume(); };
+        addAndMakeVisible(pauseBtn);
+        styleButton(laterBtn, sf::kLink);
+        laterBtn.onClick = [this] { if (onFinishLater) onFinishLater(); };
+        addChildComponent(laterBtn);
+    }
+
+    void setInstalledTo(const juce::String& dir) { installedTo = dir; repaint(); }
+
+    void setRunning(bool running)
+    {
+        paused = !running;
+        pauseBtn.setButtonText(running ? "Pause" : "Resume");
+        styleButton(pauseBtn, running ? sf::kGhost : sf::kPrimary);
+        laterBtn.setVisible(!running);
+        if (running && progress < 0.0)
+            progress = -1.0;
+        pauseBtn.repaint();
+        repaint();
+    }
+
+    void setError(const juce::String& message)
+    {
+        errorText = message;
+        repaint();
+    }
+
+    void showProgress(const IndexRunner::Progress& p, const juce::String& eta)
+    {
+        last = p;
+        errorText.clear();
+        progress = p.total > 0 ? juce::jlimit(0.0, 1.0, (double) (p.indexed + p.failed) / p.total) : -1.0;
+        etaText = eta;
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        auto r = getLocalBounds().reduced(28, 18);
+
+        g.setColour(p.text);
+        g.setFont(uiFont(22.0f, true));
+        g.drawText(paused ? "Indexing paused" : "Indexing your presets", r.removeFromTop(34), juce::Justification::centredLeft);
+        g.setColour(p.muted);
+        g.setFont(uiFont(14.0f));
+        g.drawFittedText("Every preset is played once through your Serum and fingerprinted, so the plugin can match "
+                         "sounds instantly later. It all runs on this computer.",
+                         r.removeFromTop(44), juce::Justification::topLeft, 2);
+        r.removeFromTop(10);
+
+        // Warning banner
+        auto banner = r.removeFromTop(54);
+        g.setColour(p.warning.withAlpha(p.dark ? 0.12f : 0.14f));
+        g.fillRoundedRectangle(banner.toFloat(), 10.0f);
+        g.setColour(p.warning);
+        g.fillRoundedRectangle(banner.removeFromLeft(4).toFloat(), 2.0f);
+        g.setColour(p.text);
+        g.setFont(uiFont(14.0f, true));
+        auto bt = banner.reduced(14, 8);
+        g.drawText("Keep this window open until indexing finishes.", bt.removeFromTop(19), juce::Justification::centredLeft);
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawText("The plugin only finds presets that are already indexed. You can pause and resume at any time.", bt,
+                   juce::Justification::centredLeft, true);
+        r.removeFromTop(22);
+
+        // Checklist
+        auto item = [&](int state, const juce::String& title, const juce::String& detail) {
+            auto row = r.removeFromTop(46);
+            auto dot = juce::Rectangle<float>((float) row.getX(), row.getY() + 3.0f, 22.0f, 22.0f);
+            if (state == 2)
+            {
+                g.setColour(p.success);
+                g.fillEllipse(dot);
+                juce::Path tick;
+                tick.startNewSubPath(dot.getX() + 6.0f, dot.getCentreY());
+                tick.lineTo(dot.getX() + 9.5f, dot.getCentreY() + 4.0f);
+                tick.lineTo(dot.getRight() - 5.5f, dot.getCentreY() - 4.0f);
+                g.setColour(p.dark ? p.bg : juce::Colours::white);
+                g.strokePath(tick, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+            else if (state == 1)
+            {
+                g.setColour(paused ? p.warning : p.accent);
+                g.drawEllipse(dot.reduced(1.5f), 2.5f);
+                g.fillEllipse(dot.reduced(7.0f));
+            }
+            else
+            {
+                g.setColour(p.border);
+                g.drawEllipse(dot.reduced(1.5f), 2.0f);
+            }
+            row.removeFromLeft(36);
+            g.setColour(state == 0 ? p.muted : p.text);
+            g.setFont(uiFont(15.0f, state == 1));
+            g.drawText(title, row.removeFromTop(24), juce::Justification::centredLeft);
+            g.setColour(p.muted);
+            g.setFont(uiFont(13.0f));
+            g.drawText(detail, row.removeFromTop(18), juce::Justification::centredLeft, true);
+        };
+        const bool finished = last.done;
+        item(2, "Plugin installed", installedTo);
+        item(finished ? 2 : 1, "Index presets",
+             last.total > 0 ? withThousands(last.indexed) + " of " + withThousands(last.total) + " indexed" +
+                                  (last.failed > 0 ? u8(" \xc2\xb7 ") + juce::String(last.failed) + " skipped (silent)" : juce::String())
+                            : "Scanning preset folders...");
+        item(finished ? 2 : 0, "Ready to use in FL Studio", "");
+        r.removeFromTop(16);
+
+        progressArea = r.removeFromTop(10);
+        r.removeFromTop(10);
+        auto info = r.removeFromTop(20);
+        g.setColour(p.text);
+        g.setFont(uiFont(13.0f, true));
+        g.drawText(progress >= 0.0 ? juce::String(juce::roundToInt(progress * 100.0)) + "%" : "", info, juce::Justification::centredLeft);
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawText(paused ? "Paused" : etaText, info, juce::Justification::centredRight);
+        auto cur = r.removeFromTop(20);
+        g.drawText(errorText.isNotEmpty() ? juce::String() : (paused ? juce::String() : last.current), cur, juce::Justification::centredLeft, true);
+        if (errorText.isNotEmpty())
+        {
+            g.setColour(p.danger);
+            g.drawFittedText(errorText, r.removeFromTop(40), juce::Justification::topLeft, 2);
+        }
+    }
+
+    void resized() override
+    {
+        // paint() lays out the text; it also sets progressArea, so do a dry layout here
+        auto r = getLocalBounds().reduced(28, 18);
+        r.removeFromTop(34 + 44 + 10 + 54 + 22 + 46 * 3 + 16);
+        progressBar.setBounds(r.removeFromTop(10));
+        auto footer = getLocalBounds().reduced(28, 18).removeFromBottom(44);
+        pauseBtn.setBounds(footer.removeFromRight(130).reduced(0, 4));
+        laterBtn.setBounds(footer.removeFromLeft(220).reduced(0, 8));
+    }
+
+    double progress = -1.0;
+
+private:
+    juce::ProgressBar progressBar { progress };
+    juce::TextButton pauseBtn { "Pause" }, laterBtn { "Close and finish later" };
+    IndexRunner::Progress last;
+    juce::String installedTo, etaText, errorText;
+    juce::Rectangle<int> progressArea;
+    bool paused = false;
+};
+
+// ---------------------------------------------------------------- Step 3
+class DonePage : public juce::Component
+{
+public:
+    std::function<void()> onFinish;
+
+    DonePage()
+    {
+        styleButton(finishBtn, sf::kPrimary);
+        finishBtn.onClick = [this] { if (onFinish) onFinish(); };
+        addAndMakeVisible(finishBtn);
+    }
+
+    void setSummary(int indexed, int skipped)
+    {
+        summary = withThousands(indexed) + " presets indexed" +
+                  (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped because they render silent" : juce::String());
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = paletteOf(*this);
+        auto r = getLocalBounds().reduced(28, 18);
+        r.removeFromTop(16);
+        auto badge = r.removeFromTop(64).withSizeKeepingCentre(64, 64).toFloat();
+        g.setColour(p.success.withAlpha(0.15f));
+        g.fillEllipse(badge);
+        g.setColour(p.success);
+        g.fillEllipse(badge.reduced(10.0f));
+        juce::Path tick;
+        tick.startNewSubPath(badge.getCentreX() - 10.0f, badge.getCentreY());
+        tick.lineTo(badge.getCentreX() - 3.0f, badge.getCentreY() + 8.0f);
+        tick.lineTo(badge.getCentreX() + 11.0f, badge.getCentreY() - 8.0f);
+        g.setColour(p.dark ? p.bg : juce::Colours::white);
+        g.strokePath(tick, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        r.removeFromTop(16);
+
+        g.setColour(p.text);
+        g.setFont(uiFont(24.0f, true));
+        g.drawText("Serum Finder is ready", r.removeFromTop(34), juce::Justification::centred);
+        g.setColour(p.muted);
+        g.setFont(uiFont(14.0f));
+        g.drawText(summary, r.removeFromTop(22), juce::Justification::centred);
+        r.removeFromTop(26);
+
+        auto card = r.removeFromTop(150).withSizeKeepingCentre(juce::jmin(520, r.getWidth()), 150);
+        g.setColour(p.surface);
+        g.fillRoundedRectangle(card.toFloat(), 12.0f);
+        g.setColour(p.border);
+        g.drawRoundedRectangle(card.toFloat().reduced(0.5f), 12.0f, 1.0f);
+        auto c = card.reduced(20, 16);
+        const juce::StringArray steps {
+            u8("Open FL Studio \xe2\x86\x92 Options \xe2\x86\x92 Manage plugins \xe2\x86\x92 Find installed plugins."),
+            "Add \"Serum Finder\" to the Channel Rack (it's an instrument).",
+            "Drop any sample into it and pick the preset from the results."
+        };
+        for (int i = 0; i < steps.size(); ++i)
+        {
+            auto row = c.removeFromTop(38);
+            auto num = row.removeFromLeft(26).withSizeKeepingCentre(22, 22).toFloat();
+            g.setColour(p.accent.withAlpha(0.18f));
+            g.fillEllipse(num);
+            g.setColour(p.accent);
+            g.setFont(uiFont(12.0f, true));
+            g.drawText(juce::String(i + 1), num, juce::Justification::centred);
+            g.setColour(p.text);
+            g.setFont(uiFont(14.0f));
+            g.drawText(steps[i], row.withTrimmedLeft(10), juce::Justification::centredLeft, true);
+        }
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawText("New presets later? Run this setup again - only new ones get indexed.", r.removeFromTop(40),
+                   juce::Justification::centred);
+    }
+
+    void resized() override
+    {
+        auto footer = getLocalBounds().reduced(28, 18).removeFromBottom(44);
+        finishBtn.setBounds(footer.removeFromRight(130).reduced(0, 4));
+    }
+
+private:
+    juce::TextButton finishBtn { "Finish" };
+    juce::String summary;
+};
 } // namespace
 
+// ---------------------------------------------------------------- Shell
 class InstallerContentComponent : public juce::Component
 {
 public:
-    InstallerContentComponent()
+    InstallerContentComponent() : lf(sf::loadDarkPreference())
     {
-        setSize(580, 560);
+        setLookAndFeel(&lf);
+        setSize(780, 700);
 
-        titleLabel.setText("SERUM FINDER INSTALLER", juce::dontSendNotification);
-        titleLabel.setFont(juce::Font(juce::FontOptions(19.0f, juce::Font::bold)));
-        titleLabel.setColour(juce::Label::textColourId, kAccent);
-        addAndMakeVisible(titleLabel);
-
-        subtitleLabel.setText("Installs Synth (Channel Rack) + FX (Mixer) VST3 & configures Serum 1/2 paths", juce::dontSendNotification);
-        subtitleLabel.setColour(juce::Label::textColourId, kTextMuted);
-        addAndMakeVisible(subtitleLabel);
-
-        synthToggle.setButtonText("Serum Finder.vst3  (Synth / Channel Rack)");
-        synthToggle.setToggleState(true, juce::dontSendNotification);
-        fxToggle.setButtonText("Serum Finder FX.vst3  (Effect / Mixer Track Capture)");
-        fxToggle.setToggleState(true, juce::dontSendNotification);
-        addAndMakeVisible(synthToggle);
-        addAndMakeVisible(fxToggle);
-
-        auto setupRow = [this](juce::Label& lbl, const juce::String& text, juce::TextEditor& ed, juce::TextButton& btn) {
-            lbl.setText(text, juce::dontSendNotification);
-            lbl.setColour(juce::Label::textColourId, kTextMain);
-            ed.setColour(juce::TextEditor::backgroundColourId, kPanelBg);
-            ed.setColour(juce::TextEditor::textColourId, kTextMain);
-            addAndMakeVisible(lbl);
-            addAndMakeVisible(ed);
-            addAndMakeVisible(btn);
+        themeToggle.onClick = [this] {
+            lf.setDark(!lf.isDark());
+            sf::saveDarkPreference(lf.isDark());
+            sendLookAndFeelChange();
+            repaint();
         };
+        addAndMakeVisible(themeToggle);
+        addAndMakeVisible(stepper);
 
-        setupRow(vst3DirLbl, "VST3 Folder:", vst3DirEdit, vst3DirBtn);
-        setupRow(s1PluginLbl, "Serum 1 Plugin:", s1PluginEdit, s1PluginBtn);
-        setupRow(s2PluginLbl, "Serum 2 Plugin:", s2PluginEdit, s2PluginBtn);
-        setupRow(s1LibLbl, "Serum 1 Presets:", s1LibEdit, s1LibBtn);
-        setupRow(s2LibLbl, "Serum 2 Presets:", s2LibEdit, s2LibBtn);
-
-        vst3DirBtn.onClick = [this] { browseFolder(vst3DirEdit, "Select VST3 Installation Folder"); };
-        s1PluginBtn.onClick = [this] { browseFile(s1PluginEdit, "Select Serum 1 Plugin", "*.dll;*.vst3"); };
-        s2PluginBtn.onClick = [this] { browseFolder(s2PluginEdit, "Select Serum2.vst3 Bundle"); };
-        s1LibBtn.onClick = [this] { browseFolder(s1LibEdit, "Select Serum 1 Presets Folder"); };
-        s2LibBtn.onClick = [this] { browseFolder(s2LibEdit, "Select Serum 2 Presets Folder"); };
-
-        installBtn.setColour(juce::TextButton::buttonColourId, kAccentGreen);
-        installBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
-        installBtn.onClick = [this] { onInstallClicked(); };
-        detectBtn.onClick = [this] { refreshAutoDetect(); };
-        uninstallBtn.onClick = [this] { onUninstallClicked(); };
-        addAndMakeVisible(installBtn);
-        addAndMakeVisible(detectBtn);
-        addAndMakeVisible(uninstallBtn);
-
-        statusLabel.setColour(juce::Label::textColourId, kTextMuted);
-        addAndMakeVisible(statusLabel);
-
-        indexTitle.setText("Preset library index", juce::dontSendNotification);
-        indexTitle.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
-        indexTitle.setColour(juce::Label::textColourId, kTextMain);
-        addAndMakeVisible(indexTitle);
-        progressBar.setColour(juce::ProgressBar::foregroundColourId, kAccent);
-        progressBar.setColour(juce::ProgressBar::backgroundColourId, kPanelBg);
-        progressBar.setPercentageDisplay(true);
-        addAndMakeVisible(progressBar);
-        indexInfo.setColour(juce::Label::textColourId, kTextMuted);
-        indexInfo.setText("Every preset is rendered once (locally, through your Serum) so the plugin can match samples instantly. "
-                          "Runs after Install; can be paused and resumed.",
-                          juce::dontSendNotification);
-        indexInfo.setJustificationType(juce::Justification::topLeft);
-        addAndMakeVisible(indexInfo);
-        indexBtn.onClick = [this] { runner != nullptr ? stopIndexing() : startIndexing(); };
-        addAndMakeVisible(indexBtn);
-
-        refreshAutoDetect();
+        setup.onInstall = [this] { install(); };
+        setup.onUninstall = [this] { uninstall(); };
+        indexPage.onPauseResume = [this] { runner != nullptr ? pauseIndexing() : startIndexing(); };
+        indexPage.onFinishLater = [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); };
+        done.onFinish = [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); };
+        addAndMakeVisible(setup);
+        addChildComponent(indexPage);
+        addChildComponent(done);
+        showStep(0);
     }
 
     ~InstallerContentComponent() override
     {
         runner.reset();  // kills the indexer process; progress so far is kept
+        setLookAndFeel(nullptr);
     }
+
+    bool isIndexing() const { return runner != nullptr; }
+
+    // Design check only (`SerumFinderSetup.exe --preview-page 1|2`): shows a page with sample data.
+    void previewPage(int page)
+    {
+        IndexRunner::Progress p;
+        p.total = 4005;
+        p.indexed = 1534;
+        p.failed = 2;
+        p.current = "[serum1] rendered: BASS - DANGEROUSLYFE.fxp";
+        indexPage.setInstalledTo("Installed to C:/Program Files/Common Files/VST3");
+        indexPage.setRunning(true);
+        indexPage.showProgress(p, "about 27 min left");
+        done.setSummary(3999, 6);
+        showStep(page);
+    }
+    int indexedSoFar() const { return lastProgress.indexed; }
+    int totalPresets() const { return lastProgress.total; }
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(kBgDark);
-        g.setColour(kPanelBg);
-        g.fillRect(0, 0, getWidth(), 62);
+        const auto& p = lf.palette();
+        g.fillAll(p.bg);
+        auto header = getLocalBounds().removeFromTop(64);
+        g.setColour(p.surface);
+        g.fillRect(header);
+        g.setColour(p.border);
+        g.fillRect(header.removeFromBottom(1));
+
+        // logo: a small waveform glyph
+        auto logo = juce::Rectangle<float>(28.0f, 18.0f, 28.0f, 28.0f);
+        g.setColour(p.accent);
+        g.fillRoundedRectangle(logo, 8.0f);
+        g.setColour(p.accentText);
+        const float hs[] = { 6.0f, 13.0f, 9.0f, 16.0f, 7.0f };
+        for (int i = 0; i < 5; ++i)
+            g.fillRoundedRectangle(logo.getX() + 5.5f + i * 4.0f, logo.getCentreY() - hs[i] * 0.5f, 2.2f, hs[i], 1.1f);
+
+        g.setColour(p.text);
+        g.setFont(uiFont(18.0f, true));
+        g.drawText("Serum Finder", 66, 14, 200, 20, juce::Justification::centredLeft);
+        g.setColour(p.muted);
+        g.setFont(uiFont(13.0f));
+        g.drawText("Setup", 66, 33, 200, 18, juce::Justification::centredLeft);
+
+        g.setColour(p.border);
+        g.fillRect(0, 64 + 52, getWidth(), 1);
     }
 
     void resized() override
     {
-        auto area = getLocalBounds();
-        auto header = area.removeFromTop(62).reduced(16, 8);
-        titleLabel.setBounds(header.removeFromTop(26));
-        subtitleLabel.setBounds(header);
+        auto r = getLocalBounds();
+        auto header = r.removeFromTop(64);
+        themeToggle.setBounds(header.removeFromRight(64).withSizeKeepingCentre(34, 34));
+        stepper.setBounds(r.removeFromTop(52).reduced(28, 0));
+        r.removeFromTop(1);
+        for (auto* page : std::initializer_list<juce::Component*> { &setup, &indexPage, &done })
+            page->setBounds(r);
+    }
 
-        auto body = area.reduced(16, 12);
-        synthToggle.setBounds(body.removeFromTop(24));
-        fxToggle.setBounds(body.removeFromTop(24));
-        body.removeFromTop(10);
-
-        auto placeRow = [&](juce::Label& lbl, juce::TextEditor& ed, juce::TextButton& btn) {
-            auto r = body.removeFromTop(26);
-            lbl.setBounds(r.removeFromLeft(130));
-            btn.setBounds(r.removeFromRight(36).reduced(2, 0));
-            ed.setBounds(r.reduced(2, 1));
-            body.removeFromTop(8);
-        };
-
-        placeRow(vst3DirLbl, vst3DirEdit, vst3DirBtn);
-        placeRow(s1PluginLbl, s1PluginEdit, s1PluginBtn);
-        placeRow(s2PluginLbl, s2PluginEdit, s2PluginBtn);
-        placeRow(s1LibLbl, s1LibEdit, s1LibBtn);
-        placeRow(s2LibLbl, s2LibEdit, s2LibBtn);
-
-        body.removeFromTop(8);
-        auto actions = body.removeFromTop(34);
-        installBtn.setBounds(actions.removeFromLeft(150).reduced(0, 1));
-        actions.removeFromLeft(10);
-        detectBtn.setBounds(actions.removeFromLeft(130).reduced(0, 1));
-        uninstallBtn.setBounds(actions.removeFromRight(110).reduced(0, 1));
-
-        body.removeFromTop(12);
-        statusLabel.setBounds(body.removeFromTop(28));
-
-        body.removeFromTop(10);
-        auto idxHeader = body.removeFromTop(26);
-        indexBtn.setBounds(idxHeader.removeFromRight(130).reduced(0, 1));
-        indexTitle.setBounds(idxHeader);
-        body.removeFromTop(6);
-        progressBar.setBounds(body.removeFromTop(20));
-        body.removeFromTop(6);
-        indexInfo.setBounds(body.removeFromTop(44));
+    void requestClose(std::function<void()> closeNow)
+    {
+        if (setup.isPreparingPython())
+        {
+            auto opts = juce::MessageBoxOptions()
+                            .withIconType(juce::MessageBoxIconType::WarningIcon)
+                            .withTitle("Setup is still installing components")
+                            .withMessage("Closing now stops the Python setup. You can run it again next time.")
+                            .withButton("Keep installing")
+                            .withButton("Close anyway")
+                            .withAssociatedComponent(this);
+            juce::AlertWindow::showAsync(opts, [closeNow](int result) { if (result == 0) closeNow(); });
+            return;
+        }
+        if (!isIndexing())
+        {
+            closeNow();
+            return;
+        }
+        auto opts = juce::MessageBoxOptions()
+                        .withIconType(juce::MessageBoxIconType::WarningIcon)
+                        .withTitle("Indexing isn't finished")
+                        .withMessage("Only " + withThousands(indexedSoFar()) + " of " + withThousands(totalPresets()) +
+                                     " presets are indexed so far. The plugin won't find the others until indexing completes.\n\n"
+                                     "You can resume later by running this setup again.")
+                        .withButton("Keep indexing")
+                        .withButton("Close anyway")
+                        .withAssociatedComponent(this);
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        juce::AlertWindow::showAsync(opts, [safe, closeNow](int result) {
+            if (safe != nullptr && result == 0)  // "Close anyway" is the 2nd button -> 0
+                closeNow();
+        });
     }
 
 private:
-    void refreshAutoDetect()
+    void showStep(int s)
     {
-        env = detectEnvironment();
-        vst3DirEdit.setText(env.defaultVst3Dir, false);
-        s1PluginEdit.setText(env.s1Plugin, false);
-        s2PluginEdit.setText(env.s2Plugin, false);
-        s1LibEdit.setText(env.s1Presets, false);
-        s2LibEdit.setText(env.s2Presets, false);
-        statusLabel.setColour(juce::Label::textColourId, kTextMuted);
-        statusLabel.setText("Ready. Project: " + env.projectRoot.getFullPathName(), juce::dontSendNotification);
+        stepper.setStep(s);
+        setup.setVisible(s == 0);
+        indexPage.setVisible(s == 1);
+        done.setVisible(s == 2);
     }
 
-    void onInstallClicked()
+    void install()
+    {
+        setup.setBusy(true);
+        juce::String msg;
+        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg);
+        setup.setBusy(false);
+        if (!ok)
+        {
+            setup.showError(msg);
+            return;
+        }
+        indexPage.setInstalledTo(msg);
+        showStep(1);
+        startIndexing();
+    }
+
+    void uninstall()
     {
         juce::String msg;
-        bool ok = performInstall(env,
-                                 juce::File(vst3DirEdit.getText().trim()),
-                                 synthToggle.getToggleState(),
-                                 fxToggle.getToggleState(),
-                                 true,
-                                 s1PluginEdit.getText(),
-                                 s2PluginEdit.getText(),
-                                 s1LibEdit.getText(),
-                                 s2LibEdit.getText(),
-                                 msg);
-        statusLabel.setColour(juce::Label::textColourId, ok ? kAccentGreen : juce::Colour(0xfff87171));
-        statusLabel.setText(msg, juce::dontSendNotification);
-        if (ok && runner == nullptr)
-            startIndexing();
+        const bool ok = performUninstall(setup.vst3Dir(), msg);
+        auto opts = juce::MessageBoxOptions()
+                        .withIconType(ok ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon)
+                        .withTitle(ok ? "Uninstalled" : "Uninstall failed")
+                        .withMessage(msg + (ok ? "\n\nYour preset index in the project folder was kept." : ""))
+                        .withButton("OK")
+                        .withAssociatedComponent(this);
+        juce::AlertWindow::showAsync(opts, nullptr);
     }
 
     void startIndexing()
     {
-        runner = std::make_unique<IndexRunner>(env.projectRoot);
+        runner = std::make_unique<IndexRunner>(setup.env.projectRoot);
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
         runner->onProgress = [safe](const IndexRunner::Progress& p) {
-            juce::MessageManager::callAsync([safe, p] {
+            juce::MessageManager::callAsync([safe, p] { if (safe != nullptr) safe->onProgress(p); });
+        };
+        runner->onFinished = [safe](bool ok, bool paused, const juce::String& message, const IndexRunner::Progress& p) {
+            juce::MessageManager::callAsync([safe, ok, paused, message, p] {
                 if (safe != nullptr)
-                    safe->showProgress(p);
+                    safe->onFinished(ok, paused, message, p);
             });
         };
-        runner->onFinished = [safe](bool ok, const juce::String& message) {
-            juce::MessageManager::callAsync([safe, ok, message] {
-                if (safe != nullptr)
-                    safe->indexingFinished(ok, message);
-            });
-        };
-        indexStartMs = juce::Time::getMillisecondCounterHiRes();
+        runStartMs = juce::Time::getMillisecondCounterHiRes();
         doneAtStart = -1;
-        progressValue = -1.0;  // indeterminate until the first counts arrive
-        indexBtn.setButtonText("Stop");
-        indexInfo.setColour(juce::Label::textColourId, kTextMuted);
-        indexInfo.setText("Scanning preset folders...", juce::dontSendNotification);
+        indexPage.progress = -1.0;
+        indexPage.setRunning(true);
         runner->startThread();
     }
 
-    void stopIndexing()
+    void pauseIndexing()
     {
-        indexBtn.setEnabled(false);
-        indexInfo.setText("Stopping...", juce::dontSendNotification);
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
         juce::MessageManager::callAsync([safe] {
             if (safe != nullptr && safe->runner != nullptr)
@@ -720,113 +1658,87 @@ private:
         });
     }
 
-    void showProgress(const IndexRunner::Progress& p)
+    void onProgress(const IndexRunner::Progress& p)
     {
         if (runner == nullptr || p.total <= 0)
             return;
-        const int done = p.indexed + p.failed;
+        lastProgress = p;
+        const int doneCount = p.indexed + p.failed;
         if (doneAtStart < 0)
         {
-            doneAtStart = done;
-            indexStartMs = juce::Time::getMillisecondCounterHiRes();
+            doneAtStart = doneCount;
+            runStartMs = juce::Time::getMillisecondCounterHiRes();
         }
-        progressValue = juce::jlimit(0.0, 1.0, (double) done / (double) p.total);
-
         juce::String eta;
-        const double elapsedSec = (juce::Time::getMillisecondCounterHiRes() - indexStartMs) / 1000.0;
-        const int doneThisRun = done - doneAtStart;
+        const double elapsedSec = (juce::Time::getMillisecondCounterHiRes() - runStartMs) / 1000.0;
+        const int doneThisRun = doneCount - doneAtStart;
         if (doneThisRun >= 20 && elapsedSec > 5.0)
         {
-            const int remainingMin = (int) std::ceil((p.total - done) * (elapsedSec / doneThisRun) / 60.0);
-            eta = "  ~" + juce::String(juce::jmax(1, remainingMin)) + " min left";
+            const int minutes = (int) std::ceil((p.total - doneCount) * (elapsedSec / doneThisRun) / 60.0);
+            eta = "about " + juce::String(juce::jmax(1, minutes)) + " min left";
         }
-        indexInfo.setText(juce::String(p.indexed) + " / " + juce::String(p.total) + " presets indexed" + eta
-                              + "\n" + (p.current.isNotEmpty() ? p.current : p.log),
-                          juce::dontSendNotification);
+        else
+            eta = "estimating time...";
+        indexPage.showProgress(p, eta);
     }
 
-    void indexingFinished(bool ok, const juce::String& message)
+    void onFinished(bool ok, bool paused, const juce::String& message, const IndexRunner::Progress& p)
     {
         runner.reset();
-        indexBtn.setEnabled(true);
-        indexBtn.setButtonText("Index Presets");
+        if (p.total > 0)
+            lastProgress = p;
         if (ok)
-            progressValue = 1.0;
-        indexInfo.setColour(juce::Label::textColourId, ok ? kAccentGreen : kTextMuted);
-        indexInfo.setText(message, juce::dontSendNotification);
+        {
+            done.setSummary(lastProgress.indexed, lastProgress.failed);
+            showStep(2);
+            return;
+        }
+        indexPage.setRunning(false);
+        if (!paused)
+            indexPage.setError(message);
     }
 
-    void onUninstallClicked()
-    {
-        juce::String msg;
-        bool ok = performUninstall(juce::File(vst3DirEdit.getText().trim()), msg);
-        statusLabel.setColour(juce::Label::textColourId, ok ? kAccent : juce::Colour(0xfff87171));
-        statusLabel.setText(msg, juce::dontSendNotification);
-    }
-
-    void browseFolder(juce::TextEditor& target, const juce::String& title)
-    {
-        chooser = std::make_unique<juce::FileChooser>(title, juce::File(target.getText()), "*");
-        chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-                             [&target](const juce::FileChooser& fc) {
-                                 auto r = fc.getResult();
-                                 if (r.exists())
-                                     target.setText(r.getFullPathName(), false);
-                             });
-    }
-
-    void browseFile(juce::TextEditor& target, const juce::String& title, const juce::String& patterns)
-    {
-        chooser = std::make_unique<juce::FileChooser>(title, juce::File(target.getText()), patterns);
-        chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                             [&target](const juce::FileChooser& fc) {
-                                 auto r = fc.getResult();
-                                 if (r.exists())
-                                     target.setText(r.getFullPathName(), false);
-                             });
-    }
-
-    DetectedEnv env;
-    juce::Label titleLabel, subtitleLabel;
-    juce::ToggleButton synthToggle, fxToggle;
-    juce::Label vst3DirLbl, s1PluginLbl, s2PluginLbl, s1LibLbl, s2LibLbl;
-    juce::TextEditor vst3DirEdit, s1PluginEdit, s2PluginEdit, s1LibEdit, s2LibEdit;
-    juce::TextButton vst3DirBtn { "..." }, s1PluginBtn { "..." }, s2PluginBtn { "..." }, s1LibBtn { "..." }, s2LibBtn { "..." };
-    juce::TextButton installBtn { "Install" }, detectBtn { "Auto-Detect" }, uninstallBtn { "Uninstall" };
-    juce::Label statusLabel;
-    juce::Label indexTitle, indexInfo;
-    double progressValue = 0.0;
-    juce::ProgressBar progressBar { progressValue };
-    juce::TextButton indexBtn { "Index Presets" };
+    sf::LookAndFeel lf;
+    sf::ThemeToggle themeToggle;
+    Stepper stepper;
+    SetupPage setup;
+    IndexPage indexPage;
+    DonePage done;
     std::unique_ptr<IndexRunner> runner;
-    double indexStartMs = 0.0;
+    IndexRunner::Progress lastProgress;
+    double runStartMs = 0.0;
     int doneAtStart = -1;
-    std::unique_ptr<juce::FileChooser> chooser;
 };
 
 class InstallerWindow : public juce::DocumentWindow
 {
 public:
     InstallerWindow()
-        : DocumentWindow("Serum Finder Installer", kBgDark, DocumentWindow::closeButton | DocumentWindow::minimiseButton)
+        : DocumentWindow("Serum Finder Setup", juce::Colours::black, DocumentWindow::closeButton | DocumentWindow::minimiseButton)
     {
         setUsingNativeTitleBar(true);
-        setContentOwned(new InstallerContentComponent(), true);
+        content = new InstallerContentComponent();
+        setContentOwned(content, true);
         centreWithSize(getWidth(), getHeight());
         setVisible(true);
     }
 
+    void preview(int page) { content->previewPage(page); }
+
     void closeButtonPressed() override
     {
-        juce::JUCEApplication::getInstance()->systemRequestedQuit();
+        content->requestClose([] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); });
     }
+
+private:
+    InstallerContentComponent* content = nullptr;
 };
 
 class SerumFinderInstallerApp : public juce::JUCEApplication
 {
 public:
-    const juce::String getApplicationName() override { return "Serum Finder Installer"; }
-    const juce::String getApplicationVersion() override { return "1.0.0"; }
+    const juce::String getApplicationName() override { return "Serum Finder Setup"; }
+    const juce::String getApplicationVersion() override { return "1.1.0"; }
 
     void initialise(const juce::String& commandLine) override
     {
@@ -835,37 +1747,30 @@ public:
         if (tokens.contains("--silent"))
         {
             auto env = detectEnvironment();
+            mergeExistingConfig(env);
             juce::String vst3Dir = env.defaultVst3Dir;
             for (int i = 0; i < tokens.size() - 1; ++i)
-            {
                 if (tokens[i] == "--vst3-dir")
                     vst3Dir = tokens[i + 1].unquoted();
-            }
-            const bool writeConfig = !tokens.contains("--dry-config");
             juce::String msg;
-            bool ok = performInstall(env,
-                                     juce::File(vst3Dir),
-                                     true,
-                                     true,
-                                     writeConfig,
-                                     env.s1Plugin,
-                                     env.s2Plugin,
-                                     env.s1Presets,
-                                     env.s2Presets,
-                                     msg);
+            const bool ok = performInstall(env, juce::File(vst3Dir), env.s1Plugin, env.s2Plugin, env.folders, msg);
             std::printf("%s\n", msg.toRawUTF8());
             setApplicationReturnValue(ok ? 0 : 1);
             quit();
             return;
         }
-
         mainWindow = std::make_unique<InstallerWindow>();
+        if (const int i = tokens.indexOf("--preview-page"); i >= 0 && i + 1 < tokens.size())
+            mainWindow->preview(tokens[i + 1].getIntValue());
     }
 
-    void shutdown() override
+    void systemRequestedQuit() override
     {
-        mainWindow.reset();
+        // Close path from buttons and the OS: buttons only call this after confirming
+        quit();
     }
+
+    void shutdown() override { mainWindow.reset(); }
 
 private:
     std::unique_ptr<InstallerWindow> mainWindow;

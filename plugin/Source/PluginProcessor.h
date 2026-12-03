@@ -6,13 +6,6 @@
 class SerumFinderAudioProcessor : public juce::AudioProcessor
 {
 public:
-    enum class CaptureState
-    {
-        Idle = 0,
-        Capturing = 1,
-        Ready = 2
-    };
-
     SerumFinderAudioProcessor();
     ~SerumFinderAudioProcessor() override;
 
@@ -25,24 +18,9 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return JucePlugin_Name; }
-    bool acceptsMidi() const override
-    {
-#if JucePlugin_IsSynth
-        return true;
-#else
-        return false;
-#endif
-    }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    bool supportsTrackCapture() const
-    {
-#if JucePlugin_IsSynth
-        return false;
-#else
-        return true;
-#endif
-    }
     double getTailLengthSeconds() const override { return 0.0; }
 
     int getNumPrograms() override { return 1; }
@@ -54,12 +32,6 @@ public:
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
-    // Live track audio capture (up to 3.0s)
-    void startTrackCapture(double seconds = 3.0);
-    CaptureState getCaptureState() const { return static_cast<CaptureState>(captureState.load()); }
-    float getCaptureProgress() const;
-    bool consumeCapturedAudioToWav(const juce::File& targetWav);
-
     // Direct preview playback inside DAW
     bool playPreviewFile(const juce::File& wavFile);
     void stopPreview();
@@ -69,12 +41,6 @@ public:
 
 private:
     double currentSampleRate { 48000.0 };
-
-    // Capture buffer (written only on audio thread when Capturing, read only when Ready)
-    juce::AudioBuffer<float> captureBuffer;
-    int captureTargetSamples { 0 };
-    std::atomic<int> captureWritePos { 0 };
-    std::atomic<int> captureState { static_cast<int>(CaptureState::Idle) };
 
     // Preview playback
     juce::CriticalSection previewLock;

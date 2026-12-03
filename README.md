@@ -1,6 +1,6 @@
-# Serum Finder (VST3 Synth + FX + Local CLAP Engine)
+# Serum Finder
 
-Local, offline audio-similarity preset finder for **Xfer Serum 1** (`.fxp`) and **Xfer Serum 2** (`.SerumPreset` + `.fxp`), packaged as two native 64-bit **VST3 plugins** for FL Studio and other DAWs, backed by a local Python FastAPI + CLAP (`laion/clap-htsat-unfused`) service.
+Local, offline audio-similarity preset finder for **Xfer Serum 1** (`.fxp`) and **Xfer Serum 2** (`.SerumPreset` + `.fxp`), packaged as a native 64-bit **VST3 instrument** for FL Studio and other DAWs, backed by a local Python FastAPI + CLAP (`laion/clap-htsat-unfused`) service.
 
 ## How Matching Works
 
@@ -10,41 +10,41 @@ Matching accuracy (preset bounced on a random non-anchor note, random length 0.5
 
 Changing the fingerprint bumps `FEATURE_VERSION` in `src/features.py`; the indexer then re-renders the library automatically.
 
-## Indexing
+## Install
 
-`SerumFinderSetup.exe` indexes the library right after **Install** (progress bar, ETA, Stop/resume), so the plugin itself only fingerprints the dropped sample (~0.2 s per search). Rendering is local, through the user's own Serum: about 1 h per 4,000 presets on 16 threads. It can also be run manually with `.venv\Scripts\python.exe index_library.py`; only new presets are rendered on later runs.
+Run **`SerumFinderSetup.exe`** from the project root. It walks through three steps:
 
-## Two VST3 Plugins (Load Anywhere in FL Studio)
+1. **Setup** - checks Python: if the environment or its packages are missing it installs them
+   (and can install Python 3.12 per-user via `winget`, or link to python.org). Detects Serum 1 /
+   Serum 2 and the preset folders; folders can be added or removed here (each shows how many
+   Serum 1 `.fxp` and Serum 2 `.SerumPreset` files it holds; the synth is chosen per file).
+2. **Install & index** - copies `Serum Finder.vst3` (one UAC prompt for `Program Files`), then
+   renders and fingerprints every preset locally through your Serum: about 1 h per 4,000 presets
+   on 16 threads. Pause / resume anytime; closing early asks first, because the plugin only finds
+   indexed presets. Later runs index only new presets.
+3. **Done** - FL Studio: `Options -> Manage plugins -> Find installed plugins`, then add
+   **Serum Finder** to the Channel Rack.
 
-- **`Serum Finder.vst3` (Synth / Generator):** Load directly in the **FL Studio Channel Rack** alongside Serum / Serum 2. Drop any sample (`<= 20s`), get the Top-7 matching presets, audition previews through the channel, or drag matched presets (`:: Drag`) directly into Serum / Serum 2.
-- **`Serum Finder FX.vst3` (Effect):** Load on any **Mixer / Master insert** for transparent stereo pass-through + live **Capture Track (3s)** recording straight from the track.
+Dark and light themes (sun / moon button) are shared by the installer and the plugin.
 
-## Quick Install (Minimalist GUI Installer)
+## The Plugin
 
-1. Ensure Python environment is set up:
-   ```powershell
-   py -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   ```
-2. Double-click **`SerumFinderSetup.exe`** in the project root:
-   - Auto-detects `C:\Program Files\Common Files\VST3`, Serum 1 / Serum 2 plugins, and `Documents\Xfer\Serum Presets\Presets` + `Documents\Xfer\Serum 2 Presets\Presets`.
-   - Click **Install** (grants UAC once if installing into `Program Files`).
-3. In **FL Studio**: `Options -> Manage plugins -> Find installed plugins` — both `Serum Finder` (Synth) and `Serum Finder FX` (Effect) will appear.
+Load **Serum Finder** in the FL Studio Channel Rack next to Serum / Serum 2. Drop any sample (`<= 20s`), get the Top-7 matching presets, audition previews through the channel, or drag a match (`:: Drag`) straight into Serum. Searching only fingerprints the dropped sample (~0.2 s).
 
 ## Build from Source
 
 ```powershell
 cmake -S plugin -B plugin/build -G "Visual Studio 18 2026" -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps"
-cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderFX_VST3 SerumFinderSetup --parallel
+cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup --parallel
 ```
 
 ## CLI Usage (Optional)
 
 - Batch index Serum 1 & Serum 2 libraries (resumable, crash-isolated, parallel; search works while it runs):
   ```powershell
-  .\.venv\Scripts\python.exe -m src.indexer
+  .\.venv\Scripts\python.exe index_library.py
   ```
-- Start local backend manually (plugins also auto-start it via `%APPDATA%\SerumFinder\backend.json`):
+- Start local backend manually (the plugin also auto-starts it via `%APPDATA%\SerumFinder\backend.json`):
   ```powershell
   .\.venv\Scripts\python.exe server.py
   ```

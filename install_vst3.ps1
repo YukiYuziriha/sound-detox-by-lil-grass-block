@@ -6,8 +6,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildRoot = Join-Path $ProjectRoot "plugin\build"
 $Bundles = @(
-    (Join-Path $BuildRoot "SerumFinder_artefacts\Release\VST3\Serum Finder.vst3"),
-    (Join-Path $BuildRoot "SerumFinderFX_artefacts\Release\VST3\Serum Finder FX.vst3")
+    (Join-Path $BuildRoot "SerumFinder_artefacts\Release\VST3\Serum Finder.vst3")
 )
 
 foreach ($b in $Bundles) {
@@ -37,7 +36,7 @@ $DiscoveryPath = Join-Path $AppDataDir "backend.json"
 Set-Content -Path $DiscoveryPath -Value $BackendInfo -Encoding UTF8
 Write-Host "Wrote backend discovery file: $DiscoveryPath"
 
-# 2. Copy both VST3 bundles into TargetDir (elevate via UAC if Program Files requires Admin)
+# 2. Copy the VST3 bundle into TargetDir (elevate via UAC if Program Files requires Admin)
 function Copy-PluginBundle {
     param([string]$Src, [string]$Dst)
     if (Test-Path $Dst) {
@@ -53,6 +52,9 @@ try {
         Copy-PluginBundle -Src $b -Dst $dst
         Write-Host "Installed -> $dst"
     }
+    # The separate "Serum Finder FX" effect was removed; clean up old installs of it
+    $oldFx = Join-Path $TargetDir "Serum Finder FX.vst3"
+    if (Test-Path $oldFx) { Remove-Item -Recurse -Force $oldFx }
 }
 catch [System.UnauthorizedAccessException] {
     Write-Host "Administrator permission required to write to '$TargetDir'. Requesting elevation..."

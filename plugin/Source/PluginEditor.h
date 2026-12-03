@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include "BackendClient.h"
 #include "PluginProcessor.h"
+#include "SFTheme.h"
 
 class PlayPauseButton : public juce::Button
 {
@@ -23,9 +24,11 @@ public:
     void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
     {
         auto b = getLocalBounds().toFloat().reduced(1.0f);
-        juce::Colour bg = playing ? juce::Colour(0xff0284c7) : juce::Colour(0xff2c3442);
+        auto* lf = dynamic_cast<sf::LookAndFeel*>(&getLookAndFeel());
+        const sf::Palette pal = lf != nullptr ? lf->palette() : sf::makeDarkPalette();
+        juce::Colour bg = playing ? pal.accent : pal.surfaceAlt.overlaidWith(pal.border.withAlpha(0.5f));
         if (!isEnabled())
-            bg = juce::Colour(0xff1e242d);
+            bg = pal.surfaceAlt;
         else if (shouldDrawButtonAsDown)
             bg = bg.darker(0.2f);
         else if (shouldDrawButtonAsHighlighted)
@@ -34,7 +37,7 @@ public:
         g.setColour(bg);
         g.fillRoundedRectangle(b, 5.0f);
 
-        g.setColour(isEnabled() ? juce::Colours::white : juce::Colour(0xff525a66));
+        g.setColour(!isEnabled() ? pal.faint : (playing ? pal.accentText : pal.text));
         const float cx = b.getCentreX();
         const float cy = b.getCentreY();
         const float r = juce::jmin(b.getWidth(), b.getHeight()) * 0.28f;
@@ -112,6 +115,9 @@ private:
     };
 
     void timerCallback() override;
+    void setDarkTheme(bool dark);
+    void applyThemeColours();
+    static void repaintAll(juce::Component& c);
     void switchTab(ActiveTab tab);
     void updateBackendHealthAsync(bool autoStartIfDown);
     void loadSampleFile(const juce::File& file, bool autoSearch);
@@ -137,6 +143,8 @@ private:
 
     SerumFinderAudioProcessor& audioProcessor;
     BackendClient backend;
+    sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
+    sf::ThemeToggle themeToggle;
 
     ActiveTab activeTab { ActiveTab::Search };
     bool isDragOver { false };
@@ -162,7 +170,6 @@ private:
     PlayPauseButton inputPlayPauseBtn;
     juce::TextButton browseAudioBtn { "Browse / Replace..." };
     juce::TextButton clearInputBtn { "Clear" };
-    juce::TextButton captureTrackBtn { "Capture Track (3s)" };
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
     juce::ComboBox synthFilterBox;

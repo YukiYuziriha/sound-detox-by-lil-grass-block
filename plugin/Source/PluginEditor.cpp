@@ -2,14 +2,18 @@
 
 namespace
 {
-const juce::Colour kBgDark      = juce::Colour(0xff14171d);
-const juce::Colour kPanelBg     = juce::Colour(0xff1d222b);
-const juce::Colour kRowBg       = juce::Colour(0xff232934);
-const juce::Colour kRowSelected = juce::Colour(0xff2b374b);
-const juce::Colour kAccent      = juce::Colour(0xff38bdf8);
-const juce::Colour kAccentGreen = juce::Colour(0xff34d399);
-const juce::Colour kTextMain    = juce::Colour(0xffe6edf3);
-const juce::Colour kTextMuted   = juce::Colour(0xff8b949e);
+// Active palette, shared by every row component in this file. Switched by the header toggle
+// and persisted in %APPDATA%/SerumFinder/ui.json (same setting as SerumFinderSetup.exe).
+sf::Palette gPal = sf::loadDarkPreference() ? sf::makeDarkPalette() : sf::makeLightPalette();
+
+#define kBgDark      (gPal.bg)
+#define kPanelBg     (gPal.surface)
+#define kRowBg       (gPal.surfaceAlt)
+#define kRowSelected (gPal.surfaceAlt.overlaidWith(gPal.accent.withAlpha(0.18f)))
+#define kAccent      (gPal.accent)
+#define kAccentGreen (gPal.success)
+#define kTextMain    (gPal.text)
+#define kTextMuted   (gPal.muted)
 
 bool isSupportedAudioFile(const juce::File& f)
 {
@@ -33,9 +37,9 @@ public:
         void paint(juce::Graphics& g) override
         {
             auto b = getLocalBounds().toFloat().reduced(1.0f);
-            g.setColour(isHovered ? juce::Colour(0xff0284c7) : juce::Colour(0xff303846));
+            g.setColour(isHovered ? gPal.accent : gPal.surface.overlaidWith(gPal.border.withAlpha(0.6f)));
             g.fillRoundedRectangle(b, 4.0f);
-            g.setColour(juce::Colours::white);
+            g.setColour(isHovered ? gPal.accentText : gPal.text);
             g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
             g.drawText(":: Drag", getLocalBounds(), juce::Justification::centred);
         }
@@ -84,9 +88,9 @@ public:
         // Rank badge (#1 .. #7 gradation)
         auto rankArea = bounds.removeFromLeft(34).reduced(4, 10);
         const int rankNum = currentMatch.rank > 0 ? currentMatch.rank : (rowIndex + 1);
-        juce::Colour rankCol = juce::Colour(0xff475569);
+        juce::Colour rankCol = gPal.faint;
         if (rankNum == 1)
-            rankCol = juce::Colour(0xff10b981);
+            rankCol = gPal.success;
         else if (rankNum == 2)
             rankCol = juce::Colour(0xff06b6d4);
         else if (rankNum == 3)
@@ -99,7 +103,7 @@ public:
 
         auto badgeArea = bounds.removeFromLeft(36).reduced(3, 10);
         bool isS2 = currentMatch.synth == "serum2";
-        g.setColour(isS2 ? juce::Colour(0xff7c3aed) : juce::Colour(0xff0284c7));
+        g.setColour(isS2 ? gPal.serum2 : gPal.serum1);
         g.fillRoundedRectangle(badgeArea.toFloat(), 4.0f);
         g.setColour(juce::Colours::white);
         g.setFont(11.5f);
@@ -116,7 +120,7 @@ public:
                    scoreArea.removeFromTop(20), juce::Justification::centredRight);
 
         auto barBg = scoreArea.removeFromBottom(6).toFloat();
-        g.setColour(juce::Colour(0xff11161d));
+        g.setColour(gPal.bg.overlaidWith(gPal.border.withAlpha(0.5f)));
         g.fillRoundedRectangle(barBg, 3.0f);
         g.setColour(rankNum == 1 ? kAccentGreen : kAccent);
         g.fillRoundedRectangle(barBg.withWidth(barBg.getWidth() * pctFrac), 3.0f);
@@ -171,7 +175,7 @@ public:
         enabledToggle.onClick = [this] { owner.toggleLibraryEnabled(rowIndex, enabledToggle.getToggleState()); };
         synthBtn.onClick = [this] { owner.toggleLibrarySynth(rowIndex); };
         removeBtn.onClick = [this] { owner.removeLibraryAtRow(rowIndex); };
-        removeBtn.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff4c1d24));
+        removeBtn.getProperties().set(sf::kRole, sf::kDanger);
     }
 
     void update(int row, const LibraryEntry& entry)
@@ -181,7 +185,8 @@ public:
         enabledToggle.setToggleState(entry.enabled, juce::dontSendNotification);
         const bool isS2 = (entry.synth == "serum2");
         synthBtn.setButtonText(isS2 ? "S2" : "S1");
-        synthBtn.setColour(juce::TextButton::buttonColourId, isS2 ? juce::Colour(0xff7c3aed) : juce::Colour(0xff0284c7));
+        synthBtn.setColour(juce::TextButton::buttonColourId, isS2 ? gPal.serum2 : gPal.serum1);
+        synthBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
         repaint();
     }
 
@@ -243,15 +248,17 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
     queryFormatManager.registerBasicFormats();
+    lookAndFeel.setDark(gPal.dark);
+    setLookAndFeel(&lookAndFeel);
+    themeToggle.onClick = [this] { setDarkTheme(!gPal.dark); };
+    addAndMakeVisible(themeToggle);
     setSize(820, 580);
     setResizable(true, true);
     setResizeLimits(680, 480, 1400, 1000);
 
     // Header
-    titleLabel.setText(audioProcessor.supportsTrackCapture() ? "SERUM FINDER FX" : "SERUM FINDER",
-                       juce::dontSendNotification);
-    titleLabel.setFont(juce::Font(juce::FontOptions(18.0f, juce::Font::bold)));
-    titleLabel.setColour(juce::Label::textColourId, kAccent);
+    titleLabel.setText("Serum Finder", juce::dontSendNotification);
+    titleLabel.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
     addAndMakeVisible(titleLabel);
 
     statusLabel.setText("Connecting to backend...", juce::dontSendNotification);
@@ -290,12 +297,6 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     clearInputBtn.setEnabled(false);
     addAndMakeVisible(clearInputBtn);
 
-    captureTrackBtn.onClick = [this] {
-        audioProcessor.startTrackCapture(3.0);
-        queryInfoLabel.setText("Capturing 3.0s from DAW track...", juce::dontSendNotification);
-    };
-    addAndMakeVisible(captureTrackBtn);
-
     volumeLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(volumeLabel);
 
@@ -319,7 +320,6 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(synthFilterBox);
 
     excludeArpsToggle.setToggleState(true, juce::dontSendNotification);
-    excludeArpsToggle.setColour(juce::ToggleButton::textColourId, kTextMain);
     excludeArpsToggle.onClick = [this] {
         if (loadedSampleFile.existsAsFile() && loadedSampleValid && !isSearching)
             runSearchForFile(loadedSampleFile);
@@ -335,8 +335,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     topKSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 36, 22);
     addAndMakeVisible(topKSlider);
 
-    searchNowBtn.setColour(juce::TextButton::buttonColourId, kAccentGreen);
-    searchNowBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
+    searchNowBtn.getProperties().set(sf::kRole, sf::kPrimary);
     searchNowBtn.setEnabled(false);
     searchNowBtn.onClick = [this] {
         if (loadedSampleFile.existsAsFile() && loadedSampleValid)
@@ -344,13 +343,12 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(searchNowBtn);
 
-    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser or capture track audio.", juce::dontSendNotification);
+    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser.", juce::dontSendNotification);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(queryInfoLabel);
 
     resultsListBox.setModel(this);
     resultsListBox.setRowHeight(48);
-    resultsListBox.setColour(juce::ListBox::backgroundColourId, kPanelBg);
     addAndMakeVisible(resultsListBox);
 
     // Settings & Indexer Controls
@@ -361,8 +359,6 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     }
     for (auto* ed : { &s1PluginEdit, &s2PluginEdit })
     {
-        ed->setColour(juce::TextEditor::backgroundColourId, kPanelBg);
-        ed->setColour(juce::TextEditor::textColourId, kTextMain);
         addChildComponent(*ed);
     }
 
@@ -384,7 +380,6 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     librariesModel = std::make_unique<LibrariesListModel>(*this);
     librariesListBox.setModel(librariesModel.get());
     librariesListBox.setRowHeight(32);
-    librariesListBox.setColour(juce::ListBox::backgroundColourId, kPanelBg);
     addChildComponent(librariesListBox);
 
     addChildComponent(indexProgressBar);
@@ -395,9 +390,14 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     indexLogBox.setMultiLine(true);
     indexLogBox.setReadOnly(true);
     indexLogBox.setScrollbarsShown(true);
-    indexLogBox.setColour(juce::TextEditor::backgroundColourId, kPanelBg);
-    indexLogBox.setColour(juce::TextEditor::textColourId, kTextMain);
     addChildComponent(indexLogBox);
+
+    for (auto* b : { &browseAudioBtn, &clearInputBtn, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
+        b->getProperties().set(sf::kRole, sf::kGhost);
+    startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
+    stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
+    applyThemeColours();
+    sendLookAndFeelChange();  // slider text boxes were created before they had a parent with our look
 
     populateLocalDefaults();
     switchTab(ActiveTab::Search);
@@ -411,6 +411,34 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
     stopTimer();
     resultsListBox.setModel(nullptr);
     librariesListBox.setModel(nullptr);
+    setLookAndFeel(nullptr);
+}
+
+void SerumFinderAudioProcessorEditor::setDarkTheme(bool dark)
+{
+    gPal = dark ? sf::makeDarkPalette() : sf::makeLightPalette();
+    lookAndFeel.setDark(dark);
+    sf::saveDarkPreference(dark);
+    applyThemeColours();
+    sendLookAndFeelChange();
+    resultsListBox.updateContent();
+    librariesListBox.updateContent();
+    repaintAll(*this);
+}
+
+void SerumFinderAudioProcessorEditor::repaintAll(juce::Component& c)
+{
+    c.repaint();
+    for (auto* child : c.getChildren())
+        repaintAll(*child);
+}
+
+void SerumFinderAudioProcessorEditor::applyThemeColours()
+{
+    for (auto* l : { &statusLabel, &volumeLabel, &topKLabel, &queryInfoLabel, &indexStatsLabel })
+        l->setColour(juce::Label::textColourId, kTextMuted);
+    for (auto* l : { &titleLabel, &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
+        l->setColour(juce::Label::textColourId, kTextMain);
 }
 
 void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
@@ -420,6 +448,15 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
     // Header bar
     g.setColour(kPanelBg);
     g.fillRect(0, 0, getWidth(), 48);
+    g.setColour(gPal.border);
+    g.fillRect(0, 48, getWidth(), 1);
+    auto logo = juce::Rectangle<float>(14.0f, 11.0f, 26.0f, 26.0f);
+    g.setColour(gPal.accent);
+    g.fillRoundedRectangle(logo, 7.0f);
+    g.setColour(gPal.accentText);
+    const float hs[] = { 5.0f, 12.0f, 8.0f, 15.0f, 6.0f };
+    for (int i = 0; i < 5; ++i)
+        g.fillRoundedRectangle(logo.getX() + 5.0f + i * 3.8f, logo.getCentreY() - hs[i] * 0.5f, 2.0f, hs[i], 1.0f);
 
     if (activeTab == ActiveTab::Search)
     {
@@ -427,11 +464,11 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         g.setColour(isDragOver ? kRowSelected : kPanelBg);
         g.fillRoundedRectangle(dropZone, 8.0f);
 
-        juce::Colour borderCol = juce::Colour(0xff30363d);
+        juce::Colour borderCol = gPal.border;
         if (isDragOver)
             borderCol = kAccent;
         else if (loadedSampleFile.existsAsFile())
-            borderCol = loadedSampleValid ? kAccentGreen : juce::Colour(0xfffbbf24);
+            borderCol = loadedSampleValid ? kAccentGreen : gPal.warning;
 
         g.setColour(borderCol);
         g.drawRoundedRectangle(dropZone, 8.0f, (isDragOver || loadedSampleFile.existsAsFile()) ? 1.8f : 1.0f);
@@ -441,7 +478,7 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         {
             topInfo.removeFromLeft(46.0f); // space for inputPlayPauseBtn left of waveform
             auto titleRect = topInfo.removeFromTop(20.0f).toNearestInt();
-            g.setColour(loadedSampleValid ? kAccentGreen : juce::Colour(0xfffbbf24));
+            g.setColour(loadedSampleValid ? kAccentGreen : gPal.warning);
             g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
             juce::String durText = loadedSampleDurationSec > 0.0
                                        ? (" (" + juce::String(loadedSampleDurationSec, 2) + "s)")
@@ -457,7 +494,7 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
                 const float barW = topInfo.getWidth() / static_cast<float>(nBars);
                 const float midY = topInfo.getCentreY();
                 const float halfH = juce::jmax(4.0f, topInfo.getHeight() * 0.45f);
-                g.setColour(loadedSampleValid ? kAccent.withAlpha(0.75f) : juce::Colour(0xfffbbf24).withAlpha(0.6f));
+                g.setColour(loadedSampleValid ? kAccent.withAlpha(0.75f) : gPal.warning.withAlpha(0.6f));
                 for (int i = 0; i < nBars; ++i)
                 {
                     const float h = juce::jmax(2.0f, loadedWaveformPeaks[static_cast<size_t>(i)] * halfH * 2.0f);
@@ -483,7 +520,10 @@ void SerumFinderAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds();
     auto header = area.removeFromTop(48).reduced(12, 8);
-    titleLabel.setBounds(header.removeFromLeft(165));
+    header.removeFromLeft(34);  // logo
+    titleLabel.setBounds(header.removeFromLeft(120));
+    themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
+    header.removeFromRight(8);
     settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));
     searchTabBtn.setBounds(header.removeFromRight(88).reduced(2, 0));
     statusLabel.setBounds(header.reduced(6, 0));
@@ -499,8 +539,6 @@ void SerumFinderAudioProcessorEditor::resized()
         auto dropButtons = dropBox.removeFromBottom(38).reduced(14, 4);
         browseAudioBtn.setBounds(dropButtons.removeFromLeft(140).reduced(2, 0));
         clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
-        if (audioProcessor.supportsTrackCapture())
-            captureTrackBtn.setBounds(dropButtons.removeFromLeft(145).reduced(2, 0));
         volumeSlider.setBounds(dropButtons.removeFromRight(165).reduced(2, 0));
         volumeLabel.setBounds(dropButtons.removeFromRight(32));
 
@@ -568,7 +606,6 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     for (auto* c : searchComps)
         c->setVisible(isSearch);
     inputPlayPauseBtn.setVisible(isSearch && loadedSampleFile.existsAsFile());
-    captureTrackBtn.setVisible(isSearch && audioProcessor.supportsTrackCapture());
 
     juce::Component* settingsComps[] = {
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,
@@ -583,8 +620,8 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     if (!isSearch && !configLoaded)
         loadConfigAsync();
 
-    searchTabBtn.setColour(juce::TextButton::buttonColourId, isSearch ? juce::Colour(0xff0284c7) : kRowBg);
-    settingsTabBtn.setColour(juce::TextButton::buttonColourId, !isSearch ? juce::Colour(0xff0284c7) : kRowBg);
+    searchTabBtn.setToggleState(isSearch, juce::dontSendNotification);
+    settingsTabBtn.setToggleState(!isSearch, juce::dontSendNotification);
     resized();
     repaint();
 }
@@ -731,25 +768,6 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 {
     tickCounter++;
 
-    auto capState = audioProcessor.getCaptureState();
-    if (capState == SerumFinderAudioProcessor::CaptureState::Capturing)
-    {
-        int pct = juce::roundToInt(audioProcessor.getCaptureProgress() * 100.0f);
-        captureTrackBtn.setButtonText("Capturing " + juce::String(pct) + "%");
-    }
-    else if (capState == SerumFinderAudioProcessor::CaptureState::Ready)
-    {
-        captureTrackBtn.setButtonText("Capture Track (3s)");
-        auto tempWav = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                           .getChildFile("serum_finder_capture.wav");
-        if (audioProcessor.consumeCapturedAudioToWav(tempWav))
-            loadSampleFile(tempWav, true);
-    }
-    else
-    {
-        captureTrackBtn.setButtonText("Capture Track (3s)");
-    }
-
     if (currentlyPlayingPath.isNotEmpty() && !audioProcessor.isPreviewPlaying())
     {
         currentlyPlayingPath.clear();
@@ -780,7 +798,7 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
             if (!ok)
             {
                 safeThis->statusLabel.setText("Backend offline (run server.py)", juce::dontSendNotification);
-                safeThis->statusLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff87171));
+                safeThis->statusLabel.setColour(juce::Label::textColourId, gPal.danger);
                 return;
             }
             if (auto* obj = health.getDynamicObject())
@@ -819,7 +837,7 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     clearInputBtn.setEnabled(false);
     searchNowBtn.setEnabled(false);
     queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
-    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser or capture track audio.", juce::dontSendNotification);
+    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer/FL Browser.", juce::dontSendNotification);
     repaint();
 }
 
@@ -869,7 +887,7 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
 
     if (!loadedSampleValid)
     {
-        queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfffbbf24));
+        queryInfoLabel.setColour(juce::Label::textColourId, gPal.warning);
         queryInfoLabel.setText(
             "Sample is too long (" + juce::String(loadedSampleDurationSec, 1)
                 + "s). Max allowed is 20s - please trim it to avoid bugs.",
@@ -923,7 +941,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
             safeThis->searchNowBtn.setEnabled(safeThis->loadedSampleValid);
             if (!ok)
             {
-                safeThis->queryInfoLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff87171));
+                safeThis->queryInfoLabel.setColour(juce::Label::textColourId, gPal.danger);
                 safeThis->queryInfoLabel.setText("Search error: " + err, juce::dontSendNotification);
                 return;
             }
