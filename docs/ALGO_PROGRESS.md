@@ -221,3 +221,17 @@
 - Generate a multi-source training dataset (`train/render_dataset.py`: real library + factory presets, train-only mutated Serum 1 & Serum 2 patches, and random Serum 1 patches) with pitch C1..C6 (plus A0..B0 bass coverage), velocity 60–127, note length 0.25–2.0 s, and exact repeat pairs for LFO/random-phase instability.
 - Train a compact CPU-fast (<10 ms) encoder on GPU (`.venv-train`, RTX 2060) with augmentations covering reverb/delay tails, MP3, gain, noise, truncation, and drum-loop mixing (preparing for Stage 3).
 - Tune any blend weights (learned embedding + existing fingerprint + CLAP) on the benchmark before shipping.
+
+### Real-World Samples Baseline (Stage 3 Prep — 22 User Samples)
+- User provided 22 real-world audio clips in [`data/eval/real_samples/`](file:///C:/Users/rando/Desktop/serum-finder/data/eval/real_samples/) (`manifest.json`, evaluated via [`train/eval_real_samples.py`](file:///C:/Users/rando/Desktop/serum-finder/train/eval_real_samples.py) against the 3,760 non-arp pool at `FEATURE_VERSION=3`).
+- **Baseline (`FEATURE_VERSION=3`, `baseline_v3.json`):**
+  - **Overall (`n=22`):** **77.3% T1 / 81.8% T5 / 81.8% T7** (`med=1`)
+  - **In-dist (`train`, `n=10`):** **100.0% / 100.0% / 100.0%** (`med=1`)
+  - **Held-out (`val+test`, `n=12`):** **58.3% / 66.7% / 66.7%** (`med=1`)
+- **All 5 top-1 misses are held-out `val` patches:**
+  - `2.wav` (`PD - Detuned & Sad `): rank `5` (`VOX - Peaceful Choir` beat it)
+  - `3.wav` (`LD - Just Dance`): rank `8` (`[AM] Legendary Pluck 27` beat it)
+  - `7.wav` (`TSP_S2PH_Lead_hype`, Serum 2): rank `25` (`KEY Desert` beat it)
+  - `17.wav` (`BA - Reese's Pieces`): rank `11` (`[AM] Legendary ReeseBass upd 20.01.2025 4` beat it — near-duplicate reese)
+  - `20.wav` (`CHRD - Got The Loot`, chords): rank `15` (`LD - Carpet Texture` beat it — chord context)
+- Note on sample #8 (`8 v1 note c.wav`, `8 v2 note b.wav`): `info about samples.txt` listed `UPD 23.02.2025 1` (absent from library); `[AM] Legendary Synth UPD 03.02.2025 1` ranked `#1` (`0.9459` / `0.8932`) vs `#1352` / `#1488` for `10.02` / `27.01`, confirming `03.02.2025 1`.
