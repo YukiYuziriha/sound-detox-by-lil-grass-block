@@ -12,15 +12,17 @@
 | Stage 0 — Baseline | 3 | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% | Initial baseline (`CLAP_WEIGHT=0.3`, `seed=1234`, `n=200`) |
 | Stage 1 — Collapse duplicates | 3 | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% | 6 duplicate groups collapsed (no re-index); bass-low fp-only T1 +0.5% (66.0% -> 66.5%) |
 | Stage 2 — Parameter tuning | 3 | 94.0% / 97.5% / 98.0% | 79.0% / 88.5% / 91.0% | 67.5% / 80.5% / 82.5% | Softmax anchor agg (`tau=0.05`) + register-aware CLAP (`0.08..0.30`); `bass-low` +11.0 pp T1, `full` +3.5 pp T1 |
+| Stage 2 — Learned model (`full_all_b32`) | 4 *(eval)* | **100.0% / 100.0% / 100.0%** | **97.0% / 99.0% / 99.5%** | **97.5% / 99.5% / 99.5%** | Global blend `(1.0, 0.25, 1.0)` w/ FP32 ONNX `4.27 MB`; `queries-1234` +18.0 pp T1, `bass-low` +30.0 pp T1 |
+| Stage 3 — Real-world queries | 4 *(eval)* | — | **79.2% / 90.8% / 94.2%** *(realistic 120)* | **95.5% / 95.5% / 95.5%** *(user real 22)* | Realistic-120 +53.4 pp T1 vs v3 (`25.8%`); `src/preprocess.py` kept opt-in (see Stage 3 A/B) |
 
 ## Stage Plan
 
 - [done] **Stage 0 — Baseline:** Set up `docs/ALGO_PROGRESS.md`. Run the benchmark on the 200-preset subset, on the full library and on the bass subset (`--bass-low`). Record the numbers.
 - [done] **Stage 1 — Collapse duplicate presets (no re-index):** Detect identical presets: same file hash, same Serum 1 FXP chunk, or same Serum 2 parameter tree, ignoring the name. Optionally treat fingerprint similarity > 0.99 at all anchors as a duplicate. Group them in `metadata.json`. In search, return one row per group, showing the other locations as "also in: ..." (extend the API response; keep old fields). Update the plugin row UI to show the extra locations compactly. Measure: count a hit if the true preset or any of its duplicates is returned.
 - [done — pre-revision] **Search-time parameter tuning (`05348f6`):** Tuned `ANCHOR_SOFTMAX_TAU=0.05` and register-aware `CLAP_WEIGHT` (`0.08..0.30`). Further hand-tuning of `src/features.py` internals and multi-velocity anchor rendering were dropped in favor of Stage 2.
-- [in_progress] **Stage 2 — Learned timbre embedding:** Follow `docs/model-training-prompt.md` and track sub-stages in `docs/MODEL_TRAINING.md` (pack-level held-out split, dataset generation including factory + mutated + random patches, velocity/length/pitch/instability/reverb/noise/drum augmentations, contrastive training, evaluation, and blend tuning).
-- [pending] **Stage 3 — Real-world samples (query preprocessing):** Build a realistic test set first (2–4 note melodies and chords, reverb/delay, drum loops, cut tails, optional real samples). Then implement query preprocessing: cleanest single-note segment or note-wise voting, chord handling, optional source separation (Demucs, CPU). Measure on the realistic set and on the synthetic set (must not regress).
-- [pending — conditional] **Stage 4 — Re-rank by re-rendering ("Refine"), only if needed:** Decide from the numbers after Stages 2–3. If the true preset is still often #2..#7 behind near-duplicates, estimate pitch/length/velocity, re-render top 10–20 candidates via a warm worker, and re-rank in <= 5 s. Otherwise document why skipped.
+- [done] **Stage 2 — Learned timbre embedding:** Trained `full_all_b32` on 9,897 presets (pack-level zero-leakage split), exported FP32 ONNX (`4.27 MB`), benchmarked FP16/INT8 quantization, and tuned global blend `(1.0, 0.25, 1.0)` before backend integration.
+- [done] **Stage 3 — Real-world samples (query preprocessing):** Built 120-query realistic suite (`melody`, `chord`, `drum_mix`, `cut_tail`) + 22 user real samples; implemented and A/B-tested `src/preprocess.py` (kept opt-in because end-to-end model already reaches `79.2% / 94.2%` on realistic-120 without hurting clean synths or adding HPSS latency).
+- [done — skipped] **Stage 4 — Re-rank by re-rendering ("Refine"), only if needed:** Evaluated `#2..#7` vs `#8+` miss counts across all suites; skipped because clean full/bass miss rates in `#2..#7` are down to `2.0–6.1%` (already `97.0–97.5%` Top-1, `99.5%` Top-7).
 
 ---
 
@@ -235,3 +237,62 @@
   - `17.wav` (`BA - Reese's Pieces`): rank `11` (`[AM] Legendary ReeseBass upd 20.01.2025 4` beat it — near-duplicate reese)
   - `20.wav` (`CHRD - Got The Loot`, chords): rank `15` (`LD - Carpet Texture` beat it — chord context)
 - Note on sample #8 (`8 v1 note c.wav`, `8 v2 note b.wav`): `info about samples.txt` listed `UPD 23.02.2025 1` (absent from library); `[AM] Legendary Synth UPD 03.02.2025 1` ranked `#1` (`0.9459` / `0.8932`) vs `#1352` / `#1488` for `10.02` / `27.01`, confirming `03.02.2025 1`.
+
+### What Was Done (Learned Model, ONNX Export & Blend Selection)
+- **Full multi-source dataset & training (`docs/MODEL_TRAINING.md`):** Rendered `9,897 / 9,999` presets (`98,877` views across `real`, train-only `mutated_s1`, `mutated_s2`, and `random_s1`) under a strict zero-leakage pack/author/duplicate split, and trained `full_all_b32` (`TimbreEncoder(cqt, base_ch=32, emb_dim=192, attn_stat)`, `1,113,529` params, `45` epochs on RTX 2060).
+- **Synthetic patches helped substantially (`full_real_only_b32` -> `full_all_b32`, Model-only `10` anchors):** `val_real` `89.1% -> 92.3%`, `queries-1234` `89.9% -> 93.0%`, `bass-low-1234` `89.0% -> 97.5%`, `queries-realistic-120` `62.5% -> 74.2%`, `real_samples (22)` `86.4% -> 90.9%`.
+- **ONNX Export & Quantization (`models/timbre_encoder_v1.onnx`, `train/export_and_quantize.py`):**
+  - **FP32 (canonical):** `4.27 MB`, CPU `11.53 ms` (4t) / **`7.92 ms`** (8t), max diff vs PyTorch `1.79e-7`; Model-only `92.5%` mid / `97.5%` bass / `74.2%` realistic-120.
+  - **FP16 weights:** `2.16 MB` (−50%), CPU `11.70 / 8.99 ms`, max diff `2.90e-4`; **0.0 pp loss** (`92.5%` / `97.5%` / `74.2%`).
+  - **INT8 static QDQ:** `1.17 MB` (−73%), CPU `13.56 / 10.88 ms`, max diff `1.21e-1`; **−2.5 to −4.0 pp T1** (`89.0%` mid / `93.5%` bass / `71.7%` real120) and slower on this CPU, so **FP32 is kept as canonical** (FP16 remains a 0-loss backup if half disk footprint is ever desired).
+- **Global Fixed Blend Selection (Macro-Avg across all 6 full-pool suites, `10` anchors):**
+  - Winner: **`(w_model=1.0, w_fp=0.25, w_clap_scale=1.0)`** -> Macro `T1=92.44%`, `T5=96.88%`, `T7=97.69%`.
+  - Clean `eval_raw_10a.json` (`10` anchors, `(1.0, 0.25, 1.0)`):
+    - `subset200 (1234)` / `(5678)`: **`100.0% / 100.0% / 100.0%`**
+    - `queries-1234 (full, n=199)`: **`97.0% / 99.0% / 99.5%`** (Held-out **`98.6% / 100.0% / 100.0%`**; vs v3 `79.4% / 88.9% / 91.5%`)
+    - `queries-5678 (full, n=98)`: **`93.9% / 100.0% / 100.0%`** (Best `(1, 0.5, 0.5)` `95.9% / 100.0% / 100.0%`; vs v3 `73.5% / 87.8% / 91.8%`)
+    - `bass-low-1234 (n=200)`: **`97.5% / 99.5% / 99.5%`** (Held-out **`98.3% / 100.0% / 100.0%`**; vs v3 `67.5% / 80.5% / 82.5%`)
+    - `bass-low-5678 (n=100)`: **`94.0% / 99.0% / 100.0%`** (vs v3 `74.0% / 85.0% / 85.0%`)
+    - `real_samples (user, n=22)`: **`95.5% / 95.5% / 95.5%`** (`21/22` Top-1, Held-out **`91.7%`** vs v3 `58.3%`; `(1, 0.6, 0.8)` hits `100.0% T7`)
+  - CLAP-free alternative `(1.0, 0.60, 0.0)`: Macro `T1=91.21%` (−1.23 pp vs keeping CLAP), kept in reserve; runtime keeps `(1.0, 0.25, 1.0)`.
+
+---
+
+## Stage 3 — Real-World Samples (Query Preprocessing)
+
+### Realistic Benchmark Suite (`queries-realistic-1234-120`, `n=120`, `pool=3,760`)
+Built via [`train/build_realistic_eval.py`](file:///C:/Users/rando/Desktop/serum-finder/train/build_realistic_eval.py) (`melody`, `chord`, `drum_mix`, `cut_tail`, `30` queries each, MP3-encoded).
+
+| Method (`10` anchors, Fixed Blend `(1.0, 0.25, 1.0)` unless noted) | Overall `T1 / T5 / T7` | `melody` (`n=30`) | `chord` (`n=30`) | `drum_mix` (`n=30`) | `cut_tail` (`n=30`) |
+| --- | --- | --- | --- | --- | --- |
+| Baseline (`v3` fp + CLAP) | 25.8% / 36.7% / 38.3% | 40.0% / 60.0% / 60.0% | 40.0% / 40.0% / 43.3% | 13.3% / 20.0% / 20.0% | 10.0% / 26.7% / 30.0% |
+| `full_all_b32` (Model only, raw) | 74.2% / **92.5%** / 92.5% | 76.7% / **96.7%** / 96.7% | 53.3% / **76.7%** / 76.7% | 80.0% / **96.7%** / 96.7% | 86.7% / **100.0% / 100.0%** |
+| **`full_all_b32` Blend (raw, default)** | **79.2% / 90.8% / 94.2%** | 83.3% / 93.3% / **100.0%** | 60.0% / **76.7% / 83.3%** | **83.3% / 96.7% / 96.7%** | **90.0%** / 96.7% / 96.7% |
+| `full_all_b32` Blend (`--use-preprocess`, tight) | **80.8% / 91.7%** / 94.2% | **90.0% / 96.7% / 100.0%** | **63.3% / 76.7% / 83.3%** | 80.0% / 96.7% / 96.7% | **90.0%** / 96.7% / 96.7% |
+
+### Preprocessing Diagnostics & A/B Verification (`src/preprocess.py`)
+- **Initial tuning finding:** Splitting at `delta=0.14` and substituting HPSS harmonic audio globally smeared clean plucks/basses and drum-mixed transients (`queries-1234` `97.0% -> 95.5%`, `bass-low-1234` `97.5% -> 95.0%`, `realistic-120` `79.2% -> 75.8%`).
+- **Tightened version (`min_dur_sec=1.60`, `onset_delta=0.28`, `rms_pre <= 0.45 * rms_atk`, primary clip retained with `weight=1.0`, weighted segment averaging, `tail_perc_threshold=0.28`, `add_harmonic_view=False`):**
+  - `queries-realistic-1234-120` (`n=120`): **`79.2% -> 80.8%` T1** (`melody` `+6.7 pp`, `chord` `+3.3 pp`), `T5 90.8% -> 91.7%`, `T7 94.2% -> 94.2%` (`prep = 88.7 ms` median).
+  - `real_samples` (`n=22`): **`95.5% / 95.5% / 95.5%`** unchanged on Blend; improved `v3` Baseline `77.3% -> 81.8%` (`prep = 211.5 ms`).
+  - `queries-bass-low-1234` (`n=200`): `97.5% -> 97.5%` T1 (`0.0 pp`), T5 `99.5% -> 99.0%` (`-0.5 pp`, `prep = 89.9 ms`).
+  - `queries-1234-200` (`n=199`): `97.0% -> 96.5%` T1 (`-0.5 pp`, 1 query shifted `#1 -> #2..7`, T5/T7 `99.0% / 99.5%` unchanged, `prep = 98.5 ms`).
+- **Decision:** Keep [`src/preprocess.py`](file:///C:/Users/rando/Desktop/serum-finder/src/preprocess.py) strictly **opt-in** (`use_preprocess=False` by default), since end-to-end `full_all_b32` already reaches `79.2% T1 / 94.2% T7` on realistic queries without risking the `-0.5 pp` clean regression or adding `~90–211 ms` preprocessing overhead.
+
+---
+
+## Stage 4 — Re-Rank by Re-Rendering ("Refine") — Decision: SKIPPED
+
+Checked exact miss distributions of the shipped `full_all_b32` + `Fixed (1.0, 0.25, 1.0)` pipeline (`10` anchors, no preprocess):
+
+| Suite | `n` | Top-1 | Top-7 | Misses in `#2..#7` | Misses `#8+` | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `queries-1234` (full) | 199 | 97.0% | 99.5% | **5** (`2.5%`) | 1 (`0.5%`) | Only 5 potential candidates across 199 queries |
+| `bass-low-1234` | 200 | 97.5% | 99.5% | **4** (`2.0%`) | 1 (`0.5%`) | Low bass near-duplicate misses almost eliminated |
+| `queries-5678` (full) | 98 | 93.9% | 100.0% | **6** (`6.1%`) | 0 (`0.0%`) | 0 misses outside top-7 |
+| `bass-low-5678` | 100 | 94.0% | 100.0% | **6** (`6.0%`) | 0 (`0.0%`) | 0 misses outside top-7 |
+| `real_samples` (user) | 22 | 95.5% | 95.5% | **0** (`0.0%`) | 1 (`17.wav` @ `#8`) | Zero user misses in `#2..#7` |
+| `queries-realistic` | 120 | 79.2% | 94.2% | **18** (`15.0%`) | 7 (`5.8%`) | Mostly `chord` / `drum_mix` contexts where single-note re-rendering fails |
+
+- **Decision:** **Skip Stage 4.** Near-duplicate single-note and bass misses in `#2..#7` are only `2.0–6.1%` (with `0 / 22` in `#2..#7` on the user's real samples), while the `realistic-120` `#2..#7` misses are mostly polyphonic/mixed-drum contexts rather than single-note velocity/pitch mismatches. Maintaining a warm DawDreamer render worker + 2–5 s re-render path is not justified right now.
+- **Next:** **Stage 5/6 — Production Backend Integration & Re-Index (`FEATURE_VERSION = 4`)** after planning review.

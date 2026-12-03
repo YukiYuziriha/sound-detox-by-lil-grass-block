@@ -253,9 +253,11 @@ def _run_baseline(args: argparse.Namespace) -> int:
 
 
 def _run_ckpt(args: argparse.Namespace) -> int:
+    import statistics
+    import time
     import torch
 
-    from src.preprocess import clean_query_for_matching
+    from src.preprocess import clean_query_for_matching, weighted_segment_aggregate
     from train.dataset import EvalClipDataset, ShardAudioIndex
     from train.eval_model import _aggregate_anchor_scores, _select_anchor_views
     from train.features_aug import SR, AudioFrontend, align_and_pad_clip
@@ -339,6 +341,7 @@ def _run_ckpt(args: argparse.Namespace) -> int:
     r_base_list, r_mod_list, r_blend_list = [], [], []
     in_b, ho_b, in_m, ho_m, in_bl, ho_bl = [], [], [], [], [], []
     rows_out: list[dict[str, Any]] = []
+    prep_ms: list[float] = []
 
     for it in items:
         qpath = args.samples_dir / it["file"]
@@ -346,32 +349,38 @@ def _run_ckpt(args: argparse.Namespace) -> int:
         y_arr = np.asarray(y, dtype=np.float32)
 
         if args.use_preprocess:
-            segs, _ = clean_query_for_matching(y_arr, sr=SR)
+            segs, diag = clean_query_for_matching(y_arr, sr=SR)
+            weights = diag["weights"]
+            drum_w = float(diag["drum_weight"])
+            prep_ms.append(float(diag["elapsed_ms"]))
         else:
             segs = [y_arr]
+            weights = [1.0]
+            drum_w = 0.0
 
         seg_clips = [align_and_pad_clip(s) for s in segs]
         with torch.no_grad():
             wav_t = torch.from_numpy(np.stack(seg_clips)).to(device)
             seg_embs = encoder(frontend(wav_t)).cpu().numpy()
 
-        # Max-aggregate across segments for model similarity
-        m_preset = np.full(len(presets), -1.0, dtype=np.float32)
+        # Confidence-weighted average across preprocessed segments
+        m_per_seg = []
         for q_emb in seg_embs:
             m_anc = gal_vecs @ q_emb
             m_s, _ = _aggregate_anchor_scores(m_anc, g_a2p_arr, g_slots_arr, len(presets), args.anchors, tau=0.05)
-            m_preset = np.maximum(m_preset, m_s)
+            m_per_seg.append(m_s)
+        m_preset = weighted_segment_aggregate(m_per_seg, weights)
 
-        # Fingerprint score (and max across segments if preprocess)
-        fp_preset = np.full(len(presets), -1.0, dtype=np.float32)
+        fp_per_seg = []
         best_slot = np.zeros(len(presets), dtype=np.int64)
-        for s in segs:
+        for idx_s, s in enumerate(segs):
             q_fp = F.query_fingerprints(s)
             fp_anc = (fp_mat @ q_fp.T).max(axis=1)
             fp_s, bs = _aggregate_anchor_scores(fp_anc, a2p_fp, fp_slots, len(presets), fp_max_anchors, tau=0.05)
-            better = fp_s > fp_preset
-            fp_preset = np.where(better, fp_s, fp_preset)
-            best_slot = np.where(better, bs, best_slot)
+            fp_per_seg.append(fp_s)
+            if idx_s == 0:
+                best_slot = bs
+        fp_preset = weighted_segment_aggregate(fp_per_seg, weights)
 
         top_fp = np.argpartition(-fp_preset, min(5, fp_preset.size) - 1)[: min(5, fp_preset.size)]
         med_slot = float(np.median(best_slot[top_fp]))
@@ -381,8 +390,9 @@ def _run_ckpt(args: argparse.Namespace) -> int:
         c_q = clap_by_file.get(it["file"])
         c_preset = (clap_mat @ c_q) if c_q is not None else np.zeros(len(presets), dtype=np.float32)
 
+        w_fp_eff = float(args.w_fp) * (1.0 - 0.65 * drum_w)
         base_sc = (fp_preset + cw_q * c_preset) / (1.0 + cw_q)
-        blend_sc = m_preset + args.w_fp * fp_preset + args.w_clap_scale * cw_q * c_preset
+        blend_sc = m_preset + w_fp_eff * fp_preset + args.w_clap_scale * cw_q * c_preset
 
         rb, _, _ = _group_rank(base_sc[valid], pool_gids, it["group_id"])
         rm, _, _ = _group_rank(m_preset[valid], pool_gids, it["group_id"])
@@ -403,7 +413,8 @@ def _run_ckpt(args: argparse.Namespace) -> int:
             f"{rb:4d} | {rm:4d} | {rbl:5d} | {pred_name}"
         )
 
-    print("\nSummary:")
+    med_prep = statistics.median(prep_ms) if prep_ms else 0.0
+    print(f"\nSummary (prep median={med_prep:.1f}ms):" if args.use_preprocess else "\nSummary:")
     print(f"  Baseline  Overall : {_summary(r_base_list)}   | In-dist: {_summary(in_b)} | Held-out: {_summary(ho_b)}")
     print(f"  Model     Overall : {_summary(r_mod_list)}   | In-dist: {_summary(in_m)} | Held-out: {_summary(ho_m)}")
     print(f"  Blended   Overall : {_summary(r_blend_list)}   | In-dist: {_summary(in_bl)} | Held-out: {_summary(ho_bl)}")

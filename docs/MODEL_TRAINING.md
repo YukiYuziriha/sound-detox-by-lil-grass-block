@@ -8,9 +8,9 @@
 
 - [done] **Stage 0: Baseline and plan** — Verify GPU/CUDA training environment, establish pack-level zero-leakage split (`train`/`val`/`test`), and record full baseline breakdown (`subset200`, `full`, `bass-low`, `seed=1234` & `seed=5678`).
 - [done] **Stage 1: Dataset generation** — Built resumable crash-isolated `train/render_dataset.py` (real + factory + train-only mutated S1/S2 + random S1 patches), ran dry-run benchmark, and completed the full Option A render (`99` shards, `9,897` presets, `98,877` views, `5.74 GB`).
-- [in_progress] **Stage 2: Input features and augmentation** — Log-CQT / log-mel + optional pitch channel + on-the-fly augmentations (gain, MP3, EQ tilt, reverb/delay, time/onset jitter, noise, truncation, drum-loop mixing).
-- [in_progress] **Stage 3: Model and training** — Small CNN + GeM/attention pooling (<5M params, <10 ms CPU) with supervised contrastive / NT-Xent loss + hard-negative mining; ablations on CQT vs mel, embedding size, random patches, views/preset, and 10/6/4/2 anchor counts.
-- [pending] **Stage 4: Evaluation against the current system** — Benchmark model alone and blended with fingerprint + CLAP across in-distribution, held-out, bass-low, and fewer-anchor variants; check <0.5 s latency.
+- [done] **Stage 2: Input features and augmentation** — Implemented GPU/float32-safe `AudioFrontend` (96-bin CQT `MIDI 21..116`) + `WaveformAugmentor` (gain, truncation, onset jitter, EQ tilt, 64 reverb IRs, delay, noise, RAM MP3, drum-loop mix, chord layering) + `SpecAugment`.
+- [done] **Stage 3: Model and training** — Completed pilot ablations (`pilot_base32` winner), `full_real_only_b32`, and final `full_all_b32` (`TimbreEncoder(cqt, base_ch=32, emb_dim=192, attn_stat)`, `1,113,529` params) across all `9,897` presets (`45/45` epochs, `val_real=92.3%/97.5%`).
+- [done] **Stage 4: Evaluation against the current system** — Benchmarked `full_all_b32` (plus `10/6/4/2` anchors, ONNX FP32/FP16/INT8, 6-suite global blend sweep) across synthetic, bass-low, realistic (`n=120`), and user real samples (`n=22`).
 - [pending] **Stage 5: Integration** — Export ONNX/TorchScript, integrate into `src/features.py`, `src/renderer.py`, `src/indexer.py`, `src/search.py`, bump `FEATURE_VERSION` once, update installer time estimate (`plugin/Installer/Main.cpp`), keep API fields compatible.
 - [pending] **Stage 6: Ship** — Ask user before full re-index, run final full benchmark, update `docs/MODEL_TRAINING.md`, `docs/ALGO_PROGRESS.md`, and `README.md`, commit and push.
 
@@ -208,5 +208,66 @@ Command run:
   - `3.wav` (`LD - Just Dance`, val): rank `8 -> 1`; `7.wav` (`TSP_S2PH_Lead_hype`, Serum 2 val): rank `25 -> 1`; `20.wav` (`CHRD - Got The Loot`, chords val): rank `15 -> 1`; `2.wav` (`PD - Detuned & Sad `, val): rank `5 -> 4`. Only `17.wav` (`BA - Reese's Pieces`, val) slipped (`11 -> 35`, beaten by `BA - Insanity Reese`).
   - **Stage 3 preprocessing finding:** Enabling `src/preprocess.py` (`--use-preprocess`) on those 22 mostly-clean samples dropped accuracy (`90.9% -> 81.8%` blend, `86.4% -> 59.1%` model) because `detect_note_segments()` over-split pads/leads into short fragments and `max` aggregation let noisy slices match unrelated presets. Also on `drum_mix`, FP+CLAP hurts Model-only (`66.7/90.0/93.3%` -> `63.3/83.3/83.3%`) because FP is sensitive to drums. Stage 3 will gate multi-note segmentation cleanly and consider drum/HPSS handling carefully.
 
+---
+
+## Final Model (`full_all_b32`) — Training & Stage 4 Evaluation
+
+- **Training (`--sources all`):** `train=8,132` presets (`81,237` views: `real` + `mutated_s1` + `mutated_s2` + `random_s1`), `val=811` presets (`8,101` views), `cqt`, `base_ch=32`, `emb_dim=192`, `attn_stat`, `P=48/K=4`, `45` epochs on RTX 2060 (`~190 s/ep`), `1,113,529` params.
+- **Validation (`val` split):** Best epoch `43`: **`val_real(n=3078) = 92.3% T1 / 97.5% T5`** (up from `89.1% / 95.7%` on `full_real_only_b32`), **`val_bass_low(n=382) = 94.8% T1 / 99.2% T5`**, **`rand(n=905) = 97.0% T1`**.
+
+### Full Benchmark Comparison (`10` anchors, `T1 / T5 / T7`, Global Winning Blend `(1.0, 0.25, 1.0)` vs Per-Suite Best Blend)
+
+| Suite | `n` | Baseline (`v3`) | Model Only (`full_all_b32`) | Fixed Blend `(1.0, 0.25, 1.0)` | Best Blend `(m, fp, c)` | Held-out (`val+test`) Fixed `(1, .25, 1)` / Best |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `subset200` (`seed=1234`) | 199 | 94.5% / 97.5% / 98.0% | 99.0% / 100.0% / 100.0% | **100.0% / 100.0% / 100.0%** | **100.0% / 100.0% / 100.0%** `(1, 0.2, 0.0)` | 100.0% / 100.0% / 100.0% |
+| `subset200` (`seed=5678`) | 98 | 93.9% / 98.0% / 98.0% | **100.0% / 100.0% / 100.0%** | **100.0% / 100.0% / 100.0%** | **100.0% / 100.0% / 100.0%** `(1, 0.0, 0.0)` | 100.0% / 100.0% / 100.0% |
+| `full` (`seed=1234`) | 199 | 79.4% / 88.9% / 91.5% | 93.0% / 98.0% / 98.5% | **97.0% / 99.0% / 99.5%** | **97.0% / 99.0% / 99.5%** `(1, 0.25, 1.0)` | **98.6% / 100.0% / 100.0%** |
+| `full` (`seed=5678`) | 98 | 73.5% / 87.8% / 91.8% | 91.8% / 99.0% / 99.0% | 93.9% / **100.0% / 100.0%** | **95.9% / 100.0% / 100.0%** `(1, 0.5, 0.5)` | 96.4% / 100.0% / 100.0% *(best)* |
+| `bass-low` (`seed=1234`) | 200 | 67.5% / 80.5% / 82.5% | 97.5% / 99.0% / 99.5% | **97.5% / 99.5% / 99.5%** | **98.0% / 99.5% / 100.0%** `(1, 0.75, 1.0)` | **98.3% / 100.0% / 100.0%** |
+| `bass-low` (`seed=5678`) | 100 | 74.0% / 85.0% / 85.0% | 92.0% / 97.0% / 99.0% | **94.0% / 99.0% / 100.0%** | **95.0% / 98.0% / 98.0%** `(1, 1.0, 1.0)` | 96.6% / 96.6% / 96.6% *(best)* |
+| `queries-realistic` (`1234`) | 120 | 25.8% / 36.7% / 38.3% | 74.2% / **92.5%** / 92.5% | **79.2% / 90.8% / 94.2%** | **80.0% / 91.7% / 93.3%** `(1, 0.2, 1.0)` | **78.6% / 95.2% / 95.2%** *(best)* |
+| `real_samples` (user, clean) | 22 | 77.3% / 81.8% / 81.8% | 90.9% / 95.5% / 95.5% | **95.5% / 95.5% / 95.5%** | **95.5% / 95.5% / 100.0%** `(1, 0.6, 0.8)` | **91.7% / 91.7% / 91.7–100%** *(vs 58.3%)* |
+
+### Synthetic Data Ablation (`full_real_only_b32` vs `full_all_b32`, Model-Only `T1 / T5`)
+
+| Suite (`10` anchors) | `full_real_only_b32` (2,614 train) | `full_all_b32` (8,132 train) | Gain (`T1`) |
+| --- | --- | --- | ---: |
+| `val_real` (`n=3,078`) | 89.1% / 95.7% | **92.3% / 97.5%** | **+3.2 pp** |
+| `queries-1234` (`full`) | 89.9% / 96.5% | **93.0% / 98.0%** | **+3.1 pp** |
+| `queries-5678` (`full`) | 88.8% / 95.9% | **91.8% / 99.0%** | **+3.0 pp** |
+| `bass-low (1234)` | 89.0% / 97.5% | **97.5% / 99.0%** | **+8.5 pp** |
+| `bass-low (5678)` | 89.0% / 98.0% | **92.0% / 97.0%** | **+3.0 pp** |
+| `queries-realistic (120)` | 62.5% / 86.7% | **74.2% / 92.5%** | **+11.7 pp** |
+| `real_samples (22)` | 86.4% / 90.9% | **90.9% / 95.5%** | **+4.5 pp** |
+
+### Anchor-Count Reduction Ablation (`full_all_b32`, `Fixed (1, 0.25, 1.0)` or Best Blend `T1 / T5 / T7`, `Model-only T1`)
+
+| Anchors | `full (1234)` Fix `(1,.25,1)` / Best | `bass-low (1234)` Best | `full (5678)` Best | `bass-low (5678)` Best | `realistic (120)` Best |
+| ---: | --- | --- | --- | --- | --- |
+| **10** | **97.0% / 99.0% / 99.5%** *(m 93.0%)* | **98.0% / 99.5% / 100.0%** *(m 97.5%)* | **95.9% / 100.0% / 100.0%** *(m 91.8%)* | **95.0% / 98.0% / 98.0%** *(m 92.0%)* | **80.0% / 91.7% / 93.3%** *(m 74.2%)* |
+| **6** | 96.0% / 99.0% / 99.5% *(m 89.9%)* | 97.0% / 100.0% / 100.0% *(m 95.0%)* | 93.9% / 100.0% / 100.0% *(m 90.8%)* | 96.0% / 99.0% / 99.0% *(m 91.0%)* | 77.5% / 89.2% / 90.0% *(m 73.3%)* |
+| **4** | 95.5% / 99.5% / 99.5% *(m 89.4%)* | 96.5% / 99.5% / 99.5% *(m 94.0%)* | 92.9% / 100.0% / 100.0% *(m 87.8%)* | 95.0% / 98.0% / 99.0% *(m 92.0%)* | 77.5% / 89.2% / 92.5% *(m 72.5%)* |
+| **2** | 92.0% / 98.5% / 99.0% *(m 79.4%)* | 95.5% / 99.5% / 99.5% *(m 89.0%)* | 87.8% / 96.9% / 98.0% *(m 75.5%)* | 93.0% / 98.0% / 98.0% *(m 82.0%)* | 64.2% / 85.0% / 87.5% *(m 49.2%)* |
+
+### ONNX Export & Quantization Benchmark (`train/export_and_quantize.py`, `export_and_blend.json`, `10` anchors)
+
+Canonical shipped weights: [`models/timbre_encoder_v1.onnx`](file:///C:/Users/rando/Desktop/serum-finder/models/timbre_encoder_v1.onnx) (FP32).
+
+| Variant | File Size | CPU Latency (`4t / 8t`) | Max Diff vs PyTorch | `queries-1234` (Model) | `bass-low-1234` (Model) | `realistic-120` (Model) |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| **FP32 (canonical)** | **4.27 MB** | `11.53 / 7.92 ms` | `1.79e-7` | **92.5% / 97.5%** | **97.5% / 99.0%** | **74.2% / 92.5%** |
+| **FP16 weights** | **2.16 MB** | `11.70 / 8.99 ms` | `2.90e-4` | **92.5% / 97.5%** | **97.5% / 99.0%** | **74.2% / 92.5%** |
+| **INT8 (static QDQ)** | **1.17 MB** | `13.56 / 10.88 ms` | `1.21e-1` | 89.0% / 96.0% | 93.5% / 99.0% | 71.7% / 86.7% |
+
+### Global Fixed Blend Sweep (`10` anchors, Macro-Avg across all 6 full-pool suites)
+
+| Blend `(w_model, w_fp, w_clap_scale)` | Macro `T1 / T5 / T7` | `f1234` | `f5678` | `b1234` | `b5678` | `real120` | `user22` | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`(1.0, 0.25, 1.00)`** | **92.44% / 96.88% / 97.69%** | 96.5% | 92.0% | 97.5% | 94.0% | **79.2%** | **95.5%** | **Overall Top-1 winner** (evaluated over full `valid_idx=3760`) |
+| `(1.0, 0.25, 0.80)` | 92.08% / 96.74% / 97.55% | 96.0% | 92.0% | 97.5% | 94.0% | 77.5% | 95.5% | Slightly weaker on `realistic-120` |
+| `(1.0, 0.35, 1.00)` | 91.94% / 96.88% / **98.17%** | 96.0% | 92.0% | 97.5% | 94.0% | 76.7% | 95.5% | Highest Macro Top-7 |
+| `(1.0, 0.50, 1.00)` | 91.77% / 96.88% / **98.17%** | 96.0% | **94.0%** | **98.0%** | 93.0% | 74.2% | 95.5% | Best clean synth tiebreak |
+| `(1.0, 0.60, 0.00)` *(CLAP-free)* | 91.21% / 96.66% / 97.08% | 95.0% | 93.0% | 97.5% | 93.0% | 73.3% | 95.5% | Only `-1.23 pp` without 600 MB CLAP |
+
 ### Next
-- Train `full_all_b32` (`sources=all`: `real + mutated_s1 + mutated_s2 + random_s1`) on RTX 2060 (`base_ch=32, emb_dim=192, P=48, K=4, epochs=45`) and run the complete Stage 4 eval suite (`subset200`, `full`, `bass-low` for seeds `1234` & `5678`, `queries-realistic-1234-120`, and `real_samples` 22).
+- **Stage 5 & Stage 6 (Production Integration):** Integrate `models/timbre_encoder_v1.onnx` into runtime (`src/timbre.py`, `FEATURE_VERSION = 4`, `.venv` `onnxruntime`, `src/indexer.py`, `src/search.py`), test on scratch index, get user approval for full re-index, rebuild installer (`SerumFinderSetup.exe`), commit, and push.

@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from src import features as F
+from src.preprocess import clean_query_for_matching, weighted_segment_aggregate
 from train.dataset import EvalClipDataset, ShardAudioIndex
 from train.features_aug import SR, AudioFrontend, align_and_pad_clip
 from train.model import TimbreEncoder
@@ -130,6 +131,7 @@ def evaluate_suite(
     anchors_list: list[int],
     subset_k: int | None = None,
     device_str: str | None = None,
+    use_preprocess: bool = False,
 ) -> dict[str, Any]:
     index_dir = _resolve_index_dir()
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -252,27 +254,50 @@ def evaluate_suite(
             _, inv_idx = np.unique(group_ids[pool], return_inverse=True)
             n_groups = int(inv_idx.max()) + 1
 
-            mod_scores_all, fp_scores_all, clap_scores_all, cw_all, targets, splits_q, contexts_q = [], [], [], [], [], [], []
+            mod_scores_all, fp_scores_all, clap_scores_all, cw_all, drum_w_all, targets, splits_q, contexts_q = [], [], [], [], [], [], [], []
             lat_ms: list[float] = []
+            prep_ms: list[float] = []
 
             for it, tgt in scored:
                 if tgt not in pool_pos:
                     continue
                 qpath = qdir / it["file"]
                 y, _ = librosa.load(str(qpath), sr=SR, mono=True)
-                clip = align_and_pad_clip(np.asarray(y, dtype=np.float32))
+                y_arr = np.asarray(y, dtype=np.float32)
 
+                if use_preprocess:
+                    segs, diag = clean_query_for_matching(y_arr, sr=SR)
+                    weights = diag["weights"]
+                    drum_w = float(diag["drum_weight"])
+                    prep_ms.append(float(diag["elapsed_ms"]))
+                else:
+                    segs = [y_arr]
+                    weights = [1.0]
+                    drum_w = 0.0
+
+                seg_clips = [align_and_pad_clip(s) for s in segs]
                 t0 = time.perf_counter()
-                q_t = torch.from_numpy(clip).unsqueeze(0)
-                q_emb = enc_cpu(fe_cpu(q_t)).numpy()[0]
+                q_t = torch.from_numpy(np.stack(seg_clips))
+                q_embs = enc_cpu(fe_cpu(q_t)).numpy()
                 lat_ms.append((time.perf_counter() - t0) * 1000.0)
 
-                m_anchor = gal_vecs @ q_emb
-                m_preset, _ = _aggregate_anchor_scores(m_anchor, g_a2p_arr, g_slots_arr, len(presets), n_anchors, tau=0.05)
+                m_per_seg = []
+                for q_emb in q_embs:
+                    m_anchor = gal_vecs @ q_emb
+                    m_s, _ = _aggregate_anchor_scores(m_anchor, g_a2p_arr, g_slots_arr, len(presets), n_anchors, tau=0.05)
+                    m_per_seg.append(m_s)
+                m_preset = weighted_segment_aggregate(m_per_seg, weights)
 
-                q_fp = F.query_fingerprints(np.asarray(y, dtype=np.float32))
-                fp_anchor = (fp_mat @ q_fp.T).max(axis=1)
-                fp_preset, best_slot = _aggregate_anchor_scores(fp_anchor, a2p_fp, fp_slots, len(presets), fp_max_anchors, tau=0.05)
+                fp_per_seg = []
+                best_slot = np.zeros(len(presets), dtype=np.int64)
+                for idx_s, s in enumerate(segs):
+                    q_fp = F.query_fingerprints(s)
+                    fp_anchor = (fp_mat @ q_fp.T).max(axis=1)
+                    fp_s, bs = _aggregate_anchor_scores(fp_anchor, a2p_fp, fp_slots, len(presets), fp_max_anchors, tau=0.05)
+                    fp_per_seg.append(fp_s)
+                    if idx_s == 0:
+                        best_slot = bs
+                fp_preset = weighted_segment_aggregate(fp_per_seg, weights)
 
                 # Register-aware CLAP weight (matches PresetSearchEngine)
                 top_fp = np.argpartition(-fp_preset, min(5, fp_preset.size) - 1)[: min(5, fp_preset.size)]
@@ -287,6 +312,7 @@ def evaluate_suite(
                 fp_scores_all.append(fp_preset[pool])
                 clap_scores_all.append(c_preset[pool])
                 cw_all.append(cw_q)
+                drum_w_all.append(drum_w)
                 targets.append(pool_pos[tgt])
                 sp_rec = splits_by_path.get(str(Path(it["preset_path"]).resolve()), {})
                 splits_q.append(sp_rec.get("split", "unknown"))
@@ -296,6 +322,7 @@ def evaluate_suite(
             f_mat = np.stack(fp_scores_all)
             c_mat = np.stack(clap_scores_all)
             cw_vec = np.asarray(cw_all, dtype=np.float32)[:, None]
+            fp_atten = (1.0 - 0.65 * np.asarray(drum_w_all, dtype=np.float32))[:, None]
             tg = np.asarray(targets, dtype=np.int64)
             sp_arr = np.asarray(splits_q)
             ctx_arr = np.asarray(contexts_q)
@@ -303,16 +330,17 @@ def evaluate_suite(
             r_mod = _compute_ranks(m_mat, tg, inv_idx, n_groups)
             r_fp = _compute_ranks(f_mat, tg, inv_idx, n_groups)
             r_base = _compute_ranks((f_mat + cw_vec * c_mat) / (1.0 + cw_vec), tg, inv_idx, n_groups)
-            r_fix_060_080 = _compute_ranks(1.0 * m_mat + 0.60 * f_mat + 0.80 * cw_vec * c_mat, tg, inv_idx, n_groups)
-            r_fix_050_100 = _compute_ranks(1.0 * m_mat + 0.50 * f_mat + 1.00 * cw_vec * c_mat, tg, inv_idx, n_groups)
+            r_fix_025_100 = _compute_ranks(1.0 * m_mat + 0.25 * fp_atten * f_mat + 1.00 * cw_vec * c_mat, tg, inv_idx, n_groups)
+            r_fix_060_080 = _compute_ranks(1.0 * m_mat + 0.60 * fp_atten * f_mat + 0.80 * cw_vec * c_mat, tg, inv_idx, n_groups)
+            r_fix_050_100 = _compute_ranks(1.0 * m_mat + 0.50 * fp_atten * f_mat + 1.00 * cw_vec * c_mat, tg, inv_idx, n_groups)
 
             # Sweep blend weights (w_model, w_fp, w_clap_scale)
             best_combo = None
             best_r = r_mod
             for wm in (1.0,):
-                for wf in (0.0, 0.2, 0.35, 0.5, 0.75, 1.0):
+                for wf in (0.0, 0.2, 0.25, 0.35, 0.5, 0.75, 1.0):
                     for wc_scale in (0.0, 0.5, 1.0):
-                        sc = wm * m_mat + wf * f_mat + wc_scale * cw_vec * c_mat
+                        sc = wm * m_mat + wf * fp_atten * f_mat + wc_scale * cw_vec * c_mat
                         r_c = _compute_ranks(sc, tg, inv_idx, n_groups)
                         key = (float(np.mean(r_c == 1)), float(np.mean(r_c <= 5)), float(np.mean(r_c <= 7)))
                         if best_combo is None or key > best_combo[0]:
@@ -321,10 +349,13 @@ def evaluate_suite(
 
             tag = f"{qdir.name}__anchors{n_anchors}__pool{pool.size}"
             med_lat = statistics.median(lat_ms) if lat_ms else 0.0
-            print(f"\n=== {tag} (CPU query emb median={med_lat:.1f}ms) ===")
+            med_prep = statistics.median(prep_ms) if prep_ms else 0.0
+            prep_str = f", prep={med_prep:.1f}ms" if use_preprocess else ""
+            print(f"\n=== {tag} (CPU query emb median={med_lat:.1f}ms{prep_str}) ===")
             print(f"  Baseline (fp+CLAP) : {_fmt(r_base)}")
             print(f"  FP only            : {_fmt(r_fp)}")
             print(f"  Model only         : {_fmt(r_mod)}")
+            print(f"  Fixed (1, .25, 1.0): {_fmt(r_fix_025_100)}  [misses #2-7={int(((r_fix_025_100>=2)&(r_fix_025_100<=7)).sum())}, #8+={int((r_fix_025_100>=8).sum())}]")
             print(f"  Fixed (1, 0.6, 0.8): {_fmt(r_fix_060_080)}")
             print(f"  Fixed (1, 0.5, 1.0): {_fmt(r_fix_050_100)}")
             print(f"  Best blend {best_combo[1]}: {_fmt(best_r)}")
@@ -345,7 +376,7 @@ def evaluate_suite(
                         f"    [{c_name:10s}] n={int(c_mask.sum()):3d} | "
                         f"Base {_fmt(r_base[c_mask])} | "
                         f"Model {_fmt(r_mod[c_mask])} | "
-                        f"Fix(0.6,0.8) {_fmt(r_fix_060_080[c_mask])}"
+                        f"Fix(.25,1) {_fmt(r_fix_025_100[c_mask])}"
                     )
                     by_context[c_name] = {
                         "n": int(c_mask.sum()),
@@ -355,6 +386,9 @@ def evaluate_suite(
                         "model_t1": float(np.mean(r_mod[c_mask] == 1)),
                         "model_t5": float(np.mean(r_mod[c_mask] <= 5)),
                         "model_t7": float(np.mean(r_mod[c_mask] <= 7)),
+                        "fixed_025_100_t1": float(np.mean(r_fix_025_100[c_mask] == 1)),
+                        "fixed_025_100_t5": float(np.mean(r_fix_025_100[c_mask] <= 5)),
+                        "fixed_025_100_t7": float(np.mean(r_fix_025_100[c_mask] <= 7)),
                         "fixed_060_080_t1": float(np.mean(r_fix_060_080[c_mask] == 1)),
                         "fixed_060_080_t5": float(np.mean(r_fix_060_080[c_mask] <= 5)),
                         "fixed_060_080_t7": float(np.mean(r_fix_060_080[c_mask] <= 7)),
@@ -362,12 +396,20 @@ def evaluate_suite(
 
             suite_rec = {
                 "cpu_query_ms": round(med_lat, 2),
+                "prep_ms": round(med_prep, 2),
                 "baseline_t1": float(np.mean(r_base == 1)),
                 "baseline_t5": float(np.mean(r_base <= 5)),
                 "baseline_t7": float(np.mean(r_base <= 7)),
                 "model_t1": float(np.mean(r_mod == 1)),
                 "model_t5": float(np.mean(r_mod <= 5)),
                 "model_t7": float(np.mean(r_mod <= 7)),
+                "fixed_blend_025_100": {
+                    "t1": float(np.mean(r_fix_025_100 == 1)),
+                    "t5": float(np.mean(r_fix_025_100 <= 5)),
+                    "t7": float(np.mean(r_fix_025_100 <= 7)),
+                    "miss_2_7": int(((r_fix_025_100 >= 2) & (r_fix_025_100 <= 7)).sum()),
+                    "miss_8_plus": int((r_fix_025_100 >= 8).sum()),
+                },
                 "fixed_blend_060_080": {
                     "t1": float(np.mean(r_fix_060_080 == 1)),
                     "t5": float(np.mean(r_fix_060_080 <= 5)),
@@ -397,6 +439,7 @@ def main() -> int:
     ap.add_argument("--anchors", nargs="+", type=int, default=[10, 6, 4, 2])
     ap.add_argument("--subset", type=int, default=None)
     ap.add_argument("--queries", nargs="*", type=Path, default=None)
+    ap.add_argument("--use-preprocess", action="store_true")
     ap.add_argument("--json", type=Path, default=None)
     args = ap.parse_args()
 
@@ -406,7 +449,7 @@ def main() -> int:
         PROJECT_ROOT / "data" / "eval" / "queries-5678-100",
         PROJECT_ROOT / "data" / "eval" / "queries-bass-low-5678-100",
     ]
-    res = evaluate_suite(args.ckpt, args.dataset_dir, qdirs, args.anchors, subset_k=args.subset)
+    res = evaluate_suite(args.ckpt, args.dataset_dir, qdirs, args.anchors, subset_k=args.subset, use_preprocess=args.use_preprocess)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(res, indent=2), encoding="utf-8")
