@@ -41,6 +41,7 @@ struct PresetFolder
     juce::String path;
     int presetCount { -1 };  // all presets
     int serum1Count { 0 }, serum2Count { 0 };
+    bool enabled { true };  // kept from an existing config.json
 };
 
 struct DetectedEnv
@@ -149,15 +150,31 @@ void mergeExistingConfig(DetectedEnv& env)
             f.name = lib["name"].toString();
             f.synth = lib["synth"].toString() == "serum2" ? "serum2" : "serum1";
             f.path = lib["path"].toString();
+            f.enabled = lib.hasProperty("enabled") ? (bool) lib["enabled"] : true;
             if (f.path.isNotEmpty())
                 env.folders.add(f);
         }
     }
 }
 
+// FEATURE_VERSION from src/features.py: an index built by another version is thrown away
+// (and fully re-rendered) by the backend, so it must not count as "already indexed".
+int currentFeatureVersion(const juce::File& projectRoot)
+{
+    juce::StringArray lines;
+    projectRoot.getChildFile("src/features.py").readLines(lines);
+    for (const auto& l : lines)
+        if (l.startsWith("FEATURE_VERSION"))
+            return l.fromFirstOccurrenceOf("=", false, false).trim().getIntValue();
+    return -1;
+}
+
 int countIndexedPresets(const juce::File& projectRoot)
 {
     auto v = juce::JSON::parse(projectRoot.getChildFile("data/index/metadata.json"));
+    const int want = currentFeatureVersion(projectRoot);
+    if (want >= 0 && (int) v.getProperty("feature_version", 0) != want)
+        return 0;
     if (auto* arr = v["presets"].getArray())
         return arr->size();
     return 0;
@@ -223,7 +240,7 @@ bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plu
         l->setProperty("name", f.name.isNotEmpty() ? f.name : juce::File(f.path).getFileName());
         l->setProperty("synth", f.synth);
         l->setProperty("path", f.path);
-        l->setProperty("enabled", true);
+        l->setProperty("enabled", f.enabled);
         libs.add(juce::var(l));
     }
     obj->setProperty("preset_libraries", libs);
@@ -370,7 +387,7 @@ class IndexRunner : public juce::Thread
 public:
     struct Progress
     {
-        int total = 0, indexed = 0, failed = 0, pending = 0;
+        int total = 0, indexed = 0, rendered = 0, failed = 0, pending = 0;
         juce::String current, log;
         bool done = false;
     };
@@ -384,8 +401,9 @@ public:
 
     void stop()
     {
+        // run() polls threadShouldExit() every 50 ms and kills the process itself; killing it
+        // here as well would race the reader thread on the same ChildProcess.
         signalThreadShouldExit();
-        process.kill();
         stopThread(5000);
     }
 
@@ -430,6 +448,7 @@ public:
                 auto pick = [&v](const char* key, int fallback) { return v.hasProperty(key) ? (int) v[key] : fallback; };
                 last.total = pick("total", last.total);
                 last.indexed = pick("indexed", last.indexed);
+                last.rendered = pick("rendered", last.rendered);
                 last.failed = pick("failed", last.failed);
                 last.pending = pick("pending", last.pending);
                 if (v.hasProperty("current_preset"))
@@ -685,8 +704,8 @@ public:
     PythonEnvJob(juce::File root, Mode m) : juce::Thread("SerumFinderPythonEnv"), projectRoot(std::move(root)), mode(m) {}
     ~PythonEnvJob() override
     {
+        // The worker polls threadShouldExit() and kills its own child processes
         signalThreadShouldExit();
-        proc.kill();
         stopThread(4000);
     }
 
@@ -745,9 +764,15 @@ public:
                                         "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() });
         if (threadShouldExit())
             return;
-        if (code != 0 || !depsImport())
+        const auto pipLastLine = lastLine;  // depsImport() emits its own status line
+        if (code != 0)
         {
-            done(State::Failed, base, "Installing components failed: " + lastLine);
+            done(State::Failed, base, "Installing components failed: " + pipLastLine);
+            return;
+        }
+        if (!depsImport())
+        {
+            done(State::Failed, base, "Components installed, but Python cannot import them. Last pip output: " + pipLastLine);
             return;
         }
         done(State::Ready, base, "Python environment is ready.");
@@ -806,16 +831,36 @@ private:
         juce::ChildProcess p;
         if (!p.start(cmd, juce::ChildProcess::wantStdOut))
             return {};
-        auto out = p.readAllProcessOutput();
-        p.waitForProcessToFinish(timeoutMs);
-        return p.getExitCode() == 0 ? out.trim() : juce::String();
+        // Read in a loop (readAllProcessOutput() would block past the timeout on a hung process)
+        juce::MemoryOutputStream out;
+        char buf[1024];
+        const auto deadline = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
+        for (;;)
+        {
+            const int n = p.readProcessOutput(buf, (int) sizeof(buf));
+            if (n > 0)
+            {
+                out.write(buf, (size_t) n);
+                continue;
+            }
+            if (!p.isRunning())
+                break;
+            if (threadShouldExit() || juce::Time::getMillisecondCounter() > deadline)
+            {
+                p.kill();
+                return {};
+            }
+            wait(30);
+        }
+        return p.getExitCode() == 0 ? out.toString().trim() : juce::String();
     }
 
     bool depsImport()
     {
         emit("Checking Python components...");
         return captureOutput({ venvPython().getFullPathName(), "-c",
-                               "import numpy, librosa, soundfile, torch, transformers, dawdreamer, pedalboard, fastapi, uvicorn; print('ok')" },
+                               "import numpy, librosa, soundfile, torch, transformers, dawdreamer, pedalboard, fastapi, uvicorn, "
+                               "serum2_preset_loader, dotenv, multipart; print('ok')" },
                              120000)
                    .endsWith("ok");
     }
@@ -832,9 +877,18 @@ private:
         }
         auto programs = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                             .getParentDirectory().getChildFile("Local/Programs/Python");
-        for (const auto& dir : programs.findChildFiles(juce::File::findDirectories, false, "Python3*"))
+        // Newest first, and only 3.10+ (Python38 / Python39 folders do not qualify)
+        auto dirs = programs.findChildFiles(juce::File::findDirectories, false, "Python3*");
+        std::sort(dirs.begin(), dirs.end(), [](const juce::File& a, const juce::File& b) {
+            return a.getFileName().substring(7).getIntValue() > b.getFileName().substring(7).getIntValue();
+        });
+        for (const auto& dir : dirs)
+        {
+            if (dir.getFileName().substring(7).getIntValue() < 10)
+                continue;
             if (auto exe = dir.getChildFile("python.exe"); exe.existsAsFile())
                 return exe.getFullPathName();
+        }
         return {};
     }
 
@@ -976,7 +1030,7 @@ public:
         s2Row.setPath(env.s2Plugin);
         vst3Row.setPath(env.defaultVst3Dir);
         s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum_x64.dll or Serum.vst3)", "*.dll;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
-        s2Row.onChange = [this] { choose(false, "Select Serum2.vst3", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
+        s2Row.onChange = [this] { choose(true, "Select the Serum2.vst3 folder", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
         vst3Row.onChange = [this] { choose(true, "Select the VST3 plugin folder", {}, [this](juce::File f) { vst3Row.setPath(f.getFullPathName()); }); };
         for (auto* c : { &s1Row, &s2Row, &vst3Row })
             addAndMakeVisible(c);
@@ -1191,8 +1245,10 @@ private:
     {
         chooser = std::make_unique<juce::FileChooser>(title, juce::File(), patterns);
         const int flags = juce::FileBrowserComponent::openMode |
+                          // On Windows any canSelectDirectories flag turns the native dialog into a
+                          // folder-only picker, so a file picker must ask for files alone.
                           (folder ? juce::FileBrowserComponent::canSelectDirectories
-                                  : (juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectDirectories));
+                                  : juce::FileBrowserComponent::canSelectFiles);
         chooser->launchAsync(flags, [done](const juce::FileChooser& fc) {
             auto f = fc.getResult();
             if (f != juce::File())
@@ -1254,7 +1310,8 @@ public:
     {
         last = p;
         errorText.clear();
-        progress = p.total > 0 ? juce::jlimit(0.0, 1.0, (double) (p.indexed + p.failed) / p.total) : -1.0;
+        // rendered = done rendering, waiting for its CLAP embedding at the end of the round
+        progress = p.total > 0 ? juce::jlimit(0.0, 1.0, (double) (p.indexed + p.rendered + p.failed) / p.total) : -1.0;
         etaText = eta;
         repaint();
     }
@@ -1328,7 +1385,7 @@ public:
         item(2, "Plugin installed", installedTo);
         item(finished ? 2 : 1, "Index presets",
              last.total > 0 ? withThousands(last.indexed) + " of " + withThousands(last.total) + " indexed" +
-                                  (last.failed > 0 ? u8(" \xc2\xb7 ") + juce::String(last.failed) + " skipped (silent)" : juce::String())
+                                  (last.failed > 0 ? u8(" \xc2\xb7 ") + juce::String(last.failed) + " could not be rendered" : juce::String())
                             : "Scanning preset folders...");
         item(finished ? 2 : 0, "Ready to use in FL Studio", "");
         r.removeFromTop(16);
@@ -1389,7 +1446,7 @@ public:
     void setSummary(int indexed, int skipped)
     {
         summary = withThousands(indexed) + " presets indexed" +
-                  (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped because they render silent" : juce::String());
+                  (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped (silent or failed to render)" : juce::String());
         repaint();
     }
 

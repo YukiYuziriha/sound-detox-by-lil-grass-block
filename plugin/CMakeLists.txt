@@ -20,6 +20,7 @@ set(SERUM_FINDER_SOURCES
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
+    Source/SFTheme.h
 )
 
 # 1. Synth / Instrument VST3 (loads in FL Studio Channel Rack alongside Serum / Serum 2)

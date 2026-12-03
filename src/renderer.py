@@ -66,6 +66,28 @@ def resolve_vst3_path(plugin_path: Path) -> Path:
     return plugin_path
 
 
+def _ascii_temp_dir() -> Path:
+    """A writable temp folder whose path is pure ASCII.
+
+    %TEMP% lives under the user profile, so it is non-ASCII for e.g. Cyrillic Windows
+    usernames, which is exactly the case the ASCII copy is meant to work around.
+    """
+    candidates = [Path(tempfile.gettempdir())]
+    if sys.platform == "win32":
+        candidates.append(Path(os.environ.get("PUBLIC", "C:/Users/Public")) / "SerumFinder" / "tmp")
+        candidates.append(Path(os.environ.get("SystemDrive", "C:") + "/") / "SerumFinderTmp")
+    candidates.append(Path(__file__).resolve().parent.parent / "data" / "tmp")
+    for cand in candidates:
+        if not str(cand).isascii():
+            continue
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
 def parse_fxp(preset_path: Path) -> FxpInfo:
     """Parse a Steinberg .fxp file and extract its opaque FPCh chunk."""
     data = preset_path.read_bytes()
@@ -126,6 +148,8 @@ def ensure_stereo(audio: np.ndarray) -> np.ndarray:
 def postprocess_audio(audio: np.ndarray, sample_rate: int, target_dbfs: float = -1.0) -> np.ndarray:
     """Reject silent renders, trim excessive trailing silence, and normalize to -1 dBFS."""
     stereo = ensure_stereo(audio)
+    if stereo.size and not np.isfinite(stereo).all():
+        raise RuntimeError("Rendered audio contains NaN/Inf samples.")
     peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
     if peak < 1e-4:
         raise SilentRenderError(f"Rendered audio is silent (peak={peak:.2e}).")
@@ -222,13 +246,14 @@ class BatchHostSession:
                 ok = self._synth.load_preset(str(preset_path))
             else:
                 # DawDreamer cannot open non-ASCII paths on Windows: load an ASCII-named copy
-                with tempfile.NamedTemporaryFile(suffix=".fxp", delete=False) as tf:
+                with tempfile.NamedTemporaryFile(suffix=".fxp", delete=False, dir=_ascii_temp_dir()) as tf:
                     tf.write(preset_path.read_bytes())
                     tmp_fxp = tf.name
                 try:
                     ok = self._synth.load_preset(tmp_fxp)
                 finally:
-                    os.unlink(tmp_fxp)
+                    if os.path.exists(tmp_fxp):
+                        os.unlink(tmp_fxp)
             if not ok:
                 raise RuntimeError(f"Serum rejected preset {preset_path.name}")
         elif self._mode == "pedalboard_vst3":

@@ -60,6 +60,7 @@ def to_mono_feature_sr(audio: np.ndarray, sr: int) -> np.ndarray:
 def _onset_window(y: np.ndarray) -> np.ndarray:
     """Skip leading silence (-40 dB below peak) and return exactly WINDOW_SEC of audio."""
     n = int(WINDOW_SEC * FEATURE_SR)
+    y = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(y))) if y.size else 0.0
     if peak < 1e-6:
         return np.zeros(n, dtype=np.float32)
@@ -75,6 +76,10 @@ def _onset_window(y: np.ndarray) -> np.ndarray:
 def spectrogram(y: np.ndarray) -> np.ndarray:
     """Mono FEATURE_SR audio -> [N_BINS, N_SEGMENTS] dB spectrogram scaled to 0..1."""
     seg = _onset_window(y)
+    if not np.any(seg):
+        # Silence: an all-zero spectrogram -> zero fingerprint, which matches nothing.
+        # (power_to_db on all-zero power would otherwise turn it into a flat +20 dB image.)
+        return np.zeros((N_BINS, N_SEGMENTS), dtype=np.float32)
     power = (
         np.abs(
             librosa.cqt(

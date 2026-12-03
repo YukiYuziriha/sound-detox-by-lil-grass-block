@@ -191,7 +191,8 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
     target_path = config_path or DEFAULT_CONFIG_PATH
 
     if target_path.exists():
-        raw = json.loads(target_path.read_text(encoding="utf-8"))
+        # utf-8-sig: tolerate a BOM (PowerShell 5.1 / Notepad write one)
+        raw = json.loads(target_path.read_text(encoding="utf-8-sig"))
         if raw.get("serum1_plugin_path"):
             cfg.serum1_plugin_path = _resolve_path(raw["serum1_plugin_path"], PROJECT_ROOT)
         elif raw.get("serum_plugin_path"):
@@ -305,5 +306,8 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
 def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
     """Persist configuration to config.json."""
     target = config_path or DEFAULT_CONFIG_PATH
-    target.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    # Write-then-rename so a crash mid-write never leaves a truncated config.json
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    os.replace(tmp, target)
     return target

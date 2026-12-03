@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -16,7 +18,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import numpy as np
 
@@ -56,10 +58,22 @@ class PresetIndexer:
         self.db_path = self.config.index_dir / "presets.db"
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Connection that commits on success, rolls back on error and is always closed.
+
+        (sqlite3's own `with conn:` only commits; it never closes the handle.)
+        """
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -211,8 +225,18 @@ class PresetIndexer:
             return
 
         idx = 0
+        init_failures = 0
         while idx < len(items):
             if stop_event is not None and stop_event.is_set():
+                break
+            if init_failures >= 2:
+                # The host failed to start twice in a row: it will not start for the rest either
+                err_msg = f"Host initialization keeps timing out for {synth_kind}; skipped the rest of this batch"
+                for rem in items[idx:]:
+                    self._update_row(rem["id"], "failed", error=err_msg)
+                idx = len(items)
+                if progress_cb:
+                    progress_cb({**self.get_counts(), "log": err_msg})
                 break
 
             sub_items = items[idx:]
@@ -236,6 +260,10 @@ class PresetIndexer:
             proc = subprocess.Popen(
                 [sys.executable, "-u", "-m", "src.render_worker", str(manifest_path)],
                 cwd=str(PROJECT_ROOT),
+                # stdin stays open for the worker's lifetime: when this process dies (installer
+                # Pause / Close kills it without its children) the pipe closes and the worker exits
+                stdin=subprocess.PIPE,
+                env={**os.environ, "SERUM_FINDER_PARENT_PIPE": "1"},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -244,6 +272,9 @@ class PresetIndexer:
             )
 
             line_queue: queue.Queue[str | None] = queue.Queue()
+            # Drain stderr continuously: an unread pipe fills up (a few KB of Serum/JUCE
+            # logging) and blocks the worker until the render timeout kills it.
+            stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
 
             def _reader() -> None:
                 assert proc.stdout is not None
@@ -251,8 +282,14 @@ class PresetIndexer:
                     line_queue.put(raw_line)
                 line_queue.put(None)
 
+            def _stderr_reader() -> None:
+                assert proc.stderr is not None
+                for err_line in proc.stderr:
+                    stderr_tail.append(err_line.rstrip())
+
             reader_t = threading.Thread(target=_reader, daemon=True)
             reader_t.start()
+            threading.Thread(target=_stderr_reader, daemon=True).start()
 
             ready = False
             processed_in_worker = 0
@@ -264,11 +301,29 @@ class PresetIndexer:
 
                     per_item_budget = float(self.config.render_timeout_sec) + float(len(ANCHOR_NOTES) * 2)
                     timeout_sec = 45.0 if not ready else per_item_budget
-                    try:
-                        raw_line = line_queue.get(timeout=timeout_sec)
-                    except queue.Empty:
+                    # Wait in short slices so a stop request is honoured within ~0.5 s
+                    deadline = time.monotonic() + timeout_sec
+                    raw_line = None
+                    got_line = False
+                    while True:
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            raw_line = line_queue.get(timeout=min(0.5, remaining))
+                            got_line = True
+                            break
+                        except queue.Empty:
+                            continue
+                    if not got_line and stop_event is not None and stop_event.is_set():
+                        proc.kill()
+                        break
+                    if not got_line:
                         proc.kill()
                         if not ready:
+                            init_failures += 1
                             err_msg = f"Host initialization timed out for {synth_kind}"
                             self._update_row(items[idx]["id"], "failed", error=err_msg)
                             if progress_cb:
@@ -284,9 +339,19 @@ class PresetIndexer:
                         break
 
                     if raw_line is None:
-                        if idx < len(items) and proc.poll() not in (0, None):
+                        # stdout closed: the worker is exiting. Wait for its exit code instead of
+                        # racing proc.poll(), and never respawn for an item that made no progress.
+                        try:
+                            code = proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            code = proc.wait()
+                        if idx < len(items):
                             cur_item = items[idx]
-                            err_msg = f"Worker crashed (code {proc.returncode}) on {Path(cur_item['preset_path']).name}"
+                            detail = f": {stderr_tail[-1]}" if stderr_tail else ""
+                            err_msg = (
+                                f"Worker exited (code {code}) on {Path(cur_item['preset_path']).name}{detail}"
+                            )
                             self._update_row(cur_item["id"], "failed", error=err_msg)
                             if progress_cb:
                                 progress_cb({**self.get_counts(), "log": err_msg})
@@ -304,6 +369,7 @@ class PresetIndexer:
                     ev = msg.get("event")
                     if ev == "ready":
                         ready = True
+                        init_failures = 0
                         continue
                     if ev == "init_error":
                         err_msg = f"Host init error ({synth_kind}): {msg.get('error')}"

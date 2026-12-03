@@ -332,7 +332,7 @@ public:
             g.reduceClipRegion(r.toNearestInt());
             g.fillRoundedRectangle(x, 0.0f, segW, (float) h, radius);
             g.restoreState();
-            bar.repaint();
+            // (no repaint() here: juce::ProgressBar's own timer animates indeterminate bars)
         }
         if (text.isNotEmpty() && h >= 16)
         {

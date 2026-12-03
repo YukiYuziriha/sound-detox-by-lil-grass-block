@@ -1,5 +1,37 @@
 #include "BackendClient.h"
 
+#include <mutex>
+
+namespace
+{
+// The backend server is one per machine, so the process handle and the lock that guards
+// spawning it are shared by every plugin instance and every background thread.
+std::mutex& serverSpawnMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+std::unique_ptr<juce::ChildProcess>& serverProcess()
+{
+    static std::unique_ptr<juce::ChildProcess> p;
+    return p;
+}
+
+juce::String detailFrom(const juce::var& resp, const juce::String& fallback)
+{
+    if (auto* obj = resp.getDynamicObject())
+    {
+        auto d = obj->getProperty("detail").toString();
+        if (d.isEmpty())
+            d = obj->getProperty("message").toString();
+        if (d.isNotEmpty())
+            return d;
+    }
+    return fallback;
+}
+} // namespace
+
 BackendClient::BackendClient() = default;
 
 BackendDiscovery BackendClient::loadDiscovery() const
@@ -34,15 +66,17 @@ juce::String BackendClient::getBaseUrl() const
 bool BackendClient::httpGetJson(const juce::String& endpoint, juce::var& outJson, int timeoutMs) const
 {
     juce::URL url(getBaseUrl() + endpoint);
+    int statusCode = 0;
     auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
                        .withHttpRequestCmd("GET")
-                       .withConnectionTimeoutMs(timeoutMs);
+                       .withConnectionTimeoutMs(timeoutMs)
+                       .withStatusCode(&statusCode);
 
     if (auto stream = url.createInputStream(options))
     {
         auto text = stream->readEntireStreamAsString();
         outJson = juce::JSON::parse(text);
-        return !outJson.isVoid();
+        return statusCode < 400 && !outJson.isVoid();
     }
     return false;
 }
@@ -51,16 +85,18 @@ bool BackendClient::httpPostJson(const juce::String& endpoint, const juce::var& 
 {
     auto jsonText = juce::JSON::toString(body, true);
     juce::URL url = juce::URL(getBaseUrl() + endpoint).withPOSTData(jsonText);
+    int statusCode = 0;
     auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
                        .withExtraHeaders("Content-Type: application/json\r\n")
                        .withHttpRequestCmd("POST")
-                       .withConnectionTimeoutMs(timeoutMs);
+                       .withConnectionTimeoutMs(timeoutMs)
+                       .withStatusCode(&statusCode);
 
     if (auto stream = url.createInputStream(options))
     {
         auto text = stream->readEntireStreamAsString();
         outJson = juce::JSON::parse(text);
-        return !outJson.isVoid();
+        return statusCode < 400 && !outJson.isVoid();
     }
     return false;
 }
@@ -76,27 +112,42 @@ bool BackendClient::ensureBackendStarted()
     if (checkHealth(health))
         return true;
 
-    auto disc = loadDiscovery();
-    juce::String exe = disc.pythonwExe.isNotEmpty() ? disc.pythonwExe : disc.pythonExe;
-    if (exe.isEmpty() || disc.serverScript.isEmpty())
-        return false;
+    // Serialise: concurrent callers (health timer, search, save) must not each spawn a server
+    std::lock_guard<std::mutex> lock(serverSpawnMutex());
+    if (checkHealth(health))
+        return true;  // started by another caller while we waited for the lock
 
-    if (!juce::File(exe).existsAsFile() || !juce::File(disc.serverScript).existsAsFile())
-        return false;
+    auto& proc = serverProcess();
+    if (proc == nullptr || !proc->isRunning())
+    {
+        auto disc = loadDiscovery();
+        juce::String exe = disc.pythonwExe.isNotEmpty() ? disc.pythonwExe : disc.pythonExe;
+        if (exe.isEmpty() || disc.serverScript.isEmpty())
+            return false;
 
-    spawnedProcess = std::make_unique<juce::ChildProcess>();
-    juce::StringArray args;
-    args.add(exe);
-    args.add(disc.serverScript);
+        if (!juce::File(exe).existsAsFile() || !juce::File(disc.serverScript).existsAsFile())
+            return false;
 
-    if (!spawnedProcess->start(args))
-        return false;
+        proc = std::make_unique<juce::ChildProcess>();
+        juce::StringArray args;
+        args.add(exe);
+        args.add(disc.serverScript);
 
-    for (int i = 0; i < 20; ++i)
+        if (!proc->start(args, 0))
+        {
+            proc.reset();
+            return false;
+        }
+    }
+
+    // A cold start (importing PyTorch + loading the CLAP model) can take well over 5 s
+    for (int i = 0; i < 160; ++i)
     {
         juce::Thread::sleep(250);
         if (checkHealth(health))
             return true;
+        if (!proc->isRunning())
+            return false;  // server exited (bad install, port in use, ...)
     }
     return false;
 }
@@ -116,7 +167,7 @@ bool BackendClient::saveConfig(const juce::var& configJson, juce::String& outErr
     juce::var resp;
     if (!httpPostJson("/config", configJson, resp, 5000))
     {
-        outError = "Failed to reach backend /config endpoint.";
+        outError = detailFrom(resp, "Failed to reach backend /config endpoint.");
         return false;
     }
     return true;
@@ -214,8 +265,16 @@ bool BackendClient::startIndexing(bool retryFailed, juce::String& outError) cons
     juce::var resp;
     if (!httpPostJson("/index/start", juce::var(obj), resp, 5000))
     {
-        outError = "Failed to start indexing on backend.";
+        outError = detailFrom(resp, "Failed to start indexing on backend.");
         return false;
+    }
+    if (auto* r = resp.getDynamicObject())
+    {
+        if (r->hasProperty("started") && !static_cast<bool>(r->getProperty("started")))
+        {
+            outError = detailFrom(resp, "Indexing did not start.");
+            return false;
+        }
     }
     return true;
 }

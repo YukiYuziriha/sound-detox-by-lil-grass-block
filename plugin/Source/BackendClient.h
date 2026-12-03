@@ -55,8 +55,8 @@ public:
     bool revealFile(const juce::String& path) const;
 
 private:
+    // Both return false for an unreachable backend or an HTTP error status; outJson still
+    // holds the parsed body (e.g. {"detail": ...}) when there was one.
     bool httpGetJson(const juce::String& endpoint, juce::var& outJson, int timeoutMs = 4000) const;
     bool httpPostJson(const juce::String& endpoint, const juce::var& body, juce::var& outJson, int timeoutMs = 8000) const;
-
-    std::unique_ptr<juce::ChildProcess> spawnedProcess;
 };

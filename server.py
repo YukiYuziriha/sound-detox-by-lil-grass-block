@@ -43,6 +43,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -56,7 +57,7 @@ from config import (
 )
 from src.embedder import AudioTooLongError, ClapEmbedder
 from src.indexer import PresetIndexer
-from src.search import PresetSearchEngine
+from src.search import IndexBusyError, PresetSearchEngine, SilentQueryError
 
 app = FastAPI(title="Serum Finder Local Backend", version="1.0.0")
 
@@ -92,6 +93,9 @@ def write_backend_discovery_file(cfg: AppConfig) -> None:
     base_dir = _app_data_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
     py_exe = Path(sys.executable)
+    if py_exe.name.lower() == "pythonw.exe" and py_exe.with_name("python.exe").is_file():
+        # Started windowless by the plugin: still publish the console interpreter as python_exe
+        py_exe = py_exe.with_name("python.exe")
     pyw_exe = py_exe.with_name("pythonw.exe")
     payload = {
         "project_root": str(PROJECT_ROOT),
@@ -209,8 +213,10 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
-    except AudioTooLongError as exc:
+    except (AudioTooLongError, SilentQueryError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IndexBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/search")
@@ -230,7 +236,9 @@ async def search_presets(
         tmp_path = Path(tf.name)
 
     try:
-        results = _search_engine.search(
+        # Search is CPU-bound and synchronous: keep it off the asyncio event loop
+        results = await run_in_threadpool(
+            _search_engine.search,
             query_audio=tmp_path,
             top_k=top_k,
             synth_filter=synth,
@@ -238,8 +246,10 @@ async def search_presets(
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
-    except AudioTooLongError as exc:
+    except (AudioTooLongError, SilentQueryError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IndexBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -300,10 +310,16 @@ def stop_indexing() -> dict[str, Any]:
     return {"stopping": True}
 
 
+_status_indexer: PresetIndexer | None = None
+
+
 @app.get("/index/status")
 def index_status() -> dict[str, Any]:
-    indexer = PresetIndexer(config=_config, embedder=_embedder)
-    db_counts = indexer.get_counts()
+    global _status_indexer
+    # One cached indexer: constructing one runs schema checks on every 600 ms poll
+    if _status_indexer is None or _status_indexer.config is not _config:
+        _status_indexer = PresetIndexer(config=_config, embedder=_embedder)
+    db_counts = _status_indexer.get_counts()
     with _state_lock:
         status = dict(_index_status)
         if not status["running"]:

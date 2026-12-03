@@ -45,7 +45,8 @@ private:
     // Preview playback
     juce::CriticalSection previewLock;
     juce::AudioFormatManager formatManager;
-    std::unique_ptr<juce::AudioFormatReaderSource> readerSource;
+    // Whole preview decoded into memory on the message thread: no disk reads on the audio thread
+    std::unique_ptr<juce::PositionableAudioSource> readerSource;
     juce::AudioTransportSource transportSource;
     juce::AudioBuffer<float> previewMixBuffer;
     std::atomic<bool> previewPlayingFlag { false };

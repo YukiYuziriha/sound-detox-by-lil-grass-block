@@ -4,7 +4,18 @@ namespace
 {
 // Active palette, shared by every row component in this file. Switched by the header toggle
 // and persisted in %APPDATA%/SerumFinder/ui.json (same setting as SerumFinderSetup.exe).
-sf::Palette gPal = sf::loadDarkPreference() ? sf::makeDarkPalette() : sf::makeLightPalette();
+// Process-wide palette shared by every open editor. The saved preference is read when the
+// first editor opens (not at DLL load: no file I/O during static initialisation).
+sf::Palette gPal = sf::makeDarkPalette();
+
+namespace
+{
+juce::Array<SerumFinderAudioProcessorEditor*>& liveEditors()
+{
+    static juce::Array<SerumFinderAudioProcessorEditor*> editors;  // message thread only
+    return editors;
+}
+} // namespace
 
 #define kBgDark      (gPal.bg)
 #define kPanelBg     (gPal.surface)
@@ -251,11 +262,18 @@ public:
 
     juce::Component* refreshComponentForRow(int rowNumber, bool, juce::Component* existingComponentToUpdate) override
     {
+        if (rowNumber < 0 || rowNumber >= owner.libraries.size())
+        {
+            delete existingComponentToUpdate;
+            return nullptr;
+        }
         auto* rowComp = dynamic_cast<LibraryRowComponent*>(existingComponentToUpdate);
         if (rowComp == nullptr)
+        {
+            delete existingComponentToUpdate;
             rowComp = new LibraryRowComponent(owner);
-        if (rowNumber >= 0 && rowNumber < owner.libraries.size())
-            rowComp->update(rowNumber, owner.libraries.getReference(rowNumber));
+        }
+        rowComp->update(rowNumber, owner.libraries.getReference(rowNumber));
         return rowComp;
     }
 
@@ -440,6 +458,13 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
     queryFormatManager.registerBasicFormats();
+    static bool themePreferenceLoaded = false;
+    if (!themePreferenceLoaded)
+    {
+        themePreferenceLoaded = true;
+        gPal = sf::loadDarkPreference() ? sf::makeDarkPalette() : sf::makeLightPalette();
+    }
+    liveEditors().add(this);
     lookAndFeel.setDark(gPal.dark);
     setLookAndFeel(&lookAndFeel);
     themeToggle.onClick = [this] { setDarkTheme(!gPal.dark); };
@@ -589,7 +614,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         b->getProperties().set(sf::kRole, sf::kGhost);
     startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
     stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
-    applyThemeColours();
+    applyThemeColours(gPal);
     sendLookAndFeelChange();  // slider text boxes were created before they had a parent with our look
 
     populateLocalDefaults();
@@ -602,6 +627,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
     stopTimer();
+    liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
     librariesListBox.setModel(nullptr);
     setLookAndFeel(nullptr);
@@ -631,10 +657,18 @@ void SerumFinderAudioProcessorEditor::showAbout(bool shouldShow)
 
 void SerumFinderAudioProcessorEditor::setDarkTheme(bool dark)
 {
+    const sf::Palette oldPal = gPal;
     gPal = dark ? sf::makeDarkPalette() : sf::makeLightPalette();
-    lookAndFeel.setDark(dark);
     sf::saveDarkPreference(dark);
-    applyThemeColours();
+    // gPal is shared, so every open Serum Finder window must switch together
+    for (auto* ed : liveEditors())
+        ed->refreshTheme(oldPal);
+}
+
+void SerumFinderAudioProcessorEditor::refreshTheme(const sf::Palette& oldPal)
+{
+    lookAndFeel.setDark(gPal.dark);
+    applyThemeColours(oldPal);
     sendLookAndFeelChange();
     resultsListBox.updateContent();
     librariesListBox.updateContent();
@@ -648,10 +682,18 @@ void SerumFinderAudioProcessorEditor::repaintAll(juce::Component& c)
         repaintAll(*child);
 }
 
-void SerumFinderAudioProcessorEditor::applyThemeColours()
+void SerumFinderAudioProcessorEditor::applyThemeColours(const sf::Palette& oldPal)
 {
+    // Keep the meaning of status colours (online / error / warning) across a theme switch
     for (auto* l : { &statusLabel, &volumeLabel, &topKLabel, &queryInfoLabel, &indexStatsLabel })
-        l->setColour(juce::Label::textColourId, kTextMuted);
+    {
+        const auto cur = l->findColour(juce::Label::textColourId);
+        juce::Colour next = kTextMuted;
+        if (cur == oldPal.success)      next = gPal.success;
+        else if (cur == oldPal.danger)  next = gPal.danger;
+        else if (cur == oldPal.warning) next = gPal.warning;
+        l->setColour(juce::Label::textColourId, next);
+    }
     for (auto* l : { &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
         l->setColour(juce::Label::textColourId, kTextMain);
 }
@@ -885,12 +927,18 @@ void SerumFinderAudioProcessorEditor::paintListBoxItem(int, juce::Graphics&, int
 juce::Component* SerumFinderAudioProcessorEditor::refreshComponentForRow(
     int rowNumber, bool isRowSelected, juce::Component* existingComponentToUpdate)
 {
+    if (rowNumber < 0 || rowNumber >= matches.size())
+    {
+        delete existingComponentToUpdate;  // ListBox contract: no component for rows past the end
+        return nullptr;
+    }
     auto* rowComp = dynamic_cast<ResultRowComponent*>(existingComponentToUpdate);
     if (rowComp == nullptr)
+    {
+        delete existingComponentToUpdate;
         rowComp = new ResultRowComponent(*this);
-
-    if (rowNumber >= 0 && rowNumber < matches.size())
-        rowComp->update(rowNumber, matches.getReference(rowNumber), isRowSelected);
+    }
+    rowComp->update(rowNumber, matches.getReference(rowNumber), isRowSelected);
     return rowComp;
 }
 
@@ -950,9 +998,9 @@ void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)
         return;
     auto path = matches.getReference(row).presetPath;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, path] {
+    juce::Thread::launch([safeThis, client = backend, path] {
         if (safeThis != nullptr)
-            safeThis->backend.revealFile(path);
+            client->revealFile(path);
     });
 }
 
@@ -970,8 +1018,10 @@ void SerumFinderAudioProcessorEditor::dragMatchAtRow(int row)
 
     isDraggingOut = true;
     queryInfoLabel.setText("Dragging preset into Serum: " + name, juce::dontSendNotification);
-    performExternalDragDropOfFiles({ path }, false, this, [this] {
-        isDraggingOut = false;
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    performExternalDragDropOfFiles({ path }, false, this, [safeThis] {
+        if (safeThis != nullptr)
+            safeThis->isDraggingOut = false;
     });
 }
 
@@ -993,15 +1043,15 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 
 void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfDown)
 {
+    if (healthBusy->exchange(true))
+        return;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, autoStartIfDown] {
-        if (safeThis == nullptr)
-            return;
-
+    juce::Thread::launch([safeThis, client = backend, busy = healthBusy, autoStartIfDown] {
         juce::var health;
-        bool ok = safeThis->backend.checkHealth(health);
+        bool ok = client->checkHealth(health);
         if (!ok && autoStartIfDown)
-            ok = safeThis->backend.ensureBackendStarted() && safeThis->backend.checkHealth(health);
+            ok = client->ensureBackendStarted() && client->checkHealth(health);
+        busy->store(false);
 
         juce::MessageManager::callAsync([safeThis, ok, health] {
             if (safeThis == nullptr)
@@ -1131,18 +1181,18 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     const juce::String synthFilter = (filterId == 2) ? "serum1" : (filterId == 3 ? "serum2" : "all");
     const bool excludeArps = excludeArpsToggle.getToggleState();
 
-    queryInfoLabel.setText("Analyzing dry timbre & searching: " + file.getFileName() + "...", juce::dontSendNotification);
+    queryInfoLabel.setText("Analyzing timbre & searching: " + file.getFileName() + "...", juce::dontSendNotification);
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, file, topK, synthFilter, excludeArps] {
+    juce::Thread::launch([safeThis, client = backend, file, topK, synthFilter, excludeArps] {
         if (safeThis == nullptr)
             return;
 
-        safeThis->backend.ensureBackendStarted();
+        client->ensureBackendStarted();
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
         juce::String err;
-        bool ok = safeThis->backend.searchAudioFile(file, topK, synthFilter, excludeArps, results, indexedTotal, err);
+        bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, results, indexedTotal, err);
 
         juce::MessageManager::callAsync([safeThis, ok, results, indexedTotal, err, file] {
             if (safeThis == nullptr)
@@ -1365,11 +1415,11 @@ void SerumFinderAudioProcessorEditor::removeLibraryAtRow(int row)
 void SerumFinderAudioProcessorEditor::loadConfigAsync()
 {
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis] {
+    juce::Thread::launch([safeThis, client = backend] {
         if (safeThis == nullptr)
             return;
         juce::var cfg;
-        if (!safeThis->backend.getConfig(cfg))
+        if (!client->getConfig(cfg))
             return;
 
         juce::MessageManager::callAsync([safeThis, cfg] {
@@ -1413,11 +1463,11 @@ void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
 {
     populateLocalDefaults();
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis] {
+    juce::Thread::launch([safeThis, client = backend] {
         if (safeThis == nullptr)
             return;
         juce::var detected;
-        if (!safeThis->backend.detectPaths(detected))
+        if (!client->detectPaths(detected))
             return;
 
         juce::MessageManager::callAsync([safeThis, detected] {
@@ -1471,12 +1521,12 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
 
     juce::var payload(root);
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, payload] {
+    juce::Thread::launch([safeThis, client = backend, payload] {
         if (safeThis == nullptr)
             return;
-        safeThis->backend.ensureBackendStarted();
+        client->ensureBackendStarted();
         juce::String err;
-        bool ok = safeThis->backend.saveConfig(payload, err);
+        bool ok = client->saveConfig(payload, err);
         juce::MessageManager::callAsync([safeThis, ok, err] {
             if (safeThis == nullptr)
                 return;
@@ -1509,16 +1559,22 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
 
     isIndexing = true;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, payload] {
+    juce::Thread::launch([safeThis, client = backend, payload] {
         if (safeThis == nullptr)
             return;
-        safeThis->backend.ensureBackendStarted();
+        client->ensureBackendStarted();
         juce::String err;
-        safeThis->backend.saveConfig(payload, err);
-        safeThis->backend.startIndexing(false, err);
-        juce::MessageManager::callAsync([safeThis] {
-            if (safeThis != nullptr)
-                safeThis->pollIndexStatusAsync();
+        const bool ok = client->saveConfig(payload, err) && client->startIndexing(false, err);
+        juce::MessageManager::callAsync([safeThis, ok, err] {
+            if (safeThis == nullptr)
+                return;
+            if (!ok)
+            {
+                safeThis->isIndexing = false;
+                safeThis->indexStatsLabel.setText("Could not start indexing: " + err, juce::dontSendNotification);
+                return;
+            }
+            safeThis->pollIndexStatusAsync();
         });
     });
 }
@@ -1526,22 +1582,24 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
 void SerumFinderAudioProcessorEditor::stopIndexingAsync()
 {
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis] {
+    juce::Thread::launch([safeThis, client = backend] {
         if (safeThis == nullptr)
             return;
         juce::String err;
-        safeThis->backend.stopIndexing(err);
+        client->stopIndexing(err);
     });
 }
 
 void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
 {
+    if (pollBusy->exchange(true))
+        return;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis] {
-        if (safeThis == nullptr)
-            return;
+    juce::Thread::launch([safeThis, client = backend, busy = pollBusy] {
         juce::var status;
-        if (!safeThis->backend.getIndexStatus(status))
+        const bool ok = client->getIndexStatus(status);
+        busy->store(false);
+        if (!ok)
             return;
 
         juce::MessageManager::callAsync([safeThis, status] {

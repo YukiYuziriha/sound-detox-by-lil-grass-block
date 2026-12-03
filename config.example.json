@@ -12,7 +12,8 @@
   "max_query_duration_sec": 20.0,
   "default_top_k": 7,
   "render_timeout_sec": 20,
-  "batch_size_per_worker": 25,
+  "batch_size_per_worker": 10,
+  "render_workers": 0,
   "clap_model": "laion/clap-htsat-unfused",
   "backend_host": "127.0.0.1",
   "backend_port": 8765

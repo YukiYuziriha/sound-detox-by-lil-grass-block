@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +13,28 @@ import numpy as np
 from src.renderer import BatchHostSession
 
 
+def _exit_when_parent_dies() -> None:
+    """The indexer keeps our stdin open; EOF means it is gone, so stop rendering at once.
+
+    Without this, killing the indexer (installer Pause / Close) leaves up to 8 orphaned
+    Serum hosts rendering in the background.
+    """
+    if os.environ.get("SERUM_FINDER_PARENT_PIPE") != "1" or sys.stdin is None:
+        return
+
+    def _watch() -> None:
+        try:
+            while sys.stdin.buffer.read(4096):
+                pass
+        except Exception:
+            pass
+        os._exit(3)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def main() -> int:
+    _exit_when_parent_dies()
     if len(sys.argv) < 2:
         print(json.dumps({"fatal": "Missing job manifest path"}), flush=True)
         return 2

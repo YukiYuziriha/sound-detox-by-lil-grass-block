@@ -19,6 +19,14 @@ _ARP_PATTERN = re.compile(
 )
 
 
+class SilentQueryError(ValueError):
+    """The query audio contains no signal to match."""
+
+
+class IndexBusyError(RuntimeError):
+    """Index files on disk are mid-update and do not belong together yet."""
+
+
 def is_arp_preset(item: dict[str, Any]) -> bool:
     """Return True if a preset appears to be an arpeggiator/sequencer patch."""
     if item.get("is_arp"):
@@ -107,10 +115,30 @@ class PresetSearchEngine:
         s2 = sum(1 for m in self._presets if m.get("synth") == "serum2")
         return {"total": len(self._presets), "serum1": s1, "serum2": s2}
 
+    def _index_consistent(self) -> bool:
+        """True when fingerprints / clap / metadata loaded from disk belong to the same export."""
+        if self._fingerprints is None or self._clap is None:
+            return False
+        n = len(self._presets)
+        a2p = self._anchor_to_preset
+        return (
+            self._clap.shape[0] == n
+            and a2p.size == self._fingerprints.shape[0]
+            and (a2p.size == 0 or (int(a2p.min()) >= 0 and int(a2p.max()) < n))
+        )
+
     def score_all(self, query_audio: Path) -> np.ndarray:
         """Blended similarity (roughly 0..1) of the query against every indexed preset."""
+        if not self._index_consistent():
+            # Loaded while the indexer was replacing the three index files: load again.
+            self._loaded_mtime = 0.0
+            self.reload_if_needed()
+            if not self._index_consistent():
+                raise IndexBusyError("The preset index is being updated. Try again in a moment.")
         assert self._fingerprints is not None and self._clap is not None
         y = F.load_mono(query_audio)
+        if y.size == 0 or not np.isfinite(y).all() or float(np.max(np.abs(y))) < 1e-5:
+            raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
         q = F.query_fingerprints(y)  # [n_shifts, D]
         anchor_scores = (self._fingerprints @ q.T).max(axis=1)
         fp_scores = np.full(len(self._presets), -1.0, dtype=np.float32)

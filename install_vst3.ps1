@@ -58,11 +58,15 @@ try {
 }
 catch [System.UnauthorizedAccessException] {
     Write-Host "Administrator permission required to write to '$TargetDir'. Requesting elevation..."
-    $cmds = @("New-Item -ItemType Directory -Force -Path '$TargetDir' | Out-Null")
+    # Single-quoted PowerShell literals: double any apostrophe inside a path
+    function Quote-Ps([string]$s) { "'" + $s.Replace("'", "''") + "'" }
+    $cmds = @("New-Item -ItemType Directory -Force -Path $(Quote-Ps $TargetDir) | Out-Null")
     foreach ($b in $Bundles) {
         $dst = Join-Path $TargetDir (Split-Path -Leaf $b)
-        $cmds += "if (Test-Path '$dst') { Remove-Item -Recurse -Force '$dst' }; Copy-Item -Recurse -Force '$b' '$dst'"
+        $cmds += "if (Test-Path $(Quote-Ps $dst)) { Remove-Item -Recurse -Force $(Quote-Ps $dst) }; Copy-Item -Recurse -Force $(Quote-Ps $b) $(Quote-Ps $dst)"
     }
+    $oldFx = Join-Path $TargetDir "Serum Finder FX.vst3"
+    $cmds += "if (Test-Path $(Quote-Ps $oldFx)) { Remove-Item -Recurse -Force $(Quote-Ps $oldFx) }"
     $joined = $cmds -join "; "
     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $joined
 }

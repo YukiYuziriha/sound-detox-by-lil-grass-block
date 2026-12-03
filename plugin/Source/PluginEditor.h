@@ -1,6 +1,8 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <atomic>
+#include <memory>
 #include "BackendClient.h"
 #include "PluginProcessor.h"
 #include "SFTheme.h"
@@ -118,7 +120,8 @@ private:
 
     void timerCallback() override;
     void setDarkTheme(bool dark);
-    void applyThemeColours();
+    void refreshTheme(const sf::Palette& oldPal);
+    void applyThemeColours(const sf::Palette& oldPal);
     static void repaintAll(juce::Component& c);
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
@@ -145,7 +148,12 @@ private:
     void browseForFolder(juce::TextEditor& target, const juce::String& title);
 
     SerumFinderAudioProcessor& audioProcessor;
-    BackendClient backend;
+    // Shared with background HTTP threads, so a request still running when the editor
+    // closes keeps the client alive instead of touching a destroyed member.
+    std::shared_ptr<BackendClient> backend { std::make_shared<BackendClient>() };
+    // One health check / status poll in flight at a time (the timer would otherwise pile them up)
+    std::shared_ptr<std::atomic<bool>> healthBusy { std::make_shared<std::atomic<bool>>(false) };
+    std::shared_ptr<std::atomic<bool>> pollBusy { std::make_shared<std::atomic<bool>>(false) };
     sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
     sf::ThemeToggle themeToggle;
 
