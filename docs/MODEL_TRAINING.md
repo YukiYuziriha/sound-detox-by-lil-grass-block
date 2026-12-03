@@ -113,7 +113,7 @@ Command run:
 | **Option B (Larger)** | ~3,999 real + 6,000 `mutated_s1` + 2,000 `mutated_s2` + 4,000 `random_s1` (~15,999) | 12 | ~192,000 | **~8.0 hours** | **~11.7 GB** |
 
 ### Full Render Run (Option A — Approved & Launched)
-- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Progress at pipeline smoke-test time: `4` shards (`400 / 9,999` presets, `3,988` views, `227.5 MB`, `0` failures, `28.3 presets/min`).
+- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Live progress: `16` shards (`1,600 / 9,999` presets, `15,968` views, `6` failed/silent, `36.0 presets/min`).
 - **Command:** `.venv\Scripts\python.exe -m train.render_dataset --out data/train/dataset --mutated-s1 3000 --mutated-s2 1000 --random-s1 2000 --views 10 --workers 8 --shard-size 100 --seed 42`
 
 ---
