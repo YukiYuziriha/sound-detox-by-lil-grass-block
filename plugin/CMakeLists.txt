@@ -92,3 +92,12 @@ add_custom_command(TARGET SerumFinderSetup POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/../SerumFinderSetup.exe"
     COMMENT "Copying SerumFinderSetup.exe to project root"
 )
+
+# The installer falls back to "Serum Finder.vst3" next to itself when plugin/build is absent
+# (fresh clone), so keep a copy of the built bundle in the project root as well.
+add_custom_command(TARGET SerumFinder_VST3 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Serum Finder.vst3"
+    COMMENT "Copying Serum Finder.vst3 to project root"
+)
