@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "SFLogo.h"
 
 namespace
 {
@@ -285,21 +286,9 @@ namespace
 {
 const juce::String kRepoUrl { "https://github.com/eternalyouthy/serum-finder" };
 const juce::String kPorterUrl { "https://github.com/eternalyouthy" };
-
-void drawLogo(juce::Graphics& g, juce::Rectangle<float> logo)
-{
-    g.setColour(gPal.accent);
-    g.fillRoundedRectangle(logo, logo.getWidth() * 0.27f);
-    g.setColour(gPal.accentText);
-    const float s = logo.getWidth() / 26.0f;
-    const float hs[] = { 5.0f, 12.0f, 8.0f, 15.0f, 6.0f };
-    for (int i = 0; i < 5; ++i)
-        g.fillRoundedRectangle(logo.getX() + (5.0f + i * 3.8f) * s, logo.getCentreY() - hs[i] * s * 0.5f,
-                               2.0f * s, hs[i] * s, 1.0f * s);
-}
 } // namespace
 
-// Logo + "Serum Finder" in the header; clicking it opens the About panel.
+// Compact logo (icon + SERUM FINDER) in the header; clicking it opens the About panel.
 class SerumFinderAudioProcessorEditor::BrandButton : public juce::Button
 {
 public:
@@ -317,11 +306,15 @@ public:
             g.setColour(gPal.surfaceAlt.withAlpha(down ? 1.0f : 0.8f));
             g.fillRoundedRectangle(b, 7.0f);
         }
-        drawLogo(g, { b.getX() + 2.0f, b.getCentreY() - 13.0f, 26.0f, 26.0f });
-        g.setColour(gPal.text);
-        g.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
-        g.drawText("Serum Finder", b.withTrimmedLeft(38.0f).toNearestInt(), juce::Justification::centredLeft);
+        logo->drawInline(g, b.reduced(kPad).withSizeKeepingCentre(b.getWidth() - kPad * 2.0f, kLogoH), gPal.dark);
     }
+
+    // Width that fits the logo at the header's height (used by the editor's resized()).
+    int preferredWidth() const { return (int) std::ceil(logo->inlineWidthForHeight(kLogoH) + kPad * 2.0f + 4.0f); }
+
+private:
+    static constexpr float kLogoH = 28.0f, kPad = 3.0f;
+    juce::SharedResourcePointer<sf::Logo> logo;
 };
 
 // Modal-style card drawn over the whole editor: version, credits, GitHub link.
@@ -364,7 +357,7 @@ public:
 
         auto r = card.reduced(24.0f);
         auto top = r.removeFromTop(44.0f);
-        drawLogo(g, top.removeFromLeft(44.0f));
+        sf::Logo::drawAppIcon(g, top.removeFromLeft(44.0f));
         top.removeFromLeft(14.0f);
         g.setColour(gPal.text);
         g.setFont(juce::Font(juce::FontOptions(21.0f, juce::Font::bold)));
@@ -770,9 +763,8 @@ void SerumFinderAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds();
     auto header = area.removeFromTop(48).reduced(12, 8);
-    auto brandArea = header.removeFromLeft(158);  // logo + title
     if (brandButton != nullptr)
-        brandButton->setBounds(brandArea);
+        brandButton->setBounds(header.removeFromLeft(brandButton->preferredWidth()));
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds(getLocalBounds());
     themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));

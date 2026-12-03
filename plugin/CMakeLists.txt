@@ -21,7 +21,22 @@ set(SERUM_FINDER_SOURCES
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/SFTheme.h
+    Source/SFLogo.h
 )
+
+# Logo assets shared by the plugin and the installer (see plugin/Resources/make_icons.py).
+# Unbounded is OFL-licensed: plugin/Resources/fonts/OFL.txt
+set(SERUM_FINDER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/Resources/app-icon.png")
+juce_add_binary_data(SerumFinderAssets
+    HEADER_NAME SFBinaryData.h
+    NAMESPACE SFBinaryData
+    SOURCES
+        Resources/logo-mark.svg
+        Resources/app-icon.png
+        Resources/fonts/Unbounded-Medium.ttf
+        Resources/fonts/Unbounded-ExtraBold.ttf
+)
+set_target_properties(SerumFinderAssets PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # 1. Synth / Instrument VST3 (loads in FL Studio Channel Rack alongside Serum / Serum 2)
 juce_add_plugin(SerumFinder
@@ -37,6 +52,8 @@ juce_add_plugin(SerumFinder
     VST3_CATEGORIES Instrument Synth Tools
     FORMATS VST3 Standalone  # Standalone is for UI checks only; the installer ships the VST3
     PRODUCT_NAME "Serum Finder"
+    ICON_BIG "${SERUM_FINDER_ICON}"     # also becomes Plugin.ico + desktop.ini in the .vst3 bundle
+    ICON_SMALL "${SERUM_FINDER_ICON}"
 )
 
 juce_generate_juce_header(SerumFinder)
@@ -51,6 +68,7 @@ target_compile_definitions(SerumFinder PUBLIC
 )
 target_link_libraries(SerumFinder
     PRIVATE
+        SerumFinderAssets
         juce::juce_audio_utils
         juce::juce_audio_formats
         juce::juce_gui_extra
@@ -64,6 +82,8 @@ target_link_libraries(SerumFinder
 juce_add_gui_app(SerumFinderSetup
     COMPANY_NAME "SerumFinder"
     PRODUCT_NAME "SerumFinderSetup"
+    ICON_BIG "${SERUM_FINDER_ICON}"     # exe icon (Explorer, taskbar, title bar)
+    ICON_SMALL "${SERUM_FINDER_ICON}"
 )
 
 juce_generate_juce_header(SerumFinderSetup)
@@ -77,6 +97,7 @@ target_compile_definitions(SerumFinderSetup PUBLIC
 )
 target_link_libraries(SerumFinderSetup
     PRIVATE
+        SerumFinderAssets
         juce::juce_gui_extra
         juce::juce_core
         juce::juce_data_structures

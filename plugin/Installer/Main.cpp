@@ -7,6 +7,7 @@
 
 #include <JuceHeader.h>
 #include "../Source/SFTheme.h"
+#include "../Source/SFLogo.h"
 
 #if JUCE_WINDOWS
  #ifndef WIN32_LEAN_AND_MEAN
@@ -302,9 +303,66 @@ bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outErro
 #endif
 }
 
+juce::StringArray collectPythonExecutables(const juce::File& projectRoot)
+{
+    juce::StringArray paths;
+    auto addIfExists = [&paths](const juce::File& f) {
+        if (f.existsAsFile())
+            paths.addIfNotAlreadyThere(f.getFullPathName(), true);
+    };
+
+    auto venv = projectRoot.getChildFile(".venv");
+    addIfExists(venv.getChildFile("Scripts/python.exe"));
+    addIfExists(venv.getChildFile("Scripts/pythonw.exe"));
+
+    auto cfg = venv.getChildFile("pyvenv.cfg");
+    if (cfg.existsAsFile())
+    {
+        juce::StringArray lines;
+        cfg.readLines(lines);
+        for (const auto& line : lines)
+        {
+            if (line.trimStart().startsWithIgnoreCase("home"))
+            {
+                auto homeDir = juce::File(line.fromFirstOccurrenceOf("=", false, false).trim());
+                if (homeDir.isDirectory())
+                {
+                    addIfExists(homeDir.getChildFile("python.exe"));
+                    addIfExists(homeDir.getChildFile("pythonw.exe"));
+                }
+                break;
+            }
+        }
+    }
+    return paths;
+}
+
+juce::String buildDefenderCfaBatchLine(const juce::File& projectRoot)
+{
+#if JUCE_WINDOWS
+    const auto exes = collectPythonExecutables(projectRoot);
+    if (exes.isEmpty())
+        return {};
+    juce::StringArray quoted;
+    for (const auto& exe : exes)
+    {
+        auto escaped = exe.replace("'", "''");
+        quoted.add("'" + escaped + "'");
+    }
+    return "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+           "$pref = Get-MpPreference -ErrorAction SilentlyContinue; "
+           "if ($pref -and $pref.EnableControlledFolderAccess -gt 0) { "
+           "foreach ($p in @(" + quoted.joinIntoString(",") + ")) { "
+           "Add-MpPreference -ControlledFolderAccessAllowedApplications $p -ErrorAction SilentlyContinue } }\" >nul 2>&1 || ver >nul\r\n";
+#else
+    juce::ignoreUnused(projectRoot);
+    return {};
+#endif
+}
+
 // Removes `names` from targetDir and copies `sources` into it, elevating only when needed.
 bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sources, const juce::StringArray& removeNames,
-                 juce::String& outError)
+                 juce::String& outError, const juce::String& extraElevatedCommands = {})
 {
     if (isDirectoryDirectlyWritable(targetDir))
     {
@@ -320,6 +378,11 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
                 outError = "Failed to copy " + src.getFileName() + " to " + targetDir.getFullPathName();
                 return false;
             }
+        if (extraElevatedCommands.isNotEmpty())
+        {
+            juce::String ignoredErr;
+            runElevatedBatchScript(extraElevatedCommands, ignoredErr);
+        }
         return true;
     }
 
@@ -333,11 +396,14 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
     for (const auto& src : sources)
         bat << "xcopy \"" << src.getFullPathName() << "\" \"" << targetDir.getChildFile(src.getFileName()).getFullPathName()
             << "\\\" /E /I /H /Y >nul || exit /b 1\r\n";
+    if (extraElevatedCommands.isNotEmpty())
+        bat << extraElevatedCommands;
     return runElevatedBatchScript(bat, outError);
 }
 
 bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::String& s1Plugin,
-                    const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage)
+                    const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage,
+                    bool allowDefenderCfa = true)
 {
     if (!env.synthVst3.exists())
     {
@@ -355,7 +421,8 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
 
     juce::StringArray removeNames(kPluginBundleNames);
     removeNames.addArray(kLegacyBundleNames);
-    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err))
+    const juce::String cfaCmd = allowDefenderCfa ? buildDefenderCfaBatchLine(env.projectRoot) : juce::String();
+    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd))
     {
         outMessage = err;
         return false;
@@ -1055,6 +1122,10 @@ public:
         errorLabel.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(errorLabel);
 
+        cfaToggle.setToggleState(true, juce::dontSendNotification);
+        cfaToggle.setTooltip("Prevents Windows Security 'Protected folder access blocked' alerts while Serum indexes presets.");
+        addAndMakeVisible(cfaToggle);
+
         pyBanner.onSetup = [this] { runPythonJob(PythonEnvJob::Mode::Setup); };
         pyBanner.onInstallPython = [this] { runPythonJob(PythonEnvJob::Mode::InstallPython); };
         pyBanner.onRecheck = [this] { runPythonJob(PythonEnvJob::Mode::Check); };
@@ -1074,6 +1145,7 @@ public:
     juce::File vst3Dir() const { return juce::File(vst3Row.getPath()); }
     const juce::Array<PresetFolder>& folders() const { return env.folders; }
     int totalPresets() const { return total; }
+    bool allowDefenderCfa() const { return cfaToggle.getToggleState(); }
 
     void showError(const juce::String& message)
     {
@@ -1133,6 +1205,8 @@ public:
         s2Row.setBounds(r.removeFromTop(34));
         r.removeFromTop(14);
 
+        cfaToggle.setBounds(r.removeFromBottom(24));
+        r.removeFromBottom(6);
         destTitle = r.removeFromBottom(34);
         vst3Row.setBounds(destTitle);
         destTitle = r.removeFromBottom(24);
@@ -1257,6 +1331,7 @@ private:
     }
 
     PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
+    juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::ListBox folderList;
     juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
     juce::Label errorLabel;
@@ -1519,13 +1594,169 @@ private:
 } // namespace
 
 // ---------------------------------------------------------------- Shell
+// In-window confirmation card drawn over a dimmed installer (instead of a separate OS-styled
+// AlertWindow): follows the light / dark palette, Esc = the safe button, Enter = the primary one.
+class ConfirmOverlay : public juce::Component
+{
+public:
+    enum class Kind { warning, info, error };
+
+    struct Spec
+    {
+        Kind kind = Kind::warning;
+        juce::String title, message;
+        juce::String primary { "OK" };  // safe / default action
+        juce::String secondary;         // optional, drawn as a danger button on the left of primary
+    };
+
+    ConfirmOverlay()
+    {
+        setWantsKeyboardFocus(true);
+        primaryBtn.getProperties().set(sf::kRole, sf::kPrimary);
+        secondaryBtn.getProperties().set(sf::kRole, sf::kDanger);
+        primaryBtn.onClick = [this] { finish(true); };
+        secondaryBtn.onClick = [this] { finish(false); };
+        addAndMakeVisible(primaryBtn);
+        addChildComponent(secondaryBtn);
+    }
+
+    // `done(true)` for the primary button / Enter / Esc / click outside, `done(false)` for secondary.
+    void show(const Spec& s, std::function<void(bool primaryChosen)> done)
+    {
+        spec = s;
+        onDone = std::move(done);
+        primaryBtn.setButtonText(spec.primary);
+        secondaryBtn.setButtonText(spec.secondary);
+        secondaryBtn.setVisible(spec.secondary.isNotEmpty());
+        setVisible(true);
+        toFront(true);
+        resized();
+        repaint();
+        grabKeyboardFocus();
+    }
+
+    bool isShowing() const { return isVisible(); }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& p = palette();
+        g.fillAll(juce::Colours::black.withAlpha(p.dark ? 0.55f : 0.32f));
+
+        const auto c = card.toFloat();
+        juce::DropShadow(juce::Colours::black.withAlpha(p.dark ? 0.5f : 0.18f), 28, { 0, 10 })
+            .drawForRectangle(g, card);
+        g.setColour(p.surface);
+        g.fillRoundedRectangle(c, 14.0f);
+        g.setColour(p.border);
+        g.drawRoundedRectangle(c.reduced(0.5f), 14.0f, 1.0f);
+
+        // round badge with the kind's glyph
+        const auto tint = spec.kind == Kind::error ? p.danger : spec.kind == Kind::info ? p.success : p.warning;
+        const auto badge = juce::Rectangle<float>(c.getX() + kPad, c.getY() + kPad, kBadge, kBadge);
+        g.setColour(tint.withAlpha(p.dark ? 0.18f : 0.14f));
+        g.fillEllipse(badge);
+        g.setColour(tint);
+        const auto ctr = badge.getCentre();
+        if (spec.kind == Kind::info)
+        {
+            juce::Path tick;
+            tick.startNewSubPath(ctr.x - 6.0f, ctr.y + 0.5f);
+            tick.lineTo(ctr.x - 1.5f, ctr.y + 5.0f);
+            tick.lineTo(ctr.x + 7.0f, ctr.y - 4.5f);
+            g.strokePath(tick, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        else
+        {
+            g.fillRoundedRectangle(ctr.x - 1.5f, ctr.y - 8.0f, 3.0f, 10.5f, 1.5f);
+            g.fillEllipse(ctr.x - 2.0f, ctr.y + 4.5f, 4.0f, 4.0f);
+        }
+
+        g.setColour(p.text);
+        g.setFont(uiFont(17.0f, true));
+        g.drawText(spec.title, titleArea, juce::Justification::centredLeft, true);
+
+        messageLayout().draw(g, messageArea.toFloat());
+    }
+
+    void resized() override
+    {
+        const int w = juce::jmin(460, getWidth() - 48);
+        const int textX = kPad + (int) kBadge + 16;
+        const int textW = w - textX - kPad;
+        const int msgH = (int) std::ceil(messageLayout(textW).getHeight());
+        const int h = kPad + 26 + 8 + msgH + 26 + 36 + kPad;
+
+        card = getLocalBounds().withSizeKeepingCentre(w, h);
+        titleArea = { card.getX() + textX, card.getY() + kPad + (int) (kBadge - 26) / 2, textW, 26 };
+        messageArea = { titleArea.getX(), titleArea.getBottom() + 8, textW, msgH };
+
+        auto row = card.reduced(kPad).removeFromBottom(36);
+        const auto fit = [](juce::TextButton& b) { return juce::jmax(110, b.getBestWidthForHeight(36) + 28); };
+        primaryBtn.setBounds(row.removeFromRight(fit(primaryBtn)));
+        row.removeFromRight(10);
+        if (secondaryBtn.isVisible())
+            secondaryBtn.setBounds(row.removeFromRight(fit(secondaryBtn)));
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (!card.contains(e.getPosition()))
+            finish(true);
+    }
+
+    bool keyPressed(const juce::KeyPress& k) override
+    {
+        if (k == juce::KeyPress::escapeKey || k == juce::KeyPress::returnKey)
+        {
+            finish(true);
+            return true;
+        }
+        return true;  // modal: swallow everything else
+    }
+
+private:
+    static constexpr int kPad = 24;
+    static constexpr float kBadge = 40.0f;
+
+    const sf::Palette& palette() const
+    {
+        static const sf::Palette fallback = sf::makeLightPalette();
+        auto* lf = dynamic_cast<sf::LookAndFeel*>(&getLookAndFeel());
+        return lf != nullptr ? lf->palette() : fallback;
+    }
+
+    juce::TextLayout messageLayout(int width = -1) const
+    {
+        juce::AttributedString s;
+        s.append(spec.message, uiFont(14.0f), palette().muted);
+        s.setLineSpacing(3.0f);
+        juce::TextLayout layout;
+        layout.createLayout(s, (float) (width > 0 ? width : messageArea.getWidth()));
+        return layout;
+    }
+
+    void finish(bool primaryChosen)
+    {
+        if (!isVisible())
+            return;
+        setVisible(false);
+        if (auto cb = std::move(onDone))
+            cb(primaryChosen);
+    }
+
+    Spec spec;
+    std::function<void(bool)> onDone;
+    juce::TextButton primaryBtn, secondaryBtn;
+    juce::Rectangle<int> card, titleArea, messageArea;
+};
+
 class InstallerContentComponent : public juce::Component
 {
 public:
     InstallerContentComponent() : lf(false)  // setup always opens in the light theme
     {
         setLookAndFeel(&lf);
-        setSize(780, 700);
+        setSize(780, 700 + kHeaderH - 64);  // pages keep the height they had under the old 64 px header
 
         themeToggle.onClick = [this] {
             lf.setDark(!lf.isDark());
@@ -1543,6 +1774,7 @@ public:
         addAndMakeVisible(setup);
         addChildComponent(indexPage);
         addChildComponent(done);
+        addChildComponent(dialog);  // after the pages: drawn on top of them
         showStep(0);
     }
 
@@ -1575,55 +1807,43 @@ public:
     {
         const auto& p = lf.palette();
         g.fillAll(p.bg);
-        auto header = getLocalBounds().removeFromTop(64);
+        auto header = getLocalBounds().removeFromTop(kHeaderH);
         g.setColour(p.surface);
         g.fillRect(header);
         g.setColour(p.border);
         g.fillRect(header.removeFromBottom(1));
 
-        // logo: a small waveform glyph
-        auto logo = juce::Rectangle<float>(28.0f, 18.0f, 28.0f, 28.0f);
-        g.setColour(p.accent);
-        g.fillRoundedRectangle(logo, 8.0f);
-        g.setColour(p.accentText);
-        const float hs[] = { 6.0f, 13.0f, 9.0f, 16.0f, 7.0f };
-        for (int i = 0; i < 5; ++i)
-            g.fillRoundedRectangle(logo.getX() + 5.5f + i * 4.0f, logo.getCentreY() - hs[i] * 0.5f, 2.2f, hs[i], 1.1f);
-
-        g.setColour(p.text);
-        g.setFont(uiFont(18.0f, true));
-        g.drawText("Serum Finder", 66, 14, 200, 20, juce::Justification::centredLeft);
-        g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
-        g.drawText("Setup", 66, 33, 200, 18, juce::Justification::centredLeft);
+        // horizontal logo, left; the theme toggle sits on the right
+        logo->drawLockup(g, { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 80.0f, 54.0f }, p.dark);
 
         g.setColour(p.border);
-        g.fillRect(0, 64 + 52, getWidth(), 1);
+        g.fillRect(0, kHeaderH + 52, getWidth(), 1);
     }
 
     void resized() override
     {
         auto r = getLocalBounds();
-        auto header = r.removeFromTop(64);
+        auto header = r.removeFromTop(kHeaderH);
         themeToggle.setBounds(header.removeFromRight(64).withSizeKeepingCentre(34, 34));
         stepper.setBounds(r.removeFromTop(52).reduced(28, 0));
         r.removeFromTop(1);
         for (auto* page : std::initializer_list<juce::Component*> { &setup, &indexPage, &done })
             page->setBounds(r);
+        dialog.setBounds(getLocalBounds());
     }
 
     void requestClose(std::function<void()> closeNow)
     {
+        if (dialog.isShowing())
+            return;
         if (setup.isPreparingPython())
         {
-            auto opts = juce::MessageBoxOptions()
-                            .withIconType(juce::MessageBoxIconType::WarningIcon)
-                            .withTitle("Setup is still installing components")
-                            .withMessage("Closing now stops the Python setup. You can run it again next time.")
-                            .withButton("Keep installing")
-                            .withButton("Close anyway")
-                            .withAssociatedComponent(this);
-            juce::AlertWindow::showAsync(opts, [closeNow](int result) { if (result == 0) closeNow(); });
+            ConfirmOverlay::Spec s;
+            s.title = "Setup is still installing components";
+            s.message = "Closing now stops the Python setup. You can run it again next time.";
+            s.primary = "Keep installing";
+            s.secondary = "Close anyway";
+            dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
             return;
         }
         if (!isIndexing())
@@ -1631,20 +1851,27 @@ public:
             closeNow();
             return;
         }
-        auto opts = juce::MessageBoxOptions()
-                        .withIconType(juce::MessageBoxIconType::WarningIcon)
-                        .withTitle("Indexing isn't finished")
-                        .withMessage("Only " + withThousands(indexedSoFar()) + " of " + withThousands(totalPresets()) +
-                                     " presets are indexed so far. The plugin won't find the others until indexing completes.\n\n"
-                                     "You can resume later by running this setup again.")
-                        .withButton("Keep indexing")
-                        .withButton("Close anyway")
-                        .withAssociatedComponent(this);
-        juce::Component::SafePointer<InstallerContentComponent> safe(this);
-        juce::AlertWindow::showAsync(opts, [safe, closeNow](int result) {
-            if (safe != nullptr && result == 0)  // "Close anyway" is the 2nd button -> 0
-                closeNow();
-        });
+        ConfirmOverlay::Spec s;
+        s.title = "Indexing isn't finished";
+        s.message = "Only " + withThousands(indexedSoFar()) + " of " + withThousands(totalPresets()) +
+                    " presets are indexed so far. The plugin won't find the others until indexing completes.\n\n"
+                    "You can resume later by running this setup again.";
+        s.primary = "Keep indexing";
+        s.secondary = "Close anyway";
+        dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
+    }
+
+    // Design check only (`SerumFinderSetup.exe --preview-dialog [--dark]`): shows the close confirmation.
+    void previewDialog(bool dark)
+    {
+        if (dark != lf.isDark())
+            themeToggle.onClick();
+        ConfirmOverlay::Spec s;
+        s.title = "Setup is still installing components";
+        s.message = "Closing now stops the Python setup. You can run it again next time.";
+        s.primary = "Keep installing";
+        s.secondary = "Close anyway";
+        dialog.show(s, [](bool) {});
     }
 
 private:
@@ -1660,7 +1887,7 @@ private:
     {
         setup.setBusy(true);
         juce::String msg;
-        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg);
+        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg, setup.allowDefenderCfa());
         setup.setBusy(false);
         if (!ok)
         {
@@ -1676,13 +1903,11 @@ private:
     {
         juce::String msg;
         const bool ok = performUninstall(setup.vst3Dir(), msg);
-        auto opts = juce::MessageBoxOptions()
-                        .withIconType(ok ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon)
-                        .withTitle(ok ? "Uninstalled" : "Uninstall failed")
-                        .withMessage(msg + (ok ? "\n\nYour preset index in the project folder was kept." : ""))
-                        .withButton("OK")
-                        .withAssociatedComponent(this);
-        juce::AlertWindow::showAsync(opts, nullptr);
+        ConfirmOverlay::Spec s;
+        s.kind = ok ? ConfirmOverlay::Kind::info : ConfirmOverlay::Kind::error;
+        s.title = ok ? "Uninstalled" : "Uninstall failed";
+        s.message = msg + (ok ? "\n\nYour preset index in the project folder was kept." : "");
+        dialog.show(s, [](bool) {});
     }
 
     void startIndexing()
@@ -1755,11 +1980,14 @@ private:
     }
 
     sf::LookAndFeel lf;
+    static constexpr int kHeaderH = 80;
+    juce::SharedResourcePointer<sf::Logo> logo;
     sf::ThemeToggle themeToggle;
     Stepper stepper;
     SetupPage setup;
     IndexPage indexPage;
     DonePage done;
+    ConfirmOverlay dialog;  // declared last-ish so it is created after the pages and sits above them
     std::unique_ptr<IndexRunner> runner;
     IndexRunner::Progress lastProgress;
     double runStartMs = 0.0;
@@ -1780,6 +2008,7 @@ public:
     }
 
     void preview(int page) { content->previewPage(page); }
+    void previewDialog(bool dark) { content->previewDialog(dark); }
 
     void closeButtonPressed() override
     {
@@ -1818,6 +2047,8 @@ public:
         mainWindow = std::make_unique<InstallerWindow>();
         if (const int i = tokens.indexOf("--preview-page"); i >= 0 && i + 1 < tokens.size())
             mainWindow->preview(tokens[i + 1].getIntValue());
+        if (tokens.contains("--preview-dialog"))
+            mainWindow->previewDialog(tokens.contains("--dark"));
     }
 
     void systemRequestedQuit() override

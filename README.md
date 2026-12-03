@@ -1,50 +1,123 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="plugin/Resources/lockup-dark.png">
+    <img src="plugin/Resources/lockup-light.png" alt="Serum Finder" width="440">
+  </picture>
+</p>
+
 # Serum Finder
 
-Local, offline audio-similarity preset finder for **Xfer Serum 1** (`.fxp`) and **Xfer Serum 2** (`.SerumPreset` + `.fxp`), packaged as a native 64-bit **VST3 instrument** for FL Studio and other DAWs, backed by a local Python FastAPI + CLAP (`laion/clap-htsat-unfused`) service.
+Drop an audio sample, get the **Xfer Serum** presets that sound like it. Works offline with your own
+libraries: **Serum 1** (`.fxp`) and **Serum 2** (`.SerumPreset` and `.fxp`).
 
-## How Matching Works
+It ships as a 64-bit **VST3 instrument** for FL Studio and other DAWs, plus a Windows setup app. The
+matching runs in a local Python service (FastAPI) that the plugin starts on its own.
 
-Every preset is rendered (with its own FX, exactly as it ships) at 10 notes, C1..F#5 every 6 semitones, reloading the patch before each note. Each render becomes a fingerprint: a semitone-spaced constant-Q spectrogram of the first 0.6 s after the onset. A dropped sample is fingerprinted the same way and compared against every render, transposed by up to +-4 semitones, so it matches whatever note it was played on. That score is blended with CLAP similarity (`0.3` weight) of the preset preview, which helps rank near-identical patches.
+## How matching works
 
-Matching accuracy (preset bounced on a random non-anchor note, random length 0.5-1.6 s and velocity, MP3), searched against a 4,000-preset library: **78% correct preset at #1, 97% in the Top-7**; for bass presets played low (A0..D#2) 60% / 80%, the rest of the Top-7 being near-identical basses. Against a 200-preset library the same test gives 94% at #1 (fingerprint alone 91%, CLAP alone 72%).
+1. **Indexing.** Every preset is rendered through your own Serum, with its FX as shipped, at 10 notes
+   (C1..F#5, every 6 semitones). The patch is reloaded before each note. Each render becomes a
+   fingerprint: a semitone-spaced constant-Q spectrogram of the first 0.6 s after the onset. A C4
+   preview is also rendered and embedded with CLAP (`laion/clap-htsat-unfused`).
+2. **Search.** The dropped sample gets the same fingerprint and is compared against every render,
+   transposed by up to ±4 semitones, so it matches whatever note it was played on. That score is
+   blended with CLAP similarity (weight `0.3`). A search takes about 0.2 s.
+3. **Duplicates.** Identical presets (same file, same Serum 1 chunk or Serum 2 parameter tree, or
+   near-identical fingerprints) are collapsed into one result, shown as "also in: ...".
 
-Changing the fingerprint bumps `FEATURE_VERSION` in `src/features.py`; the indexer then re-renders the library automatically.
+Changing the fingerprint bumps `FEATURE_VERSION` in `src/features.py`; the indexer then re-renders
+the library automatically.
 
-## Install
+### Accuracy
 
-Run **`SerumFinderSetup.exe`** from the project root. It walks through three steps:
+Benchmark: 200 random non-arp presets, each bounced on a note that is not one of the render notes,
+0.5–1.8 s long, velocity 70–127, encoded to MP3, then searched (`eval-matching` skill, seed 1234).
 
-1. **Setup** - checks Python: if the environment or its packages are missing it installs them
-   (and can install Python 3.12 per-user via `winget`, or link to python.org). Detects Serum 1 /
-   Serum 2 and the preset folders; folders can be added or removed here (each shows how many
-   Serum 1 `.fxp` and Serum 2 `.SerumPreset` files it holds; the synth is chosen per file).
-2. **Install & index** - copies `Serum Finder.vst3` (one UAC prompt for `Program Files`), then
-   renders and fingerprints every preset locally through your Serum: about 1 h per 4,000 presets
-   on 16 threads. Pause / resume anytime; closing early asks first, because the plugin only finds
-   indexed presets. Later runs index only new presets.
-3. **Done** - FL Studio: `Options -> Manage plugins -> Find installed plugins`, then add
+| Searched against | #1 | Top 5 | Top 7 |
+| --- | --- | --- | --- |
+| Full library (3,760 presets) | 75.5% | 88.0% | 90.5% |
+| 200-preset library | 92.5% | 98.0% | 98.5% |
+| Bass presets played low (A0..D#2), full library | 56.5% | 74.0% | 77.5% |
+
+Many misses are near-identical presets in other packs. Progress and the improvement plan are logged
+in [docs/ALGO_PROGRESS.md](docs/ALGO_PROGRESS.md).
+
+## Install (Windows)
+
+Run **`SerumFinderSetup.exe`** from the project root. It has three steps:
+
+1. **Setup.** Checks Python and installs the environment and packages if they are missing (it can
+   also install Python 3.12 per user via `winget`, or link to python.org). Finds Serum 1, Serum 2
+   and your preset folders; you can add or remove folders. Each folder shows how many Serum 1 and
+   Serum 2 presets it holds. An optional checkbox allows the Python renderer through Windows
+   Defender Controlled Folder Access, so indexing does not trigger "blocked" alerts.
+2. **Install & index.** Copies `Serum Finder.vst3` to the VST3 folder (one UAC prompt for
+   `Program Files`), then renders and fingerprints every preset through your Serum: about 1 hour
+   per 4,000 presets on 16 threads. You can pause and resume. Later runs index only new presets.
+3. **Done.** In FL Studio: `Options -> Manage plugins -> Find installed plugins`, then add
    **Serum Finder** to the Channel Rack.
 
-Both apps have dark and light themes (sun / moon button): setup opens light, the plugin opens dark and remembers your choice.
+## The plugin
 
-## The Plugin
+Load **Serum Finder** in the Channel Rack next to Serum or Serum 2.
 
-Load **Serum Finder** in the FL Studio Channel Rack next to Serum / Serum 2. Drop any sample (`<= 20s`), get the Top-7 matching presets, audition previews through the channel, or drag a match (`:: Drag`) straight into Serum. Searching only fingerprints the dropped sample (~0.2 s).
+- **Search:** drop a sample (up to 20 s) or browse for one, then get the top matches (Top-K 1–20,
+  7 by default). Filter by synth (Serum 1 / Serum 2) and hide arp presets. Audition previews through
+  the channel, or drag a match (`:: Drag`) straight into Serum.
+- **Libraries & Indexer:** add, create or remove preset folders and run the indexer from inside the
+  DAW.
+- Dark and light themes (moon / sun button). The plugin opens dark and remembers your choice; setup
+  opens light. Click the logo for the About panel.
 
-## Build from Source
+## Build from source
+
+Needs Visual Studio 2026 (C++ workload) and CMake; JUCE is fetched on the first configure.
 
 ```powershell
 cmake -S plugin -B plugin/build -G "Visual Studio 18 2026" -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps"
+```
+
+```powershell
 cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup --parallel
 ```
 
-## CLI Usage (Optional)
+The build copies `SerumFinderSetup.exe` and `Serum Finder.vst3` into the project root. Logo PNG/ICO
+files are generated from the mark geometry by `plugin/Resources/make_icons.py` (needs Pillow).
 
-- Batch index Serum 1 & Serum 2 libraries (resumable, crash-isolated, parallel; search works while it runs):
-  ```powershell
-  .\.venv\Scripts\python.exe index_library.py
-  ```
-- Start local backend manually (the plugin also auto-starts it via `%APPDATA%\SerumFinder\backend.json`):
-  ```powershell
-  .\.venv\Scripts\python.exe server.py
-  ```
+## Command line (optional)
+
+Index the libraries from `config.json` (resumable, crash-isolated, parallel; search works while it
+runs):
+
+```powershell
+.\.venv\Scripts\python.exe index_library.py
+```
+
+Start the backend by hand (the plugin normally starts it via `%APPDATA%\SerumFinder\backend.json`):
+
+```powershell
+.\.venv\Scripts\python.exe server.py
+```
+
+It listens on `127.0.0.1:8765`. `config.example.json` lists the settings.
+
+## Project layout
+
+| Path | What it is |
+| --- | --- |
+| `src/` | Rendering (`renderer.py`, `render_worker.py`), fingerprints (`features.py`), CLAP (`embedder.py`), indexing, search and duplicate detection |
+| `server.py` | Local FastAPI backend used by the plugin |
+| `index_library.py` | Command-line indexer |
+| `plugin/Source/` | JUCE VST3 plugin |
+| `plugin/Installer/` | `SerumFinderSetup.exe` |
+| `plugin/Resources/` | Logo, app icon and fonts |
+| `data/` | Index, previews and benchmark output (not in git) |
+
+## License
+
+Serum Finder is licensed under the [GNU AGPL v3](LICENSE). The Unbounded typeface used in the logo
+is © The Unbounded Project Authors, licensed under the
+[SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt).
+
+Serum is a product of Xfer Records; Serum Finder is not affiliated with it and needs your own
+licensed copy.

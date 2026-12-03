@@ -58,6 +58,20 @@ inline Palette makeLightPalette()
     return p;
 }
 
+// Logo colours (plugin/Resources/*.svg). The icon plate stays dark in both themes;
+// only the lockup text follows the theme.
+namespace brand
+{
+const juce::Colour plate { 0xff0e0f13 };      // icon square, dark background
+const juce::Colour paper { 0xfff4f4f0 };      // light background
+const juce::Colour lime { 0xffc6f432 };       // ring + handle
+const juce::Colour wave { 0xfff4f4f0 };       // waveform inside the ring
+const juce::Colour titleOnLight { 0xff0e0f13 };
+const juce::Colour titleOnDark { 0xfff4f4f0 };
+const juce::Colour subtitleOnLight { 0xff4a4d57 };
+const juce::Colour subtitleOnDark { 0xffa0a3ad };
+} // namespace brand
+
 inline juce::File uiSettingsFile()
 {
     return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
