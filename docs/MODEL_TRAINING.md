@@ -7,7 +7,7 @@
 ## Stage Checklist
 
 - [done] **Stage 0: Baseline and plan** — Verify GPU/CUDA training environment, establish pack-level zero-leakage split (`train`/`val`/`test`), and record full baseline breakdown (`subset200`, `full`, `bass-low`, `seed=1234` & `seed=5678`).
-- [in_progress] **Stage 1: Dataset generation** — Build resumable crash-isolated `train/render_dataset.py` (real + factory + train-only mutated S1/S2 + random S1 patches), run dry-run benchmark, and confirm time/disk estimate with the user before full rendering.
+- [done] **Stage 1: Dataset generation** — Built resumable crash-isolated `train/render_dataset.py` (real + factory + train-only mutated S1/S2 + random S1 patches), ran dry-run benchmark, and completed the full Option A render (`99` shards, `9,897` presets, `98,877` views, `5.74 GB`).
 - [in_progress] **Stage 2: Input features and augmentation** — Log-CQT / log-mel + optional pitch channel + on-the-fly augmentations (gain, MP3, EQ tilt, reverb/delay, time/onset jitter, noise, truncation, drum-loop mixing).
 - [in_progress] **Stage 3: Model and training** — Small CNN + GeM/attention pooling (<5M params, <10 ms CPU) with supervised contrastive / NT-Xent loss + hard-negative mining; ablations on CQT vs mel, embedding size, random patches, views/preset, and 10/6/4/2 anchor counts.
 - [pending] **Stage 4: Evaluation against the current system** — Benchmark model alone and blended with fingerprint + CLAP across in-distribution, held-out, bass-low, and fewer-anchor variants; check <0.5 s latency.
@@ -112,8 +112,8 @@ Command run:
 | **Option A (Recommended)** | ~3,999 real + 3,000 `mutated_s1` + 1,000 `mutated_s2` + 2,000 `random_s1` (~9,999) | 10 | ~100,000 | **~4.1–4.5 hours** | **~6.1 GB** |
 | **Option B (Larger)** | ~3,999 real + 6,000 `mutated_s1` + 2,000 `mutated_s2` + 4,000 `random_s1` (~15,999) | 12 | ~192,000 | **~8.0 hours** | **~11.7 GB** |
 
-### Full Render Run (Option A — Approved & Launched)
-- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Live progress: `90` shards (`9,000 / 9,999` presets, `89,907` views, `61` failed/silent, `41.6 presets/min`). All `3,993` `real` presets are complete; finishing the final `~999` synthetic patches.
+### Full Render Run (Option A — Completed)
+- **Status:** Completed cleanly in `14,414.7s` (`4.00 h`): **99 shards, `9,897 / 9,999` presets (`98,877` views), `5.74 GB`** (`data/train/dataset\shard_*`). Breakdown: `real=3,993` (`6` failed/silent, `39,892` views), `mutated_s1=2,997` (`3` failed, `29,968` views), `mutated_s2=982` (`18` failed, `9,767` views), `random_s1=1,925` (`75` failed, `19,250` views).
 - **Command:** `.venv\Scripts\python.exe -m train.render_dataset --out data/train/dataset --mutated-s1 3000 --mutated-s2 1000 --random-s1 2000 --views 10 --workers 8 --shard-size 100 --seed 42`
 
 ---
@@ -192,9 +192,21 @@ Command run:
 | **4** | — | 92.5% / 96.5% / 97.0% *(m 83.4%)* | **93.5% / 99.0% / 99.5%** *(m 86.0%)* | 90.8% / 98.0% / 99.0% *(m 83.7%)* | 95.0% / 98.0% / 98.0% *(m 86.0%)* |
 | **2** | — | 87.4% / 95.0% / 95.0% *(m 68.3%)* | 91.0% / 99.0% / 99.0% *(m 78.5%)* | 86.7% / 94.9% / 96.9% *(m 68.4%)* | 91.0% / 96.0% / 97.0% *(m 76.0%)* |
 
+- **Stage 3 Realistic Eval (`queries-realistic-1234-120`, `n=120`, `pool=3760`, `eval_realistic.json`):**
+  - Overall (10 anchors): Baseline (`v3`) `25.8% / 36.7% / 38.3%` (`med=27`) -> Model only `62.5% / 86.7% / 87.5%` (`med=1`, CPU `18.0 ms`) -> Fixed blend `(1.0, 0.6, 0.8)` **`69.2% / 83.3% / 85.0%`** -> Fixed blend `(1.0, 0.5, 1.0)` **`70.0% / 84.2% / 85.8%`** -> Best blend `(1.0, 0.5, 0.5)` `70.8% / 85.0% / 85.8%` (Held-out `78.6% / 90.5% / 92.9%`).
+  - Overall (6 anchors): Model only `60.0% / 85.0% / 87.5%`, Fixed blend `(1.0, 0.6, 0.8)` `67.5% / 82.5% / 84.2%`.
+  - Per-context breakdown (10 anchors, `T1 / T5 / T7`):
+
+| Context | `n` | Baseline (`v3`) | Model Only (`full_real_only_b32`) | Fixed Blend `(1.0, 0.6, 0.8)` |
+| --- | ---: | --- | --- | --- |
+| `melody` | 30 | 40.0% / 60.0% / 60.0% | 76.7% / 93.3% / 93.3% | **90.0% / 96.7% / 96.7%** |
+| `chord` | 30 | 40.0% / 40.0% / 43.3% | 46.7% / 70.0% / 70.0% | **53.3% / 66.7% / 70.0%** |
+| `drum_mix` | 30 | 13.3% / 20.0% / 20.0% | **66.7% / 90.0% / 93.3%** | 63.3% / 83.3% / 83.3% |
+| `cut_tail` | 30 | 10.0% / 26.7% / 30.0% | 60.0% / 93.3% / 93.3% | **70.0% / 86.7% / 90.0%** |
+
 - **User Real Samples (`eval_real22.json`, `n=22`) highlights:**
   - `3.wav` (`LD - Just Dance`, val): rank `8 -> 1`; `7.wav` (`TSP_S2PH_Lead_hype`, Serum 2 val): rank `25 -> 1`; `20.wav` (`CHRD - Got The Loot`, chords val): rank `15 -> 1`; `2.wav` (`PD - Detuned & Sad `, val): rank `5 -> 4`. Only `17.wav` (`BA - Reese's Pieces`, val) slipped (`11 -> 35`, beaten by `BA - Insanity Reese`).
-  - **Stage 3 preprocessing finding:** Enabling `src/preprocess.py` (`--use-preprocess`) on those 22 mostly-clean samples dropped accuracy (`90.9% -> 81.8%` blend, `86.4% -> 59.1%` model) because `detect_note_segments()` over-split pads/leads into short fragments and `max` aggregation let noisy slices match unrelated presets. Stage 3 segmentation needs stricter multi-note gating and score voting/averaging instead of `max`.
+  - **Stage 3 preprocessing finding:** Enabling `src/preprocess.py` (`--use-preprocess`) on those 22 mostly-clean samples dropped accuracy (`90.9% -> 81.8%` blend, `86.4% -> 59.1%` model) because `detect_note_segments()` over-split pads/leads into short fragments and `max` aggregation let noisy slices match unrelated presets. Also on `drum_mix`, FP+CLAP hurts Model-only (`66.7/90.0/93.3%` -> `63.3/83.3/83.3%`) because FP is sensitive to drums. Stage 3 will gate multi-note segmentation cleanly and consider drum/HPSS handling carefully.
 
 ### Next
-- Wait for `task-181` to finish the last `~999` synthetic presets (`90/100` shards done), then train `full_all_b32` (`real + mutated_s1 + mutated_s2 + random_s1`) to measure the gain from synthetic patches, and build `queries-realistic-1234-120` via `train/build_realistic_eval.py`.
+- Train `full_all_b32` (`sources=all`: `real + mutated_s1 + mutated_s2 + random_s1`) on RTX 2060 (`base_ch=32, emb_dim=192, P=48, K=4, epochs=45`) and run the complete Stage 4 eval suite (`subset200`, `full`, `bass-low` for seeds `1234` & `5678`, `queries-realistic-1234-120`, and `real_samples` 22).

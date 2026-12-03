@@ -134,7 +134,14 @@ def _apply_fx_and_context(
     return y.astype(np.float32)
 
 
+def _suppress_windows_crash_dialogs() -> None:
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+
+
 def _run_worker(synth: str, plugin_path: str, sample_rate: int, seed: int) -> int:
+    _suppress_windows_crash_dialogs()
     try:
         sess = BatchHostSession(synth, Path(plugin_path), sample_rate=sample_rate)
         drum_loops = load_or_build_drum_bank()

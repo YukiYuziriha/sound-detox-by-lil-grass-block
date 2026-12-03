@@ -252,7 +252,7 @@ def evaluate_suite(
             _, inv_idx = np.unique(group_ids[pool], return_inverse=True)
             n_groups = int(inv_idx.max()) + 1
 
-            mod_scores_all, fp_scores_all, clap_scores_all, cw_all, targets, splits_q = [], [], [], [], [], []
+            mod_scores_all, fp_scores_all, clap_scores_all, cw_all, targets, splits_q, contexts_q = [], [], [], [], [], [], []
             lat_ms: list[float] = []
 
             for it, tgt in scored:
@@ -290,6 +290,7 @@ def evaluate_suite(
                 targets.append(pool_pos[tgt])
                 sp_rec = splits_by_path.get(str(Path(it["preset_path"]).resolve()), {})
                 splits_q.append(sp_rec.get("split", "unknown"))
+                contexts_q.append(str(it.get("context_type", "")))
 
             m_mat = np.stack(mod_scores_all)
             f_mat = np.stack(fp_scores_all)
@@ -297,10 +298,13 @@ def evaluate_suite(
             cw_vec = np.asarray(cw_all, dtype=np.float32)[:, None]
             tg = np.asarray(targets, dtype=np.int64)
             sp_arr = np.asarray(splits_q)
+            ctx_arr = np.asarray(contexts_q)
 
             r_mod = _compute_ranks(m_mat, tg, inv_idx, n_groups)
             r_fp = _compute_ranks(f_mat, tg, inv_idx, n_groups)
             r_base = _compute_ranks((f_mat + cw_vec * c_mat) / (1.0 + cw_vec), tg, inv_idx, n_groups)
+            r_fix_060_080 = _compute_ranks(1.0 * m_mat + 0.60 * f_mat + 0.80 * cw_vec * c_mat, tg, inv_idx, n_groups)
+            r_fix_050_100 = _compute_ranks(1.0 * m_mat + 0.50 * f_mat + 1.00 * cw_vec * c_mat, tg, inv_idx, n_groups)
 
             # Sweep blend weights (w_model, w_fp, w_clap_scale)
             best_combo = None
@@ -321,6 +325,8 @@ def evaluate_suite(
             print(f"  Baseline (fp+CLAP) : {_fmt(r_base)}")
             print(f"  FP only            : {_fmt(r_fp)}")
             print(f"  Model only         : {_fmt(r_mod)}")
+            print(f"  Fixed (1, 0.6, 0.8): {_fmt(r_fix_060_080)}")
+            print(f"  Fixed (1, 0.5, 1.0): {_fmt(r_fix_050_100)}")
             print(f"  Best blend {best_combo[1]}: {_fmt(best_r)}")
             ho_mask = np.isin(sp_arr, ["val", "test"])
             in_mask = sp_arr == "train"
@@ -329,17 +335,57 @@ def evaluate_suite(
             print(f"    In-dist (blend)  : {_fmt(best_r[in_mask])}")
             print(f"    Held-out (blend) : {_fmt(best_r[ho_mask])}")
 
-            results_out["suites"][tag] = {
+            by_context: dict[str, dict[str, float]] = {}
+            non_empty_ctx = [c for c in dict.fromkeys(contexts_q) if c]
+            if non_empty_ctx:
+                print("  By context_type:")
+                for c_name in non_empty_ctx:
+                    c_mask = ctx_arr == c_name
+                    print(
+                        f"    [{c_name:10s}] n={int(c_mask.sum()):3d} | "
+                        f"Base {_fmt(r_base[c_mask])} | "
+                        f"Model {_fmt(r_mod[c_mask])} | "
+                        f"Fix(0.6,0.8) {_fmt(r_fix_060_080[c_mask])}"
+                    )
+                    by_context[c_name] = {
+                        "n": int(c_mask.sum()),
+                        "baseline_t1": float(np.mean(r_base[c_mask] == 1)),
+                        "baseline_t5": float(np.mean(r_base[c_mask] <= 5)),
+                        "baseline_t7": float(np.mean(r_base[c_mask] <= 7)),
+                        "model_t1": float(np.mean(r_mod[c_mask] == 1)),
+                        "model_t5": float(np.mean(r_mod[c_mask] <= 5)),
+                        "model_t7": float(np.mean(r_mod[c_mask] <= 7)),
+                        "fixed_060_080_t1": float(np.mean(r_fix_060_080[c_mask] == 1)),
+                        "fixed_060_080_t5": float(np.mean(r_fix_060_080[c_mask] <= 5)),
+                        "fixed_060_080_t7": float(np.mean(r_fix_060_080[c_mask] <= 7)),
+                    }
+
+            suite_rec = {
                 "cpu_query_ms": round(med_lat, 2),
                 "baseline_t1": float(np.mean(r_base == 1)),
+                "baseline_t5": float(np.mean(r_base <= 5)),
+                "baseline_t7": float(np.mean(r_base <= 7)),
                 "model_t1": float(np.mean(r_mod == 1)),
                 "model_t5": float(np.mean(r_mod <= 5)),
                 "model_t7": float(np.mean(r_mod <= 7)),
+                "fixed_blend_060_080": {
+                    "t1": float(np.mean(r_fix_060_080 == 1)),
+                    "t5": float(np.mean(r_fix_060_080 <= 5)),
+                    "t7": float(np.mean(r_fix_060_080 <= 7)),
+                },
+                "fixed_blend_050_100": {
+                    "t1": float(np.mean(r_fix_050_100 == 1)),
+                    "t5": float(np.mean(r_fix_050_100 <= 5)),
+                    "t7": float(np.mean(r_fix_050_100 <= 7)),
+                },
                 "blend_weights": best_combo[1],
                 "blend_t1": float(np.mean(best_r == 1)),
                 "blend_t5": float(np.mean(best_r <= 5)),
                 "blend_t7": float(np.mean(best_r <= 7)),
             }
+            if by_context:
+                suite_rec["by_context"] = by_context
+            results_out["suites"][tag] = suite_rec
 
     return results_out
 
