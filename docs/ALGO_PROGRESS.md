@@ -15,13 +15,12 @@
 
 ## Stage Plan
 
-- [done] **Stage 0 — Baseline:** Set up `docs/ALGO_PROGRESS.md`. Run the benchmark on the 200-preset subset, on the full library and on the bass subset (extend the benchmark with a `--bass-low` mode if it lacks one). Record the numbers.
+- [done] **Stage 0 — Baseline:** Set up `docs/ALGO_PROGRESS.md`. Run the benchmark on the 200-preset subset, on the full library and on the bass subset (`--bass-low`). Record the numbers.
 - [done] **Stage 1 — Collapse duplicate presets (no re-index):** Detect identical presets: same file hash, same Serum 1 FXP chunk, or same Serum 2 parameter tree, ignoring the name. Optionally treat fingerprint similarity > 0.99 at all anchors as a duplicate. Group them in `metadata.json`. In search, return one row per group, showing the other locations as "also in: ..." (extend the API response; keep old fields). Update the plugin row UI to show the extra locations compactly. Measure: count a hit if the true preset or any of its duplicates is returned.
-- [done] **Stage 2 — Parameter tuning with the benchmark:** Sweep, one at a time and then jointly on the best values: `CLAP_WEIGHT` (0–0.6), `MAX_SHIFT` (3–5), `WINDOW_SEC` (0.45–0.8), `N_SEGMENTS`, `DB_RANGE` (40–70), bins per octave (12/24), and how scores are aggregated across anchors (max vs. a soft-max / top-2 mean). Use cached anchor audio so sweeps don't re-render. Ship only clear wins. If the change needs a `FEATURE_VERSION` bump, hold it for the next batched re-index.
-- [pending] **Stage 3 — Re-rank by re-rendering ("Refine"):** After the normal search, estimate the query's pitch (median YIN/pYIN over the sustained part), note length (onset to release) and loudness / velocity. Re-render the top 10–20 candidates with exactly that note, length and a velocity guess, using a crash-isolated render worker kept warm by the backend. Compare query vs. render with the same fingerprint (no shift search needed), maybe also a longer window, and re-order the candidates. Expose it as a backend option plus a plugin button "Refine" or an automatic second pass. Target: a large top-1 gain on near-duplicates and low basses, in <= 5 s. Measure on all three benchmark sets.
-- [pending] **Stage 4 — Velocity and stability robustness (batched re-index):** Render anchors at two or three velocities (for example 80 / 100 / 127), or at least at 100 and 127 (max over them). For unstable presets, render each anchor twice: detect instability by the similarity between the two renders; store both or a mean fingerprint with lower-weighted time detail. Batch these with any Stage 2 changes into one `FEATURE_VERSION` bump. Ask the user before the full re-index, then run it and re-benchmark.
-- [pending] **Stage 5 — Real-world samples:** Build a realistic test set first (2–4 note melodies and chords, reverb/delay, drum loops, cut tails, optional real samples). Then implement query preprocessing: cleanest single-note segment or note-wise voting, chord handling, optional source separation (Demucs, CPU). Measure on the realistic set and on the synthetic set (must not regress).
-- [pending] **Stage 6 — Learned embedding (optional, larger):** Train a small audio encoder with a contrastive loss on log-CQT or log-mel. Compare against the current fingerprint and as a blend. Ship only if it beats the best previous pipeline on all benchmark sets, and plan the re-index with the user.
+- [done — pre-revision] **Search-time parameter tuning (`05348f6`):** Tuned `ANCHOR_SOFTMAX_TAU=0.05` and register-aware `CLAP_WEIGHT` (`0.08..0.30`). Further hand-tuning of `src/features.py` internals and multi-velocity anchor rendering were dropped in favor of Stage 2.
+- [in_progress] **Stage 2 — Learned timbre embedding:** Follow `docs/model-training-prompt.md` and track sub-stages in `docs/MODEL_TRAINING.md` (pack-level held-out split, dataset generation including factory + mutated + random patches, velocity/length/pitch/instability/reverb/noise/drum augmentations, contrastive training, evaluation, and blend tuning).
+- [pending] **Stage 3 — Real-world samples (query preprocessing):** Build a realistic test set first (2–4 note melodies and chords, reverb/delay, drum loops, cut tails, optional real samples). Then implement query preprocessing: cleanest single-note segment or note-wise voting, chord handling, optional source separation (Demucs, CPU). Measure on the realistic set and on the synthetic set (must not regress).
+- [pending — conditional] **Stage 4 — Re-rank by re-rendering ("Refine"), only if needed:** Decide from the numbers after Stages 2–3. If the true preset is still often #2..#7 behind near-duplicates, estimate pitch/length/velocity, re-render top 10–20 candidates via a warm worker, and re-rank in <= 5 s. Otherwise document why skipped.
 
 ---
 
@@ -208,6 +207,17 @@
 | Joint `w=0.6 s=8 db=50` | 90.0% / 96.0% / 98.0% (80.5%) | 80.0% / 91.0% / 92.0% (80.0%) | Slightly hurts `std200` (-0.5 pp T1, -1.5 pp T5) |
 
 ### Decisions & What Is Next
-- **Stage 2 complete.** Search-time tuning (`ANCHOR_SOFTMAX_TAU=0.05` + register-aware `CLAP_WEIGHT` `0.08..0.30`) delivers big gains on both seeds (`+3.5 pp` full T1, `+11.0 pp` bass-low T1 on `seed=1234`; `+2.0 pp` full T1, `+14.0 pp` bass-low T1 on `seed=5678`) with zero re-indexing and `353.1 ms` warm latency.
-- **Feature parameters verdict:** Current `src/features.py` settings (`WINDOW_SEC=0.6`, `DB_RANGE=60.0`, `BINS_PER_OCTAVE=12`, `MAX_SHIFT=4`) are already at the sweet spot; only `N_SEGMENTS=8` is worth re-checking during Stage 4's batched re-index. `FEATURE_VERSION` remains `3`.
-- **Next:** **Stage 3 — Re-rank by re-rendering ("Refine")** (pitch/length/velocity estimation on the query, warm crash-isolated render worker for top 10–20 candidates, exact-pitch re-ranking within `<= 5 s`).
+- **Stage 2 (search-time tuning) complete.** Search-time tuning (`ANCHOR_SOFTMAX_TAU=0.05` + register-aware `CLAP_WEIGHT` `0.08..0.30`) delivers big gains on both seeds (`+3.5 pp` full T1, `+11.0 pp` bass-low T1 on `seed=1234`; `+2.0 pp` full T1, `+14.0 pp` bass-low T1 on `seed=5678`) with zero re-indexing and `353.1 ms` warm latency.
+- **Feature parameters verdict:** Current `src/features.py` settings (`WINDOW_SEC=0.6`, `DB_RANGE=60.0`, `BINS_PER_OCTAVE=12`, `MAX_SHIFT=4`) are already at the sweet spot; hand-tuning further and multi-velocity anchors were dropped under the revised plan in favor of the learned timbre embedding. `FEATURE_VERSION` remains `3`.
+- **Next:** **Stage 2 (Revised Plan) — Learned timbre embedding** (tracked in detail in [`docs/MODEL_TRAINING.md`](file:///C:/Users/rando/Desktop/serum-finder/docs/MODEL_TRAINING.md)).
+
+---
+
+## Stage 2 — Learned Timbre Embedding
+
+### Plan
+- Detailed sub-stages (Model Training Stages 0–6) are tracked in [`docs/MODEL_TRAINING.md`](file:///C:/Users/rando/Desktop/serum-finder/docs/MODEL_TRAINING.md) per `docs/model-training-prompt.md`.
+- Maintain strict pack/author/duplicate zero-leakage splits via [`train/split.py`](file:///C:/Users/rando/Desktop/serum-finder/train/split.py) (`data/train/splits.json`).
+- Generate a multi-source training dataset (`train/render_dataset.py`: real library + factory presets, train-only mutated Serum 1 & Serum 2 patches, and random Serum 1 patches) with pitch C1..C6 (plus A0..B0 bass coverage), velocity 60–127, note length 0.25–2.0 s, and exact repeat pairs for LFO/random-phase instability.
+- Train a compact CPU-fast (<10 ms) encoder on GPU (`.venv-train`, RTX 2060) with augmentations covering reverb/delay tails, MP3, gain, noise, truncation, and drum-loop mixing (preparing for Stage 3).
+- Tune any blend weights (learned embedding + existing fingerprint + CLAP) on the benchmark before shipping.
