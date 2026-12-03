@@ -25,7 +25,8 @@ import numpy as np
 from config import PROJECT_ROOT, AppConfig, load_config
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder
-from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION
+from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
+from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
 
@@ -48,9 +49,15 @@ def _effective_synth(preset_path: Path) -> str:
 class PresetIndexer:
     """Resumable SQLite-backed preset scanner, crash-isolated renderer, and CLAP indexer."""
 
-    def __init__(self, config: AppConfig | None = None, embedder: ClapEmbedder | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        embedder: ClapEmbedder | None = None,
+        timbre: TimbreEmbedder | None = None,
+    ) -> None:
         self.config = config or load_config()
         self.embedder = embedder or ClapEmbedder(model_name=self.config.clap_model)
+        self.timbre = timbre or TimbreEmbedder()
         self.config.cache_dir.mkdir(parents=True, exist_ok=True)
         self.anchor_dir = self.config.cache_dir / "_anchors"
         self.anchor_dir.mkdir(parents=True, exist_ok=True)
@@ -103,6 +110,8 @@ class PresetIndexer:
                 conn.execute("ALTER TABLE presets ADD COLUMN embedding_count INTEGER DEFAULT 1")
             if "fingerprints" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN fingerprints BLOB")
+            if "timbre_embs" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN timbre_embs BLOB")
             if "file_hash" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN file_hash TEXT DEFAULT ''")
             if "content_hash" not in cols:
@@ -113,7 +122,7 @@ class PresetIndexer:
                 # Index built with an older matching algorithm: everything must be re-rendered
                 conn.execute(
                     "UPDATE presets SET status = 'pending', embedding = NULL, fingerprints = NULL, "
-                    "anchor_wavs = '[]', error = '' WHERE status IN ('indexed', 'rendered', 'failed')"
+                    "timbre_embs = NULL, anchor_wavs = '[]', error = '' WHERE status IN ('indexed', 'rendered', 'failed')"
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)", (str(FEATURE_VERSION),)
@@ -260,10 +269,14 @@ class PresetIndexer:
             proc = subprocess.Popen(
                 [sys.executable, "-u", "-m", "src.render_worker", str(manifest_path)],
                 cwd=str(PROJECT_ROOT),
-                # stdin stays open for the worker's lifetime: when this process dies (installer
-                # Pause / Close kills it without its children) the pipe closes and the worker exits
-                stdin=subprocess.PIPE,
-                env={**os.environ, "SERUM_FINDER_PARENT_PIPE": "1"},
+                # On Windows the worker watches SERUM_FINDER_PARENT_PID via WaitForSingleObject
+                # (avoiding synchronous stdin pipe locks); POSIX keeps the stdin-EOF pipe open.
+                stdin=subprocess.DEVNULL if sys.platform == "win32" else subprocess.PIPE,
+                env={
+                    **os.environ,
+                    "SERUM_FINDER_PARENT_PID": str(os.getpid()),
+                    "SERUM_FINDER_PARENT_PIPE": "1",
+                },
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -299,8 +312,8 @@ class PresetIndexer:
                         proc.kill()
                         break
 
-                    per_item_budget = float(self.config.render_timeout_sec) + float(len(ANCHOR_NOTES) * 2)
-                    timeout_sec = 45.0 if not ready else per_item_budget
+                    per_item_budget = float(self.config.render_timeout_sec) + float(len(ANCHOR_NOTES) * 3)
+                    timeout_sec = 60.0 if not ready else per_item_budget
                     # Wait in short slices so a stop request is honoured within ~0.5 s
                     deadline = time.monotonic() + timeout_sec
                     raw_line = None
@@ -416,7 +429,7 @@ class PresetIndexer:
         stop_event: threading.Event | None,
         progress_cb: Callable[[dict[str, Any]], None] | None,
     ) -> None:
-        """Attach rendered fingerprints and a CLAP embedding of the preview to each preset."""
+        """Attach rendered fingerprints, ONNX timbre embeddings, and preview CLAP embeddings."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, preset_name, preview_wav, anchor_wavs FROM presets WHERE status = 'rendered' ORDER BY id ASC"
@@ -429,7 +442,7 @@ class PresetIndexer:
             progress_cb(
                 {
                     **self.get_counts(),
-                    "current_preset": "Loading CLAP model...",
+                    "current_preset": "Loading CLAP + timbre models...",
                     "log": f"Embedding {len(rows)} rendered presets...",
                 }
             )
@@ -439,48 +452,65 @@ class PresetIndexer:
             if stop_event is not None and stop_event.is_set():
                 break
 
-            ready: list[tuple[sqlite3.Row, np.ndarray, Path]] = []
+            ready: list[tuple[sqlite3.Row, np.ndarray, np.ndarray, Path]] = []
             for r in rows[start : start + batch_size]:
                 feat_paths = [Path(p) for p in json.loads(str(r["anchor_wavs"] or "[]"))]
                 preview = Path(str(r["preview_wav"]))
                 fps: np.ndarray | None = None
-                if feat_paths and feat_paths[0].suffix == ".npy" and feat_paths[0].is_file():
+                clips: np.ndarray | None = None
+                if feat_paths and feat_paths[0].suffix == ".npz" and feat_paths[0].is_file():
                     try:
-                        fps = np.load(str(feat_paths[0])).astype(np.float16).reshape(-1, FEATURE_DIM)
+                        with np.load(str(feat_paths[0]), allow_pickle=False) as d:
+                            fps = np.asarray(d["fingerprints"], dtype=np.float16).reshape(-1, FEATURE_DIM)
+                            clips = np.asarray(d["clips"], dtype=np.float16).reshape(-1, TIMBRE_CLIP_SAMPLES)
                     except Exception:
-                        fps = None
-                if fps is None or fps.shape[0] == 0 or not preview.is_file():
-                    # Missing artefacts (e.g. an old-format render): render this preset again
+                        fps, clips = None, None
+                if (
+                    fps is None
+                    or clips is None
+                    or fps.shape[0] == 0
+                    or fps.shape[0] != clips.shape[0]
+                    or not preview.is_file()
+                ):
+                    # Missing/legacy artefacts: render this preset again
                     self._update_row(int(r["id"]), "pending", preview_wav=str(preview), anchor_wavs=[])
                     continue
-                ready.append((r, fps, feat_paths[0]))
+                ready.append((r, fps, clips, feat_paths[0]))
 
             if not ready:
                 continue
 
             clap_vecs = self.embedder.embed_batch(
-                [Path(str(r["preview_wav"])) for r, _, _ in ready], batch_size=16, apply_dereverb=False
+                [Path(str(r["preview_wav"])) for r, _, _, _ in ready], batch_size=16, apply_dereverb=False
             )
+            all_clips = np.vstack([clips for _, _, clips, _ in ready]).astype(np.float32)
+            all_timbre = self.timbre.embed_waveforms(all_clips, batch_size=64).astype(np.float16)
+
             now = time.time()
+            t_offset = 0
             with self._connect() as conn:
-                for (r, fps, _), clap_vec in zip(ready, clap_vecs):
+                for (r, fps, clips, _), clap_vec in zip(ready, clap_vecs):
+                    n_anc = int(clips.shape[0])
+                    t_embs = all_timbre[t_offset : t_offset + n_anc]
+                    t_offset += n_anc
                     conn.execute(
                         """
                         UPDATE presets
-                        SET status = 'indexed', embedding = ?, fingerprints = ?, embedding_count = ?,
+                        SET status = 'indexed', embedding = ?, fingerprints = ?, timbre_embs = ?, embedding_count = ?,
                             anchor_wavs = '[]', error = '', updated_at = ?
                         WHERE id = ?
                         """,
                         (
                             clap_vec.astype(np.float32).tobytes(),
                             fps.tobytes(),
+                            t_embs.tobytes(),
                             int(fps.shape[0]),
                             now,
                             int(r["id"]),
                         ),
                     )
                 conn.commit()
-            for _, _, feat_path in ready:
+            for _, _, _, feat_path in ready:
                 feat_path.unlink(missing_ok=True)
 
             if progress_cb:
@@ -494,14 +524,14 @@ class PresetIndexer:
                 )
 
     def export_index(self) -> int:
-        """Atomically export fingerprints.npy + clap.npy + metadata.json for the search engine."""
+        """Atomically export timbre.npy + fingerprints.npy + clap.npy + metadata.json."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, preset_path, preset_name, synth, library_name, extension, preview_wav,
-                       embedding, fingerprints, file_hash, content_hash
+                       embedding, fingerprints, timbre_embs, file_hash, content_hash
                 FROM presets
-                WHERE status = 'indexed' AND embedding IS NOT NULL AND fingerprints IS NOT NULL
+                WHERE status = 'indexed' AND embedding IS NOT NULL AND fingerprints IS NOT NULL AND timbre_embs IS NOT NULL
                 ORDER BY id ASC
                 """
             ).fetchall()
@@ -509,16 +539,26 @@ class PresetIndexer:
         presets_meta: list[dict[str, Any]] = []
         anchor_to_preset: list[int] = []
         fp_chunks: list[np.ndarray] = []
+        timbre_chunks: list[np.ndarray] = []
         clap_vecs: list[np.ndarray] = []
         hashes: list[tuple[str, str]] = []
         hash_updates: list[tuple[str, str, int]] = []
 
         for r in rows:
             fps = np.frombuffer(r["fingerprints"], dtype=np.float16)
+            t_embs = np.frombuffer(r["timbre_embs"], dtype=np.float16)
             clap = np.frombuffer(r["embedding"], dtype=np.float32)
-            if fps.size == 0 or fps.size % FEATURE_DIM != 0 or clap.size == 0:
+            if (
+                fps.size == 0
+                or fps.size % FEATURE_DIM != 0
+                or t_embs.size % TIMBRE_DIM != 0
+                or clap.size == 0
+            ):
                 continue
             fps = fps.reshape(-1, FEATURE_DIM)
+            t_embs = t_embs.reshape(-1, TIMBRE_DIM)
+            if fps.shape[0] != t_embs.shape[0]:
+                continue
             preset_path_str = str(r["preset_path"])
             synth_str = str(r["synth"])
             file_hash = str(r["file_hash"] or "")
@@ -541,6 +581,7 @@ class PresetIndexer:
             )
             hashes.append((file_hash, content_hash))
             fp_chunks.append(fps)
+            timbre_chunks.append(t_embs)
             clap_vecs.append(clap)
             anchor_to_preset.extend([preset_idx] * fps.shape[0])
 
@@ -557,13 +598,15 @@ class PresetIndexer:
             item["group_id"] = int(gid)
 
         fp_mat = np.vstack(fp_chunks) if fp_chunks else np.zeros((0, FEATURE_DIM), dtype=np.float16)
+        timbre_mat = np.vstack(timbre_chunks) if timbre_chunks else np.zeros((0, TIMBRE_DIM), dtype=np.float16)
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
         idx = self.config.index_dir
-        for name, arr in (("fingerprints.npy", fp_mat), ("clap.npy", clap_mat)):
+        for name, arr in (("timbre.npy", timbre_mat), ("fingerprints.npy", fp_mat), ("clap.npy", clap_mat)):
             with open(idx / f"{name}.tmp", "wb") as f:
                 np.save(f, arr)
         meta_payload = {
             "feature_version": FEATURE_VERSION,
+            "timbre_dim": TIMBRE_DIM,
             "presets": presets_meta,
             "anchor_to_preset": anchor_to_preset,
             "duplicate_groups": duplicate_groups,
@@ -571,6 +614,7 @@ class PresetIndexer:
         (idx / "metadata.json.tmp").write_text(json.dumps(meta_payload), encoding="utf-8")
 
         # metadata.json last: the search engine reloads when it changes
+        os.replace(idx / "timbre.npy.tmp", idx / "timbre.npy")
         os.replace(idx / "fingerprints.npy.tmp", idx / "fingerprints.npy")
         os.replace(idx / "clap.npy.tmp", idx / "clap.npy")
         os.replace(idx / "metadata.json.tmp", idx / "metadata.json")

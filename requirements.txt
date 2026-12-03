@@ -11,6 +11,7 @@ tqdm>=4.66.0
 # Audio Embeddings
 torch>=2.2.0
 transformers>=4.40.0
+onnxruntime>=1.18.0
 
 # Local Backend API (for VST3 Plugin)
 fastapi>=0.115.0

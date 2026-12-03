@@ -12,6 +12,7 @@ import numpy as np
 from config import AppConfig, load_config
 from src.embedder import ClapEmbedder, get_audio_duration, AudioTooLongError
 from src import features as F
+from src.timbre import TimbreEmbedder
 
 _ARP_PATTERN = re.compile(
     r"(?:^|[\s_\-/\\(\[])(arp|arps|arpeggio|arpeggiator|seq|sequence|sequences)(?:$|[\s_\-/\\)\].])",
@@ -42,19 +43,27 @@ def is_arp_preset(item: dict[str, Any]) -> bool:
 
 
 class PresetSearchEngine:
-    """Loads fingerprints.npy + clap.npy + metadata.json and finds Top-K matching presets."""
+    """Loads timbre.npy + fingerprints.npy + clap.npy + metadata.json and finds Top-K presets."""
 
-    # Weight of CLAP (overall "kind of sound") next to the timbre fingerprint (exact patch).
-    # Mid/high notes use CLAP_WEIGHT=0.3; low bass queries far from the C4 preview attenuate down to CLAP_WEIGHT_LOW.
-    CLAP_WEIGHT = 0.3
+    # Global fixed blend weights tuned across clean, low-bass, realistic, and user real samples.
+    TIMBRE_WEIGHT = 1.0
+    FP_WEIGHT = 0.25
+    CLAP_WEIGHT = 0.30
     CLAP_WEIGHT_LOW = 0.08
     CLAP_RAMP_SLOT_LO = 1.5  # <= ~A1 -> CLAP_WEIGHT_LOW
     CLAP_RAMP_SLOT_HI = 3.5  # >= ~A2 -> CLAP_WEIGHT
     ANCHOR_SOFTMAX_TAU = 0.05
 
-    def __init__(self, config: AppConfig | None = None, embedder: ClapEmbedder | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        embedder: ClapEmbedder | None = None,
+        timbre: TimbreEmbedder | None = None,
+    ) -> None:
         self.config = config or load_config()
         self.embedder = embedder or ClapEmbedder(model_name=self.config.clap_model)
+        self.timbre = timbre or TimbreEmbedder()
+        self._timbre: np.ndarray | None = None
         self._fingerprints: np.ndarray | None = None
         self._clap: np.ndarray | None = None
         self._presets: list[dict[str, Any]] = []
@@ -64,6 +73,10 @@ class PresetSearchEngine:
         self._group_ids: np.ndarray = np.zeros(0, dtype=np.int64)
         self._group_members: dict[int, list[int]] = {}
         self._loaded_mtime: float = 0.0
+
+    @property
+    def timbre_path(self) -> Path:
+        return self.config.index_dir / "timbre.npy"
 
     @property
     def fingerprints_path(self) -> Path:
@@ -78,6 +91,7 @@ class PresetSearchEngine:
         return self.config.index_dir / "metadata.json"
 
     def _clear(self) -> None:
+        self._timbre = None
         self._fingerprints = None
         self._clap = None
         self._presets = []
@@ -90,13 +104,13 @@ class PresetSearchEngine:
 
     def reload_if_needed(self) -> None:
         """Load or hot-reload index files when updated on disk."""
-        paths = (self.fingerprints_path, self.clap_path, self.metadata_path)
+        paths = (self.timbre_path, self.fingerprints_path, self.clap_path, self.metadata_path)
         if not all(p.is_file() for p in paths):
             self._clear()
             return
 
         mtime = max(p.stat().st_mtime for p in paths)
-        if self._fingerprints is not None and mtime <= self._loaded_mtime:
+        if self._fingerprints is not None and self._timbre is not None and mtime <= self._loaded_mtime:
             return
 
         raw_meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
@@ -104,6 +118,7 @@ class PresetSearchEngine:
             self._clear()
             return
 
+        self._timbre = np.load(str(self.timbre_path)).astype(np.float32).reshape(-1, F.TIMBRE_DIM)
         self._fingerprints = np.load(str(self.fingerprints_path)).astype(np.float32).reshape(-1, F.FEATURE_DIM)
         self._clap = np.load(str(self.clap_path)).astype(np.float32)
         self._presets = list(raw_meta.get("presets", []))
@@ -133,14 +148,15 @@ class PresetSearchEngine:
         return {"total": len(self._presets), "serum1": s1, "serum2": s2}
 
     def _index_consistent(self) -> bool:
-        """True when fingerprints / clap / metadata loaded from disk belong to the same export."""
-        if self._fingerprints is None or self._clap is None:
+        """True when timbre / fingerprints / clap / metadata loaded from disk belong to the same export."""
+        if self._timbre is None or self._fingerprints is None or self._clap is None:
             return False
         n = len(self._presets)
         a2p = self._anchor_to_preset
         return (
             self._clap.shape[0] == n
             and a2p.size == self._fingerprints.shape[0]
+            and a2p.size == self._timbre.shape[0]
             and (a2p.size == 0 or (int(a2p.min()) >= 0 and int(a2p.max()) < n))
         )
 
@@ -183,15 +199,19 @@ class PresetSearchEngine:
     def score_all(self, query_audio: Path) -> np.ndarray:
         """Blended similarity (roughly 0..1) of the query against every indexed preset."""
         if not self._index_consistent():
-            # Loaded while the indexer was replacing the three index files: load again.
+            # Loaded while the indexer was replacing index files: load again.
             self._loaded_mtime = 0.0
             self.reload_if_needed()
             if not self._index_consistent():
                 raise IndexBusyError("The preset index is being updated. Try again in a moment.")
-        assert self._fingerprints is not None and self._clap is not None
+        assert self._timbre is not None and self._fingerprints is not None and self._clap is not None
         y = F.load_mono(query_audio)
         if y.size == 0 or not np.isfinite(y).all() or float(np.max(np.abs(y))) < 1e-5:
             raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
+
+        q_timbre = self.timbre.embed_waveform(y)
+        t_scores, _ = self.aggregate_anchor_scores(self._timbre @ q_timbre)
+
         q = F.query_fingerprints(y)  # [n_shifts, D]
         anchor_scores = (self._fingerprints @ q.T).max(axis=1)
         fp_scores, best_slot = self.aggregate_anchor_scores(anchor_scores)
@@ -199,7 +219,8 @@ class PresetSearchEngine:
         clap_q = self.embedder.embed_file(query_audio, apply_dereverb=False)
         clap_scores = self._clap @ clap_q
         cw = self.effective_clap_weight(fp_scores, best_slot)
-        return (fp_scores + cw * clap_scores) / (1.0 + cw)
+        denom = self.TIMBRE_WEIGHT + self.FP_WEIGHT + cw
+        return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom
 
     def _format_also_in(self, primary_idx: int, gid: int) -> tuple[list[dict[str, str]], str]:
         """Return structured sibling locations and compact summary text for duplicates in gid."""

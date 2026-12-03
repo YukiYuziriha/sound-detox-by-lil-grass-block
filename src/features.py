@@ -25,20 +25,21 @@ from pathlib import Path
 import librosa
 import numpy as np
 
-FEATURE_VERSION = 3
+FEATURE_VERSION = 4
 
 FEATURE_SR = 22050
 HOP = 256
-MIDI_LO = 24  # C1
+MIDI_LO = 24  # C1 (fingerprint grid)
 N_BINS = 72  # C1..B6, one bin per semitone
 WINDOW_SEC = 0.6
 N_SEGMENTS = 12
 DB_RANGE = 60.0
 MAX_SHIFT = 4
 FEATURE_DIM = N_BINS * N_SEGMENTS
+TIMBRE_DIM = 192
 
 ANCHOR_NOTES = [24, 30, 36, 42, 48, 54, 60, 66, 72, 78]
-ANCHOR_NOTE_SEC = 0.7  # longer than WINDOW_SEC so the release never reaches the window
+ANCHOR_NOTE_SEC = 0.95  # gives full 1.0 s clip for learned encoder while keeping 0.6 s fp unchanged
 ANCHOR_TAIL_SEC = 0.05
 
 

@@ -58,13 +58,15 @@ from config import (
 from src.embedder import AudioTooLongError, ClapEmbedder
 from src.indexer import PresetIndexer
 from src.search import IndexBusyError, PresetSearchEngine, SilentQueryError
+from src.timbre import TimbreEmbedder
 
 app = FastAPI(title="Serum Finder Local Backend", version="1.0.0")
 
 _state_lock = threading.Lock()
 _config: AppConfig = load_config()
 _embedder: ClapEmbedder = ClapEmbedder(model_name=_config.clap_model)
-_search_engine: PresetSearchEngine = PresetSearchEngine(config=_config, embedder=_embedder)
+_timbre: TimbreEmbedder = TimbreEmbedder()
+_search_engine: PresetSearchEngine = PresetSearchEngine(config=_config, embedder=_embedder, timbre=_timbre)
 _index_stop_event: threading.Event | None = None
 _index_thread: threading.Thread | None = None
 _index_status: dict[str, Any] = {
@@ -281,7 +283,7 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
 
     def _worker() -> None:
         try:
-            indexer = PresetIndexer(config=_config, embedder=_embedder)
+            indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
             indexer.run(
                 limit=req.limit,
                 retry_failed=req.retry_failed,
@@ -318,7 +320,7 @@ def index_status() -> dict[str, Any]:
     global _status_indexer
     # One cached indexer: constructing one runs schema checks on every 600 ms poll
     if _status_indexer is None or _status_indexer.config is not _config:
-        _status_indexer = PresetIndexer(config=_config, embedder=_embedder)
+        _status_indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
     db_counts = _status_indexer.get_counts()
     with _state_lock:
         status = dict(_index_status)

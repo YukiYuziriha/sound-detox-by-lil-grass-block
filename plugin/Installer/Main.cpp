@@ -947,7 +947,7 @@ private:
     {
         emit("Checking Python components...");
         return captureOutput({ venvPython().getFullPathName(), "-c",
-                               "import numpy, librosa, soundfile, torch, transformers, dawdreamer, pedalboard, fastapi, uvicorn, "
+                               "import numpy, librosa, soundfile, torch, transformers, onnxruntime, dawdreamer, pedalboard, fastapi, uvicorn, "
                                "serum2_preset_loader, dotenv, multipart; print('ok')" },
                              120000)
                    .endsWith("ok");

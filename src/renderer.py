@@ -311,16 +311,17 @@ class BatchHostSession:
             dtype=np.float32,
         )
 
-    def render_preset(self, preset_path: Path, output_wav: Path) -> tuple[Path, np.ndarray, list[int]]:
-        """Render the audition WAV and a timbre fingerprint at every anchor note.
+    def render_preset(self, preset_path: Path, output_wav: Path) -> tuple[Path, np.ndarray, np.ndarray, list[int]]:
+        """Render the audition WAV, timbre fingerprint, and 1 s clip at every anchor note.
 
         The preset is reloaded before each note so LFOs, glide, delay/reverb tails and
         voice state from the previous note never leak into the next one; a user bouncing a
         note in a DAW always starts from a freshly loaded patch too.
 
-        Returns (preview_wav, fingerprints [n_anchors, FEATURE_DIM], anchor_notes).
+        Returns (preview_wav, fingerprints [n_anchors, FEATURE_DIM], clips [n_anchors, 22050], anchor_notes).
         """
-        from src.features import ANCHOR_NOTE_SEC, ANCHOR_NOTES, ANCHOR_TAIL_SEC, fingerprint_rendered
+        from src.features import ANCHOR_NOTE_SEC, ANCHOR_NOTES, ANCHOR_TAIL_SEC, fingerprint, spectrogram, to_mono_feature_sr
+        from src.timbre import align_and_pad_clip
 
         notes = list(ANCHOR_NOTES)
         if self.note_midi not in notes:
@@ -328,6 +329,7 @@ class BatchHostSession:
 
         wet_ok = False
         feats: list[np.ndarray] = []
+        clips: list[np.ndarray] = []
         used_notes: list[int] = []
         for n in notes:
             self.load_preset(preset_path)
@@ -345,7 +347,9 @@ class BatchHostSession:
                 write_wav(output_wav, proc, self.sample_rate)
                 wet_ok = True
             if n in ANCHOR_NOTES:
-                feats.append(fingerprint_rendered(proc, self.sample_rate))
+                mono = to_mono_feature_sr(proc, self.sample_rate)
+                feats.append(fingerprint(spectrogram(mono)))
+                clips.append(align_and_pad_clip(mono))
                 used_notes.append(int(n))
 
         if not feats:
@@ -359,4 +363,9 @@ class BatchHostSession:
             )
             write_wav(output_wav, alt, self.sample_rate)
 
-        return output_wav, np.stack(feats).astype(np.float32), used_notes
+        return (
+            output_wav,
+            np.stack(feats).astype(np.float32),
+            np.stack(clips).astype(np.float16),
+            used_notes,
+        )

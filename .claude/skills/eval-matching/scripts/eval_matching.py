@@ -358,15 +358,20 @@ def main() -> int:
         clap_by_file = {fname: emb_mat[idx] for idx, fname in enumerate(item_files)}
 
     # Score components separately (same math as PresetSearchEngine.score_all) so the
-    # fingerprint-only / CLAP-only numbers and the weight sweep come for free.
-    fp_all, clap_all, cw_all, targets, kept = [], [], [], [], []
+    # model-only / fingerprint-only / CLAP-only numbers and the weight sweep come for free.
+    assert engine._timbre is not None
+    t_all, fp_all, clap_all, cw_all, targets, kept = [], [], [], [], [], []
     for it, tgt in scored_items:
         qpath = qdir / it["file"]
-        q = F.query_fingerprints(F.load_mono(qpath))
+        y = F.load_mono(qpath)
+        q_timbre = engine.timbre.embed_waveform(y)
+        t_scores, _ = engine.aggregate_anchor_scores(engine._timbre @ q_timbre)
+        q = F.query_fingerprints(y)
         anchor_scores = (engine._fingerprints @ q.T).max(axis=1)
         fp, best_slot = engine.aggregate_anchor_scores(anchor_scores)
         cw_q = engine.effective_clap_weight(fp, best_slot)
         clap = engine._clap @ clap_by_file[it["file"]]
+        t_all.append(t_scores[pool])
         fp_all.append(fp[pool])
         clap_all.append(clap[pool])
         cw_all.append(cw_q)
@@ -375,7 +380,7 @@ def main() -> int:
     if not kept:
         print("ERROR: no queries could be scored.", file=sys.stderr)
         return 2
-    fp_m, clap_m, tg = np.stack(fp_all), np.stack(clap_all), np.asarray(targets)
+    t_m, fp_m, clap_m, tg = np.stack(t_all), np.stack(fp_all), np.stack(clap_all), np.asarray(targets)
     cw_vec = np.asarray(cw_all, dtype=np.float32)[:, None]
     tg_group = inv_idx[tg]
 
@@ -398,11 +403,13 @@ def main() -> int:
         )
 
     w = engine.CLAP_WEIGHT
-    blended = (fp_m + cw_vec * clap_m) / (1.0 + cw_vec)
-    r_blend, r_fp, r_clap = ranks(blended), ranks(fp_m), ranks(clap_m)
+    wm, wf = engine.TIMBRE_WEIGHT, engine.FP_WEIGHT
+    blended = (wm * t_m + wf * fp_m + cw_vec * clap_m) / (wm + wf + cw_vec)
+    r_blend, r_mod, r_fp, r_clap = ranks(blended), ranks(t_m), ranks(fp_m), ranks(clap_m)
 
     print(f"\nResults on {len(kept)} queries (seed {args.seed}, mode={mode}, pool={pool.size}):")
-    print(f"  blended (smax_tau={engine.ANCHOR_SOFTMAX_TAU}, cw={engine.CLAP_WEIGHT_LOW}..{w}): {summary(r_blend)}")
+    print(f"  blended (m={wm}, fp={wf}, cw={engine.CLAP_WEIGHT_LOW}..{w}): {summary(r_blend)}")
+    print(f"  model only:              {summary(r_mod)}")
     print(f"  fingerprint only:        {summary(r_fp)}")
     print(f"  CLAP only:               {summary(r_clap)}")
     for synth in sorted({it["synth"] for it in kept}):
@@ -412,7 +419,7 @@ def main() -> int:
     if args.sweep:
         print("\nCLAP weight sweep:")
         for sw in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0):
-            print(f"  w={sw:<4} {summary(ranks((fp_m + sw * clap_m) / (1.0 + sw)))}")
+            print(f"  w={sw:<4} {summary(ranks((wm * t_m + wf * fp_m + sw * clap_m) / (wm + wf + sw)))}")
 
     misses = [i for i in np.argsort(-r_blend) if r_blend[i] > 1][: args.show_misses]
     if misses:
@@ -426,6 +433,8 @@ def main() -> int:
     if args.json:
         args.json.write_text(json.dumps({
             "feature_version": F.FEATURE_VERSION,
+            "timbre_weight": wm,
+            "fp_weight": wf,
             "clap_weight": w,
             "clap_weight_low": engine.CLAP_WEIGHT_LOW,
             "anchor_softmax_tau": engine.ANCHOR_SOFTMAX_TAU,
@@ -440,6 +449,9 @@ def main() -> int:
             "top5": float(np.mean(r_blend <= 5)),
             "top7": float(np.mean(r_blend <= 7)),
             "median_rank": int(np.median(r_blend)),
+            "model_top1": float(np.mean(r_mod == 1)),
+            "model_top5": float(np.mean(r_mod <= 5)),
+            "model_top7": float(np.mean(r_mod <= 7)),
             "fp_top1": float(np.mean(r_fp == 1)),
             "fp_top5": float(np.mean(r_fp <= 5)),
             "fp_top7": float(np.mean(r_fp <= 7)),

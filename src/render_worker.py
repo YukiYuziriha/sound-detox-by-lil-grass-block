@@ -14,11 +14,40 @@ from src.renderer import BatchHostSession
 
 
 def _exit_when_parent_dies() -> None:
-    """The indexer keeps our stdin open; EOF means it is gone, so stop rendering at once.
+    """Exit at once when the indexer process terminates.
 
-    Without this, killing the indexer (installer Pause / Close) leaves up to 8 orphaned
-    Serum hosts rendering in the background.
+    On Windows we wait on the parent PID handle via Win32 WaitForSingleObject rather than
+    blocking on stdin.buffer.read(), which holds the synchronous pipe lock and can deadlock
+    CRT GetFileType(stdin) calls during librosa/scipy imports.
     """
+    if sys.platform == "win32":
+        raw_pid = os.environ.get("SERUM_FINDER_PARENT_PID", "").strip()
+        if not raw_pid:
+            return
+        try:
+            parent_pid = int(raw_pid)
+        except ValueError:
+            return
+
+        def _watch_win32() -> None:
+            try:
+                import ctypes
+
+                k32 = ctypes.windll.kernel32
+                handle = k32.OpenProcess(0x00100000, False, parent_pid)  # SYNCHRONIZE
+                if not handle:
+                    os._exit(3)
+                try:
+                    k32.WaitForSingleObject(handle, 0xFFFFFFFF)  # INFINITE
+                finally:
+                    k32.CloseHandle(handle)
+            except Exception:
+                pass
+            os._exit(3)
+
+        threading.Thread(target=_watch_win32, daemon=True).start()
+        return
+
     if os.environ.get("SERUM_FINDER_PARENT_PIPE") != "1" or sys.stdin is None:
         return
 
@@ -72,6 +101,13 @@ def main() -> int:
             note_duration=float(job.get("note_duration", 2.0)),
             tail_duration=float(job.get("tail_duration", 1.0)),
         )
+        # Pre-warm librosa/numba JIT before signalling ready so item #1 does not absorb compile cost
+        from src.features import fingerprint, spectrogram, to_mono_feature_sr
+
+        sr_warm = int(job.get("sample_rate", 48000))
+        _dummy = np.zeros(sr_warm // 2, dtype=np.float32)
+        _dummy[0] = 1.0
+        fingerprint(spectrogram(to_mono_feature_sr(_dummy, sr_warm)))
         print(json.dumps({"event": "ready"}), flush=True)
     except Exception as exc:
         print(json.dumps({"event": "init_error", "error": str(exc)}), flush=True)
@@ -81,9 +117,13 @@ def main() -> int:
         preset_path = Path(item["preset_path"])
         output_wav = Path(item["output_wav"])
         try:
-            _, feats, notes = session.render_preset(preset_path, output_wav)
-            feat_path = anchor_dir / f"{item['id']}.npy"
-            np.save(str(feat_path), feats.astype(np.float16))
+            _, feats, clips, notes = session.render_preset(preset_path, output_wav)
+            feat_path = anchor_dir / f"{item['id']}.npz"
+            np.savez(
+                str(feat_path),
+                fingerprints=feats.astype(np.float16),
+                clips=clips.astype(np.float16),
+            )
             print(
                 json.dumps(
                     {
