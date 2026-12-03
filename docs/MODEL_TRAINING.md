@@ -113,7 +113,7 @@ Command run:
 | **Option B (Larger)** | ~3,999 real + 6,000 `mutated_s1` + 2,000 `mutated_s2` + 4,000 `random_s1` (~15,999) | 12 | ~192,000 | **~8.0 hours** | **~11.7 GB** |
 
 ### Full Render Run (Option A — Approved & Launched)
-- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Live progress: `30` shards (`3,000 / 9,999` presets, `29,961` views, `7` failed/silent, `34.5 presets/min`).
+- **Status:** Running in background (`data/train/dataset`, `seed=42`, `views=10`, `workers=8`, `shard_size=100`). Live progress: `45` shards (`4,500 / 9,999` presets, `44,949` views, `13` failed/silent, `36.9 presets/min`). All `3,993` `real` presets (`train`/`val`/`test`) are complete; currently rendering `mutated_s1` / `mutated_s2` / `random_s1`.
 - **Command:** `.venv\Scripts\python.exe -m train.render_dataset --out data/train/dataset --mutated-s1 3000 --mutated-s2 1000 --random-s1 2000 --views 10 --workers 8 --shard-size 100 --seed 42`
 
 ---
@@ -143,14 +143,17 @@ Command run:
 | `pilot_gem` | `cqt`, `b24`, `e192`, `gem`, `P32/K4` | 618,435 | 44 | 82.8% / 93.6% / 94.7% | 95.4% / 100.0% / 100.0% | — |
 | `pilot_emb128` | `cqt`, `b24`, `e128`, `attn_stat`, `P32/K4` | 624,803 | 50 | 83.1% / 93.8% / 95.5% | 95.4% / 100.0% / 100.0% | 7.91 ms (`2.52 MB`) |
 | `pilot_emb256` | `cqt`, `b24`, `e256`, `attn_stat`, `P32/K4` | 649,507 | 50 | 82.8% / 94.3% / 95.5% | **96.3% / 100.0% / 100.0%** | 8.68 ms (`2.62 MB`) |
-| **`pilot_base32`** | `cqt`, `b32`, `e192`, `attn_stat`, `P32/K4` | 1,113,529 | 42 | **84.0% / 94.6% / 95.7%** | 94.4% / 100.0% / 100.0% | 11.86 ms (`4.47 MB`; `8.04 ms` at 8t) |
+| **`pilot_base32`** | `cqt`, `b32`, `e192`, `attn_stat`, `P32/K4` (`10` views) | 1,113,529 | 42 | **84.0% / 94.6% / 95.7%** | 94.4% / 100.0% / 100.0% | 11.86 ms (`4.47 MB`; `8.04 ms` at 8t) |
 | `pilot_p64_k2` | `cqt`, `b24`, `e192`, `attn_stat`, `P64/K2` | 637,155 | 50 | 68.5% / 88.4% / 90.7% | 82.4% / 97.2% / 99.1% | — |
+| `pilot_b32_v4` | `cqt`, `b32`, `e192`, `attn_stat`, `P32/K4`, `4` views | 1,113,529 | 25 | 67.0% / 84.2% / 87.6% | 82.4% / 99.1% / 99.1% | — |
+| `pilot_b32_v6` | `cqt`, `b32`, `e192`, `attn_stat`, `P32/K4`, `6` views | 1,113,529 | 42 | 75.0% / 90.4% / 91.9% | 88.0% / 100.0% / 100.0% | — |
 
 **Key pilot takeaways:**
 1. **`cqt` (1ch) > `mel` (+2.0 pp T1) > `cqt+pitch` (+4.3 pp T1).** Adding an explicit pitch-salience channel hurts held-out generalization.
 2. **`K=4` views/preset (`P32/K4`) beats `K=2` (`P64/K2`) by +14.6 pp Top-1** (`83.1%` vs `68.5%`) at identical 128-clip batch size.
-3. **`attn_stat` pooling slightly outperforms `gem`** (`83.1%` vs `82.8%`).
-4. **`base_ch=32` (`pilot_base32`) wins overall** (**84.0% / 94.6% / 95.7%** `val_real`), staying `~8.0 ms` on 8 CPU threads (`4.47 MB` ONNX), while `base_ch=24` (`emb128`/`emb192`) runs `< 8.1 ms` even on 4 threads.
+3. **10 views/preset strongly beats 4 and 6 views/preset** (`67.0% -> 75.0% -> 84.0%`, **+17.0 pp** from 4 to 10 views).
+4. **`attn_stat` pooling slightly outperforms `gem`** (`83.1%` vs `82.8%`).
+5. **`base_ch=32` (`pilot_base32`) wins overall** (**84.0% / 94.6% / 95.7%** `val_real`), staying `~8.0 ms` on 8 CPU threads (`4.47 MB` ONNX), while `base_ch=24` (`emb128`/`emb192`) runs `< 8.1 ms` even on 4 threads.
 
 ### Unit & Smoke Test Verification (`.venv-train`, RTX 2060)
 - **Model footprint & CPU speed (`base_ch=24`, `emb_dim=192`, `pool=attn_stat`):**
@@ -162,5 +165,6 @@ Command run:
   - `Ep 02/2`: `loss=3.3614` (`1.9s`), `val_real(n=625)=28.0% / 45.1%`, `bass_low(n=108)=44.4% / 70.4%`
   - Saved `best.pt` and `summary.json` cleanly (smoke artifacts cleaned afterward).
 
-### Next
-- Once `task-181` finishes the `~4,000` real presets (~10 more shards), run an intermediate full-real-library training (`--sources real`) and benchmark via `eval_model.py` + `eval_real_samples.py`; then once all `~9,999` presets complete, run the final training + `with vs without random/mutated` and `views/preset` and `10/6/4/2` anchor ablations.
+### Full Real-Only Run & Next
+- **Launched `full_real_only_b32`** (`--sources real`, `base_ch=32`, `emb_dim=192`, `P=48/K=4`, `60` epochs) + automatic Stage 4 evaluation via `eval_model.py` (`10/6/4/2` anchors) and `eval_real_samples.py` (with & without `src/preprocess.py`).
+- Once `task-181` completes all `~9,999` presets (`real + mutated + random`), train `full_all_b32` and compare directly against `full_real_only_b32` and the `FEATURE_VERSION=3` baseline.
