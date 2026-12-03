@@ -22,6 +22,8 @@ struct SearchMatch
     double cosine { 0.0 };
     juce::String presetPath;
     juce::String previewWavPath;
+    juce::String alsoInText;
+    int duplicateCount { 0 };
 };
 
 class BackendClient

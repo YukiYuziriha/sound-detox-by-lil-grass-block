@@ -113,6 +113,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--subset", type=int, default=None, help="rank against a deterministic K-preset subset of non-arp presets containing the queried presets")
     ap.add_argument("--bass-low", action="store_true", help="query bass presets bounced on low non-anchor notes A0..D#2 (MIDI 21..39)")
+    ap.add_argument("--no-collapse", action="store_true", help="disable duplicate-group collapsing when computing ranks")
     ap.add_argument("--rerender", action="store_true", help="ignore cached query bounces")
     ap.add_argument("--sweep", action="store_true", help="also report top-1/top-5/top-7 across CLAP weights")
     ap.add_argument("--show-misses", type=int, default=10, help="list this many top-1 misses (default 10)")
@@ -187,8 +188,15 @@ def main() -> int:
     else:
         pool = valid
     pool_pos = {int(orig_i): pos for pos, orig_i in enumerate(pool)}
+    if args.no_collapse or engine._group_ids.size != len(presets):
+        pool_gids = np.arange(pool.size, dtype=np.int64)
+    else:
+        pool_gids = engine._group_ids[pool]
+    unique_gids, inv_idx = np.unique(pool_gids, return_inverse=True)
+    n_groups = int(unique_gids.size)
+    group_info = f", unique_groups={n_groups}" if n_groups < pool.size else ""
     print(
-        f"Index: {len(presets)} presets, {valid.size} non-arp, pool={pool.size}, "
+        f"Index: {len(presets)} presets, {valid.size} non-arp, pool={pool.size}{group_info}, "
         f"mode={mode}, FEATURE_VERSION={F.FEATURE_VERSION}"
     )
 
@@ -248,8 +256,15 @@ def main() -> int:
         print("ERROR: no queries could be scored.", file=sys.stderr)
         return 2
     fp_m, clap_m, tg = np.stack(fp_all), np.stack(clap_all), np.asarray(targets)
+    tg_group = inv_idx[tg]
 
     def ranks(scores: np.ndarray) -> np.ndarray:
+        if n_groups < pool.size:
+            g_scores = np.full((scores.shape[0], n_groups), -np.inf, dtype=np.float32)
+            for q_i in range(scores.shape[0]):
+                np.maximum.at(g_scores[q_i], inv_idx, scores[q_i])
+            own = g_scores[np.arange(len(tg_group)), tg_group][:, None]
+            return 1 + (g_scores > own).sum(axis=1)
         own = scores[np.arange(len(tg)), tg][:, None]
         return 1 + (scores > own).sum(axis=1)
 
@@ -295,6 +310,8 @@ def main() -> int:
             "mode": mode,
             "subset": args.subset,
             "pool_size": int(pool.size),
+            "unique_groups": int(n_groups),
+            "collapsed": not args.no_collapse,
             "n": len(kept),
             "top1": float(np.mean(r_blend == 1)),
             "top5": float(np.mean(r_blend <= 5)),

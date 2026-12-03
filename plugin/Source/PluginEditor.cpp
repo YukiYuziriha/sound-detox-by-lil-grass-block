@@ -22,7 +22,8 @@ bool isSupportedAudioFile(const juce::File& f)
 }
 } // namespace
 
-class SerumFinderAudioProcessorEditor::ResultRowComponent : public juce::Component
+class SerumFinderAudioProcessorEditor::ResultRowComponent : public juce::Component,
+                                                            public juce::SettableTooltipClient
 {
 public:
     class DragHandleComponent : public juce::Component
@@ -76,6 +77,10 @@ public:
         currentMatch = match;
         isSelected = selected;
         playPauseBtn.setPlaying(owner.isPathCurrentlyPlaying(match.previewWavPath));
+        juce::String tip = match.presetName + "\n" + match.presetPath;
+        if (match.alsoInText.isNotEmpty())
+            tip += "\nAlso in: " + match.alsoInText;
+        setTooltip(tip);
         repaint();
     }
 
@@ -126,14 +131,28 @@ public:
         g.fillRoundedRectangle(barBg.withWidth(barBg.getWidth() * pctFrac), 3.0f);
 
         auto textArea = bounds.reduced(6, 4);
+        auto titleRow = textArea.removeFromTop(19);
+        if (currentMatch.duplicateCount > 0)
+        {
+            const juce::String dupText = "+" + juce::String(currentMatch.duplicateCount);
+            auto dupPill = titleRow.removeFromRight(30).reduced(0, 2);
+            g.setColour(gPal.accent.withAlpha(0.18f));
+            g.fillRoundedRectangle(dupPill.toFloat(), 4.0f);
+            g.setColour(gPal.accent);
+            g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+            g.drawText(dupText, dupPill, juce::Justification::centred);
+            titleRow.removeFromRight(4);
+        }
         g.setColour(kTextMain);
         g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
-        g.drawText(currentMatch.presetName, textArea.removeFromTop(19), juce::Justification::centredLeft, true);
+        g.drawText(currentMatch.presetName, titleRow, juce::Justification::centredLeft, true);
 
         g.setColour(kTextMuted);
         g.setFont(11.5f);
-        g.drawText(currentMatch.libraryName + "  |  " + currentMatch.presetPath,
-                   textArea, juce::Justification::centredLeft, true);
+        const juce::String subText = currentMatch.alsoInText.isNotEmpty()
+                                         ? ("also in: " + currentMatch.alsoInText + "  |  " + currentMatch.libraryName + "  |  " + currentMatch.presetPath)
+                                         : (currentMatch.libraryName + "  |  " + currentMatch.presetPath);
+        g.drawText(subText, textArea, juce::Justification::centredLeft, true);
     }
 
     void resized() override

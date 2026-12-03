@@ -47,6 +47,8 @@ class PresetSearchEngine:
         self._clap: np.ndarray | None = None
         self._presets: list[dict[str, Any]] = []
         self._anchor_to_preset: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._group_ids: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._group_members: dict[int, list[int]] = {}
         self._loaded_mtime: float = 0.0
 
     @property
@@ -66,6 +68,8 @@ class PresetSearchEngine:
         self._clap = None
         self._presets = []
         self._anchor_to_preset = np.zeros(0, dtype=np.int64)
+        self._group_ids = np.zeros(0, dtype=np.int64)
+        self._group_members = {}
         self._loaded_mtime = 0.0
 
     def reload_if_needed(self) -> None:
@@ -88,6 +92,12 @@ class PresetSearchEngine:
         self._clap = np.load(str(self.clap_path)).astype(np.float32)
         self._presets = list(raw_meta.get("presets", []))
         self._anchor_to_preset = np.asarray(raw_meta.get("anchor_to_preset", []), dtype=np.int64)
+        group_ids = [int(p.get("group_id", i)) for i, p in enumerate(self._presets)]
+        self._group_ids = np.asarray(group_ids, dtype=np.int64)
+        members: dict[int, list[int]] = {}
+        for idx, gid in enumerate(group_ids):
+            members.setdefault(gid, []).append(idx)
+        self._group_members = members
         self._loaded_mtime = mtime
 
     def stats(self) -> dict[str, int]:
@@ -109,6 +119,32 @@ class PresetSearchEngine:
         clap_q = self.embedder.embed_file(query_audio, apply_dereverb=False)
         clap_scores = self._clap @ clap_q
         return (fp_scores + self.CLAP_WEIGHT * clap_scores) / (1.0 + self.CLAP_WEIGHT)
+
+    def _format_also_in(self, primary_idx: int, gid: int) -> tuple[list[dict[str, str]], str]:
+        """Return structured sibling locations and compact summary text for duplicates in gid."""
+        siblings = [i for i in self._group_members.get(gid, []) if i != primary_idx]
+        if not siblings:
+            return [], ""
+        primary_name = str(self._presets[primary_idx].get("preset_name", ""))
+        also_in: list[dict[str, str]] = []
+        parts: list[str] = []
+        for idx in siblings:
+            sib = self._presets[idx]
+            sib_path = str(sib.get("preset_path", ""))
+            sib_name = str(sib.get("preset_name", Path(sib_path).stem))
+            sib_lib = str(sib.get("library_name", ""))
+            sib_synth = str(sib.get("synth", "serum1"))
+            parent_folder = Path(sib_path).parent.name if sib_path else sib_lib
+            also_in.append(
+                {
+                    "preset_name": sib_name,
+                    "library_name": sib_lib,
+                    "synth": sib_synth,
+                    "preset_path": sib_path,
+                }
+            )
+            parts.append(f"{sib_name} ({parent_folder})" if sib_name != primary_name else parent_folder)
+        return also_in, ", ".join(parts)
 
     def search(
         self,
@@ -146,16 +182,29 @@ class PresetSearchEngine:
             return []
 
         scores = self.score_all(query_audio)
-        sub = scores[valid]
-        k = max(1, min(k_req, valid.size))
-        top_local = np.argpartition(-sub, k - 1)[:k]
-        top_local = top_local[np.argsort(-sub[top_local])]
+
+        best_by_group: dict[int, tuple[int, float]] = {}
+        for orig_i in valid.tolist():
+            gid = int(self._group_ids[orig_i])
+            sc = float(scores[orig_i])
+            cur = best_by_group.get(gid)
+            if cur is None or sc > cur[1]:
+                best_by_group[gid] = (orig_i, sc)
+
+        rep_indices = np.asarray([pair[0] for pair in best_by_group.values()], dtype=np.int64)
+        rep_scores = np.asarray([pair[1] for pair in best_by_group.values()], dtype=np.float32)
+
+        k = max(1, min(k_req, rep_indices.size))
+        top_local = np.argpartition(-rep_scores, k - 1)[:k]
+        top_local = top_local[np.argsort(-rep_scores[top_local], kind="stable")]
 
         results: list[dict[str, Any]] = []
         for rank, loc_i in enumerate(top_local, start=1):
-            orig_i = int(valid[loc_i])
+            orig_i = int(rep_indices[loc_i])
             item = self._presets[orig_i]
-            val = float(scores[orig_i])
+            val = float(rep_scores[loc_i])
+            gid = int(self._group_ids[orig_i])
+            also_in, also_in_text = self._format_also_in(orig_i, gid)
             results.append(
                 {
                     "rank": rank,
@@ -167,6 +216,9 @@ class PresetSearchEngine:
                     "cosine": round(val, 4),
                     "preset_path": item["preset_path"],
                     "preview_wav_path": item["preview_wav"],
+                    "group_id": gid,
+                    "also_in": also_in,
+                    "also_in_text": also_in_text,
                 }
             )
         return results

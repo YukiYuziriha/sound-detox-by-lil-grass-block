@@ -21,6 +21,7 @@ from typing import Any, Callable
 import numpy as np
 
 from config import PROJECT_ROOT, AppConfig, load_config
+from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION
 
@@ -88,6 +89,10 @@ class PresetIndexer:
                 conn.execute("ALTER TABLE presets ADD COLUMN embedding_count INTEGER DEFAULT 1")
             if "fingerprints" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN fingerprints BLOB")
+            if "file_hash" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN file_hash TEXT DEFAULT ''")
+            if "content_hash" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN content_hash TEXT DEFAULT ''")
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             row = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
             if row is None or int(row["value"]) != FEATURE_VERSION:
@@ -427,8 +432,8 @@ class PresetIndexer:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT preset_path, preset_name, synth, library_name, extension, preview_wav,
-                       embedding, fingerprints
+                SELECT id, preset_path, preset_name, synth, library_name, extension, preview_wav,
+                       embedding, fingerprints, file_hash, content_hash
                 FROM presets
                 WHERE status = 'indexed' AND embedding IS NOT NULL AND fingerprints IS NOT NULL
                 ORDER BY id ASC
@@ -439,6 +444,8 @@ class PresetIndexer:
         anchor_to_preset: list[int] = []
         fp_chunks: list[np.ndarray] = []
         clap_vecs: list[np.ndarray] = []
+        hashes: list[tuple[str, str]] = []
+        hash_updates: list[tuple[str, str, int]] = []
 
         for r in rows:
             fps = np.frombuffer(r["fingerprints"], dtype=np.float16)
@@ -446,20 +453,42 @@ class PresetIndexer:
             if fps.size == 0 or fps.size % FEATURE_DIM != 0 or clap.size == 0:
                 continue
             fps = fps.reshape(-1, FEATURE_DIM)
+            preset_path_str = str(r["preset_path"])
+            synth_str = str(r["synth"])
+            file_hash = str(r["file_hash"] or "")
+            content_hash = str(r["content_hash"] or "")
+            if not file_hash or not content_hash:
+                file_hash, content_hash = compute_preset_hashes(Path(preset_path_str), synth_str)
+                if file_hash or content_hash:
+                    hash_updates.append((file_hash, content_hash, int(r["id"])))
+
             preset_idx = len(presets_meta)
             presets_meta.append(
                 {
-                    "preset_path": str(r["preset_path"]),
+                    "preset_path": preset_path_str,
                     "preset_name": str(r["preset_name"]),
-                    "synth": str(r["synth"]),
+                    "synth": synth_str,
                     "library_name": str(r["library_name"]),
                     "extension": str(r["extension"]),
                     "preview_wav": str(r["preview_wav"]),
                 }
             )
+            hashes.append((file_hash, content_hash))
             fp_chunks.append(fps)
             clap_vecs.append(clap)
             anchor_to_preset.extend([preset_idx] * fps.shape[0])
+
+        if hash_updates:
+            with self._connect() as conn:
+                conn.executemany(
+                    "UPDATE presets SET file_hash = ?, content_hash = ? WHERE id = ?",
+                    hash_updates,
+                )
+                conn.commit()
+
+        group_ids, duplicate_groups = group_duplicates(hashes, fp_chunks, expected_anchors=len(ANCHOR_NOTES))
+        for item, gid in zip(presets_meta, group_ids):
+            item["group_id"] = int(gid)
 
         fp_mat = np.vstack(fp_chunks) if fp_chunks else np.zeros((0, FEATURE_DIM), dtype=np.float16)
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
@@ -471,6 +500,7 @@ class PresetIndexer:
             "feature_version": FEATURE_VERSION,
             "presets": presets_meta,
             "anchor_to_preset": anchor_to_preset,
+            "duplicate_groups": duplicate_groups,
         }
         (idx / "metadata.json.tmp").write_text(json.dumps(meta_payload), encoding="utf-8")
 
@@ -553,6 +583,11 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=None, help="Max pending presets to render in this run.")
     parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed presets.")
     parser.add_argument(
+        "--export-only",
+        action="store_true",
+        help="Re-export index files (fingerprints/clap/metadata + duplicate groups) without rendering.",
+    )
+    parser.add_argument(
         "--json-progress",
         action="store_true",
         help="Print one JSON object per progress update (used by SerumFinderSetup.exe).",
@@ -561,6 +596,12 @@ def main() -> int:
 
     cfg = load_config()
     indexer = PresetIndexer(config=cfg)
+    if args.export_only:
+        exported = indexer.export_index()
+        meta = json.loads((cfg.index_dir / "metadata.json").read_text(encoding="utf-8"))
+        dup_groups = len(meta.get("duplicate_groups", []))
+        print(f"Exported {exported} presets ({dup_groups} duplicate groups).")
+        return 0
     lock = threading.Lock()
 
     def _print_progress(info: dict[str, Any]) -> None:

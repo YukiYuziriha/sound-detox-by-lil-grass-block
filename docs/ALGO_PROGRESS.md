@@ -10,11 +10,12 @@
 | Stage | Feature Ver | 200-subset (T1 / T5 / T7) | Full library (T1 / T5 / T7) | Bass-low A0..D#2 (T1 / T5 / T7) | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Stage 0 — Baseline | 3 | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% | Initial baseline (`CLAP_WEIGHT=0.3`, `seed=1234`, `n=200`) |
+| Stage 1 — Collapse duplicates | 3 | 92.5% / 98.0% / 98.5% | 75.5% / 88.0% / 90.5% | 56.5% / 74.0% / 77.5% | 6 duplicate groups collapsed (no re-index); bass-low fp-only T1 +0.5% (66.0% -> 66.5%) |
 
 ## Stage Plan
 
 - [done] **Stage 0 — Baseline:** Set up `docs/ALGO_PROGRESS.md`. Run the benchmark on the 200-preset subset, on the full library and on the bass subset (extend the benchmark with a `--bass-low` mode if it lacks one). Record the numbers.
-- [pending] **Stage 1 — Collapse duplicate presets (no re-index):** Detect identical presets: same file hash, same Serum 1 FXP chunk, or same Serum 2 parameter tree, ignoring the name. Optionally treat fingerprint similarity > 0.99 at all anchors as a duplicate. Group them in `metadata.json`. In search, return one row per group, showing the other locations as "also in: ..." (extend the API response; keep old fields). Update the plugin row UI to show the extra locations compactly. Measure: count a hit if the true preset or any of its duplicates is returned.
+- [done] **Stage 1 — Collapse duplicate presets (no re-index):** Detect identical presets: same file hash, same Serum 1 FXP chunk, or same Serum 2 parameter tree, ignoring the name. Optionally treat fingerprint similarity > 0.99 at all anchors as a duplicate. Group them in `metadata.json`. In search, return one row per group, showing the other locations as "also in: ..." (extend the API response; keep old fields). Update the plugin row UI to show the extra locations compactly. Measure: count a hit if the true preset or any of its duplicates is returned.
 - [pending] **Stage 2 — Parameter tuning with the benchmark:** Sweep, one at a time and then jointly on the best values: `CLAP_WEIGHT` (0–0.6), `MAX_SHIFT` (3–5), `WINDOW_SEC` (0.45–0.8), `N_SEGMENTS`, `DB_RANGE` (40–70), bins per octave (12/24), and how scores are aggregated across anchors (max vs. a soft-max / top-2 mean). Use cached anchor audio so sweeps don't re-render. Ship only clear wins. If the change needs a `FEATURE_VERSION` bump, hold it for the next batched re-index.
 - [pending] **Stage 3 — Re-rank by re-rendering ("Refine"):** After the normal search, estimate the query's pitch (median YIN/pYIN over the sustained part), note length (onset to release) and loudness / velocity. Re-render the top 10–20 candidates with exactly that note, length and a velocity guess, using a crash-isolated render worker kept warm by the backend. Compare query vs. render with the same fingerprint (no shift search needed), maybe also a longer window, and re-order the candidates. Expose it as a backend option plus a plugin button "Refine" or an automatic second pass. Target: a large top-1 gain on near-duplicates and low basses, in <= 5 s. Measure on all three benchmark sets.
 - [pending] **Stage 4 — Velocity and stability robustness (batched re-index):** Render anchors at two or three velocities (for example 80 / 100 / 127), or at least at 100 and 127 (max over them). For unstable presets, render each anchor twice: detect instability by the similarity between the two renders; store both or a mean fingerprint with lower-weighted time detail. Batch these with any Stage 2 changes into one `FEATURE_VERSION` bump. Ask the user before the full re-index, then run it and re-benchmark.
@@ -79,3 +80,61 @@
 ### Decisions & What Is Next
 - **Stage 0 complete.** Cached query sets (`data/eval/queries-1234-200/` and `data/eval/queries-bass-low-1234-200/`) and CLAP caches are in place for reproducible cross-stage comparison.
 - **Next:** **Stage 1 — Collapse duplicate presets (no re-index)**: detect exact/near-exact duplicates across packs (file hash, FXP chunk, Serum 2 parameter tree, optionally fingerprint similarity > 0.99 across anchors), group them in `metadata.json`, return one row per group with `"also in: ..."` in the API and compact UI row, and re-measure on all three benchmark sets.
+
+---
+
+## Stage 1 — Collapse Duplicate Presets (No Re-index)
+
+### Plan
+- Add `src/duplicates.py` to detect duplicates by:
+  1. Raw file SHA-256 hash;
+  2. Serum 1 decompressed FXP chunk SHA-256 hash;
+  3. Serum 2 parameter tree SHA-256 hash (stripping metadata/name keys);
+  4. Acoustic fingerprint similarity `> 0.99` across all 10 anchors (`min_anchor_sim > 0.99`).
+- Cache `file_hash` and `content_hash` in SQLite `presets.db` and export `group_id` per preset + `duplicate_groups` into `metadata.json` via `PresetIndexer.export_index()` (no re-render / no `FEATURE_VERSION` bump; add `--export-only` CLI flag).
+- Update `PresetSearchEngine.search()` to filter by `synth_filter` and `exclude_arps` first, collapse valid results by `group_id` (keeping the highest-scoring member), and extend each result item with `"group_id"`, `"also_in"`, and `"also_in_text"` while keeping all existing fields intact.
+- Update `eval_matching.py` to count a hit if the target preset or any member of its group is returned (with `--no-collapse` toggle for comparison).
+- Update `BackendClient` + `PluginEditor` row UI to show `+N` duplicate badge and `"also in: ..."` subtitle + tooltip, rebuild `SerumFinder_VST3` and `SerumFinderSetup`.
+- Export updated `metadata.json`, run unit verification + all 3 benchmarks (`seed=1234`, `n=200`), record results, commit, and push.
+
+### What Was Done
+- Created `src/duplicates.py`:
+  - `compute_preset_hashes()` computes raw file SHA-256 plus synth-normalized content hash (decompressed Serum 1 FXP chunk or Serum 2 parameter tree with metadata/name keys stripped).
+  - `group_duplicates()` merges presets via Union-Find across identical file hashes, identical content hashes, and all-anchor fingerprint cosine similarity `> 0.99` (`min_anchor_sim > 0.99`).
+- Updated `src/indexer.py`:
+  - Lazily added `file_hash` and `content_hash` columns to SQLite `presets.db` without changing `FEATURE_VERSION` or triggering re-renders.
+  - Updated `export_index()` to cache hashes in SQLite and write `group_id` per preset + `duplicate_groups` into `metadata.json`.
+  - Added `--export-only` CLI flag to re-export `metadata.json` directly from existing DB rows.
+- Updated `src/search.py`:
+  - `PresetSearchEngine.search()` filters by `synth_filter` and `exclude_arps` first, then collapses valid candidates by `group_id` (selecting the highest-scoring valid member per group).
+  - Kept all existing API fields and added `"group_id"`, `"also_in"`, and `"also_in_text"`. Warm search latency measured at `310.4 ms` (< 0.5 s).
+- Updated `.claude/skills/eval-matching/scripts/eval_matching.py`:
+  - Added group-level rank computation (counting a hit if any member of the target preset's group is ranked) and `--no-collapse` flag.
+- Updated VST3 plugin UI (`plugin/Source/BackendClient.h`, `plugin/Source/BackendClient.cpp`, `plugin/Source/PluginEditor.cpp`):
+  - Parsed `also_in_text` and `also_in` count (`duplicateCount`).
+  - Added compact `+N` badge on duplicate rows, `"also in: ..."` subtitle prefix, and full tooltip listing all duplicate locations.
+  - Rebuilt `SerumFinder_VST3` and `SerumFinderSetup` in Release configuration (`Serum Finder.vst3` and `SerumFinderSetup.exe` updated in repo root).
+
+### Duplicate Inventory on Current Library (3,999 indexed presets)
+- Exact raw file hash duplicates: `0` groups
+- Exact decompressed Serum 1 FXP chunk duplicates: `0` groups
+- Exact stripped Serum 2 tree duplicates: `0` groups
+- All-anchor fingerprint similarity `> 0.99`: **6 duplicate groups** (all Serum 1; 5 groups within non-arp `3,760` presets -> `3,755` unique non-arp groups; 1 cross-arp/FX group `FX Tension Pulse [SN]` == `SQ Tension Pulse [SN]`):
+  1. `FX Tension Pulse [SN]` (`FX`) == `SQ Tension Pulse [SN]` (`Seq`)
+  2. `LD Dubrill [JD]` (`Leads`) == `LD Voxxy [JD]` (`Leads`)
+  3. `SYNTH Noise Clean [LFO]` == `SYNTH Noise Panning [LFO]` (`DefRock Sounds - ANALOG`)
+  4. `BASS Sub II` (`DefRock Sounds - DEEP HOUSE`) == `BASS Home` (`DefRock Sounds - GARRIX TRIBUTE`)
+  5. `[AM] Legendary Hard bass 3` == `[AM] Legendary Hard bass 8` (`Hard bass (27)`)
+  6. `[AM] Legendary House bass 29` == `[AM] Legendary House bass 4` (`House bass (36)`)
+
+### Benchmark Results (`FEATURE_VERSION=3`, `CLAP_WEIGHT=0.3`, `seed=1234`, `n=200`)
+
+| Suite | Pool / Groups | Blended (`w=0.3`) T1 / T5 / T7 (med) | Fingerprint-only T1 / T5 / T7 (med) | CLAP-only T1 / T5 / T7 (med) | Delta vs Stage 0 |
+| --- | --- | --- | --- | --- | --- |
+| 200-subset (`standard`) | 200 / 200 | **92.5% / 98.0% / 98.5%** (1) | 85.5% / 94.0% / 95.5% (1) | 60.5% / 80.5% / 82.5% (1) | Neutral (0.0 / 0.0 / 0.0 pp) |
+| Full library (`standard`) | 3760 / 3755 | **75.5% / 88.0% / 90.5%** (1) | 74.5% / 82.5% / 83.5% (1) | 31.0% / 45.0% / 49.5% (8) | Neutral (0.0 / 0.0 / 0.0 pp) |
+| Bass-low (`A0..D#2`) | 3760 / 3755 | **56.5% / 74.0% / 77.5%** (1) | **66.5%** / 78.5% / 81.0% (1) | 9.5% / 16.0% / 19.5% (54) | Blended neutral; fp-only T1 **+0.5 pp** |
+
+### Decisions & What Is Next
+- **Stage 1 complete.** Infrastructure for exact + acoustic duplicate collapsing is active end-to-end (indexer, search API, eval benchmark, VST3 UI). Notice that many "near-duplicate" patches in the library (e.g., `PAD Haze I` vs `PAD Haze II`, or `[AM] Legendary ReeseBass` variants) differ slightly more than `> 0.99` across all anchors (`0.95–0.985`), so they remain distinct results and are better resolved via parameter tuning (Stage 2) and re-render refinement (Stage 3).
+- **Next:** **Stage 2 — Parameter tuning with the benchmark** (`CLAP_WEIGHT`, `MAX_SHIFT`, `WINDOW_SEC`, `N_SEGMENTS`, `DB_RANGE`, bins/octave, anchor aggregation), sweeping first without re-rendering and holding any `FEATURE_VERSION`-bumping changes for the batched Stage 4 re-index.
