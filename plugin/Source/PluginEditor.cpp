@@ -425,14 +425,15 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     setLookAndFeel(&lookAndFeel);
     themeToggle.onClick = [this] { setDarkTheme(!gPal.dark); };
     addAndMakeVisible(themeToggle);
+    // Must exist before setSize(): setSize() calls resized(), which lays out brandButton.
+    brandButton = std::make_unique<BrandButton>();
+    brandButton->onClick = [this] { showAbout(true); };
+    addAndMakeVisible(*brandButton);
     setSize(820, 580);
     setResizable(true, true);
     setResizeLimits(680, 480, 1400, 1000);
 
     // Header
-    brandButton = std::make_unique<BrandButton>();
-    brandButton->onClick = [this] { showAbout(true); };
-    addAndMakeVisible(*brandButton);
 
     statusLabel.setText("Connecting to backend...", juce::dontSendNotification);
     statusLabel.setColour(juce::Label::textColourId, kTextMuted);
@@ -708,7 +709,9 @@ void SerumFinderAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds();
     auto header = area.removeFromTop(48).reduced(12, 8);
-    brandButton->setBounds(header.removeFromLeft(158));  // logo + title
+    auto brandArea = header.removeFromLeft(158);  // logo + title
+    if (brandButton != nullptr)
+        brandButton->setBounds(brandArea);
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds(getLocalBounds());
     themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
