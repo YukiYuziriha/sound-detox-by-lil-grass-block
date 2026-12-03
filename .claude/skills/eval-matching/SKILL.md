@@ -1,6 +1,6 @@
 ---
 name: eval-matching
-description: Run the Serum Finder preset-matching accuracy benchmark (top-1 / top-5, fingerprint-only, CLAP-only, optional CLAP-weight sweep). Use after any change to src/features.py, src/search.py, the CLAP blend weight, or the renderer, and before claiming a matching change is an improvement.
+description: Run the Serum Finder preset-matching accuracy benchmark (top-1 / top-5 / top-7, fingerprint-only, CLAP-only, optional CLAP-weight sweep, --subset, --bass-low). Use after any change to src/features.py, src/search.py, the CLAP blend weight, or the renderer, and before claiming a matching change is an improvement.
 ---
 
 # Preset-matching benchmark
@@ -17,12 +17,14 @@ From the repo root, always using the venv interpreter:
 
 Useful flags:
 - `-n 200 --seed 1234`: query count and seed (these are the defaults). Keep them fixed when comparing two versions.
-- `--sweep`: also reports top-1/top-5 for CLAP weights 0 to 1. Use this when tuning `PresetSearchEngine.CLAP_WEIGHT`.
+- `--subset 200`: rank against a deterministic 200-preset subset containing the queried presets.
+- `--bass-low`: query bass presets bounced on low non-anchor notes A0..D#2 (MIDI 21..39).
+- `--sweep`: also reports top-1/top-5/top-7 for CLAP weights 0 to 1. Use this when tuning `PresetSearchEngine.CLAP_WEIGHT`.
 - `--show-misses 20`: lists the worst top-1 misses with note, length, velocity and what won instead.
 - `--json out.json`: writes per-query ranks so two runs can be diffed.
-- `--rerender`: makes fresh bounces. Use it only when the preset library or the renderer changed.
+- `--rerender`: makes fresh bounces (and refreshes cached CLAP query embeddings). Use it only when the preset library or the renderer changed.
 
-Query bounces are cached in `data/eval/queries-<seed>-<n>/` (gitignored). Later runs only re-run the search, which takes minutes, not the rendering.
+Query bounces are cached in `data/eval/queries-<seed>-<n>/` (or `data/eval/queries-bass-low-<seed>-<n>/` for `--bass-low`, gitignored). Later runs only re-run the search, which takes seconds once CLAP embeddings are cached.
 
 ## Workflow for a matching change
 
