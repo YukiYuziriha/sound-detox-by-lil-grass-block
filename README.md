@@ -6,9 +6,13 @@ Local, offline audio-similarity preset finder for **Xfer Serum 1** (`.fxp`) and 
 
 Every preset is rendered (with its own FX, exactly as it ships) at 10 notes, C1..F#5 every 6 semitones, reloading the patch before each note. Each render becomes a fingerprint: a semitone-spaced constant-Q spectrogram of the first 0.6 s after the onset. A dropped sample is fingerprinted the same way and compared against every render, transposed by up to +-4 semitones, so it matches whatever note it was played on. That score is blended with CLAP similarity (`0.3` weight) of the preset preview, which helps rank near-identical patches.
 
-Matching accuracy on 187 random library presets bounced on non-anchor notes with random length (0.5-1.8 s), velocity and MP3 encoding: **94% correct preset at #1, 98% in the Top-5** (fingerprint alone 91%, CLAP alone 72%, the previous dry-render CLAP pipeline lower still).
+Matching accuracy (preset bounced on a random non-anchor note, random length 0.5-1.6 s and velocity, MP3), searched against a 4,000-preset library: **78% correct preset at #1, 97% in the Top-7**; for bass presets played low (A0..D#2) 60% / 80%, the rest of the Top-7 being near-identical basses. Against a 200-preset library the same test gives 94% at #1 (fingerprint alone 91%, CLAP alone 72%).
 
 Changing the fingerprint bumps `FEATURE_VERSION` in `src/features.py`; the indexer then re-renders the library automatically.
+
+## Indexing
+
+`SerumFinderSetup.exe` indexes the library right after **Install** (progress bar, ETA, Stop/resume), so the plugin itself only fingerprints the dropped sample (~0.2 s per search). Rendering is local, through the user's own Serum: about 1 h per 4,000 presets on 16 threads. It can also be run manually with `.venv\Scripts\python.exe index_library.py`; only new presets are rendered on later runs.
 
 ## Two VST3 Plugins (Load Anywhere in FL Studio)
 

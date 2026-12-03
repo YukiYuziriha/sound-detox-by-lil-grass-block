@@ -409,6 +409,112 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage)
     outMessage = "Uninstalled Serum Finder VST3 plugins from " + targetVst3Dir.getFullPathName();
     return true;
 }
+// Runs `python index_library.py --json-progress` and reports parsed progress lines.
+// Indexing is resumable, so stopping (or closing the installer) loses at most the presets in flight.
+class IndexRunner : public juce::Thread
+{
+public:
+    struct Progress
+    {
+        int total = 0, indexed = 0, failed = 0, pending = 0;
+        juce::String current, log;
+        bool done = false;
+    };
+
+    // Both are called on the indexer thread; the owner hops to the message thread itself.
+    std::function<void(const Progress&)> onProgress;
+    std::function<void(bool ok, const juce::String& message)> onFinished;
+
+    explicit IndexRunner(juce::File root) : juce::Thread("SerumFinderIndexer"), projectRoot(std::move(root)) {}
+    ~IndexRunner() override { stop(); }
+
+    void stop()
+    {
+        signalThreadShouldExit();
+        process.kill();
+        stopThread(5000);
+    }
+
+    void run() override
+    {
+        auto pyExe = projectRoot.getChildFile(".venv").getChildFile("Scripts").getChildFile("python.exe");
+        auto script = projectRoot.getChildFile("index_library.py");
+        if (!pyExe.existsAsFile() || !script.existsAsFile())
+        {
+            finish(false, "Python environment not found: " + pyExe.getFullPathName());
+            return;
+        }
+
+        juce::StringArray cmd { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" };
+        if (!process.start(cmd, juce::ChildProcess::wantStdOut))
+        {
+            finish(false, "Failed to start the indexer.");
+            return;
+        }
+
+        Progress last;
+        juce::String pending;
+        char buf[4096];
+        while (!threadShouldExit())
+        {
+            const int n = process.readProcessOutput(buf, (int) sizeof(buf));
+            if (n <= 0)
+            {
+                if (!process.isRunning())
+                    break;
+                wait(50);
+                continue;
+            }
+            pending += juce::String::fromUTF8(buf, n);
+            int nl;
+            while ((nl = pending.indexOfChar('\n')) >= 0)
+            {
+                auto line = pending.substring(0, nl).trim();
+                pending = pending.substring(nl + 1);
+                auto v = juce::JSON::parse(line);
+                if (!v.isObject())
+                    continue;
+                auto pick = [&v](const char* key, int fallback) {
+                    return v.hasProperty(key) ? (int) v[key] : fallback;
+                };
+                last.total = pick("total", last.total);
+                last.indexed = pick("indexed", last.indexed);
+                last.failed = pick("failed", last.failed);
+                last.pending = pick("pending", last.pending);
+                if (v.hasProperty("current_preset"))
+                    last.current = v["current_preset"].toString();
+                if (v.hasProperty("log"))
+                    last.log = v["log"].toString();
+                last.done = (bool) v.getProperty("done", false);
+                if (onProgress)
+                    onProgress(last);
+            }
+        }
+
+        if (threadShouldExit())
+        {
+            process.kill();
+            finish(false, "Indexing paused. Press Index Presets to continue where it stopped.");
+            return;
+        }
+        const auto code = process.getExitCode();
+        if (last.done && code == 0)
+            finish(true, "Library indexed: " + juce::String(last.indexed) + " presets ready"
+                             + (last.failed > 0 ? " (" + juce::String(last.failed) + " could not be rendered)." : "."));
+        else
+            finish(false, "Indexer stopped with exit code " + juce::String((int) code) + ". Last: " + last.log);
+    }
+
+private:
+    void finish(bool ok, const juce::String& message)
+    {
+        if (onFinished)
+            onFinished(ok, message);
+    }
+
+    juce::File projectRoot;
+    juce::ChildProcess process;
+};
 } // namespace
 
 class InstallerContentComponent : public juce::Component
@@ -416,7 +522,7 @@ class InstallerContentComponent : public juce::Component
 public:
     InstallerContentComponent()
     {
-        setSize(580, 470);
+        setSize(580, 560);
 
         titleLabel.setText("SERUM FINDER INSTALLER", juce::dontSendNotification);
         titleLabel.setFont(juce::Font(juce::FontOptions(19.0f, juce::Font::bold)));
@@ -468,7 +574,29 @@ public:
         statusLabel.setColour(juce::Label::textColourId, kTextMuted);
         addAndMakeVisible(statusLabel);
 
+        indexTitle.setText("Preset library index", juce::dontSendNotification);
+        indexTitle.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
+        indexTitle.setColour(juce::Label::textColourId, kTextMain);
+        addAndMakeVisible(indexTitle);
+        progressBar.setColour(juce::ProgressBar::foregroundColourId, kAccent);
+        progressBar.setColour(juce::ProgressBar::backgroundColourId, kPanelBg);
+        progressBar.setPercentageDisplay(true);
+        addAndMakeVisible(progressBar);
+        indexInfo.setColour(juce::Label::textColourId, kTextMuted);
+        indexInfo.setText("Every preset is rendered once (locally, through your Serum) so the plugin can match samples instantly. "
+                          "Runs after Install; can be paused and resumed.",
+                          juce::dontSendNotification);
+        indexInfo.setJustificationType(juce::Justification::topLeft);
+        addAndMakeVisible(indexInfo);
+        indexBtn.onClick = [this] { runner != nullptr ? stopIndexing() : startIndexing(); };
+        addAndMakeVisible(indexBtn);
+
         refreshAutoDetect();
+    }
+
+    ~InstallerContentComponent() override
+    {
+        runner.reset();  // kills the indexer process; progress so far is kept
     }
 
     void paint(juce::Graphics& g) override
@@ -513,6 +641,15 @@ public:
 
         body.removeFromTop(12);
         statusLabel.setBounds(body.removeFromTop(28));
+
+        body.removeFromTop(10);
+        auto idxHeader = body.removeFromTop(26);
+        indexBtn.setBounds(idxHeader.removeFromRight(130).reduced(0, 1));
+        indexTitle.setBounds(idxHeader);
+        body.removeFromTop(6);
+        progressBar.setBounds(body.removeFromTop(20));
+        body.removeFromTop(6);
+        indexInfo.setBounds(body.removeFromTop(44));
     }
 
 private:
@@ -543,6 +680,80 @@ private:
                                  msg);
         statusLabel.setColour(juce::Label::textColourId, ok ? kAccentGreen : juce::Colour(0xfff87171));
         statusLabel.setText(msg, juce::dontSendNotification);
+        if (ok && runner == nullptr)
+            startIndexing();
+    }
+
+    void startIndexing()
+    {
+        runner = std::make_unique<IndexRunner>(env.projectRoot);
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        runner->onProgress = [safe](const IndexRunner::Progress& p) {
+            juce::MessageManager::callAsync([safe, p] {
+                if (safe != nullptr)
+                    safe->showProgress(p);
+            });
+        };
+        runner->onFinished = [safe](bool ok, const juce::String& message) {
+            juce::MessageManager::callAsync([safe, ok, message] {
+                if (safe != nullptr)
+                    safe->indexingFinished(ok, message);
+            });
+        };
+        indexStartMs = juce::Time::getMillisecondCounterHiRes();
+        doneAtStart = -1;
+        progressValue = -1.0;  // indeterminate until the first counts arrive
+        indexBtn.setButtonText("Stop");
+        indexInfo.setColour(juce::Label::textColourId, kTextMuted);
+        indexInfo.setText("Scanning preset folders...", juce::dontSendNotification);
+        runner->startThread();
+    }
+
+    void stopIndexing()
+    {
+        indexBtn.setEnabled(false);
+        indexInfo.setText("Stopping...", juce::dontSendNotification);
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        juce::MessageManager::callAsync([safe] {
+            if (safe != nullptr && safe->runner != nullptr)
+                safe->runner->stop();  // run() then reports "paused" through onFinished
+        });
+    }
+
+    void showProgress(const IndexRunner::Progress& p)
+    {
+        if (runner == nullptr || p.total <= 0)
+            return;
+        const int done = p.indexed + p.failed;
+        if (doneAtStart < 0)
+        {
+            doneAtStart = done;
+            indexStartMs = juce::Time::getMillisecondCounterHiRes();
+        }
+        progressValue = juce::jlimit(0.0, 1.0, (double) done / (double) p.total);
+
+        juce::String eta;
+        const double elapsedSec = (juce::Time::getMillisecondCounterHiRes() - indexStartMs) / 1000.0;
+        const int doneThisRun = done - doneAtStart;
+        if (doneThisRun >= 20 && elapsedSec > 5.0)
+        {
+            const int remainingMin = (int) std::ceil((p.total - done) * (elapsedSec / doneThisRun) / 60.0);
+            eta = "  ~" + juce::String(juce::jmax(1, remainingMin)) + " min left";
+        }
+        indexInfo.setText(juce::String(p.indexed) + " / " + juce::String(p.total) + " presets indexed" + eta
+                              + "\n" + (p.current.isNotEmpty() ? p.current : p.log),
+                          juce::dontSendNotification);
+    }
+
+    void indexingFinished(bool ok, const juce::String& message)
+    {
+        runner.reset();
+        indexBtn.setEnabled(true);
+        indexBtn.setButtonText("Index Presets");
+        if (ok)
+            progressValue = 1.0;
+        indexInfo.setColour(juce::Label::textColourId, ok ? kAccentGreen : kTextMuted);
+        indexInfo.setText(message, juce::dontSendNotification);
     }
 
     void onUninstallClicked()
@@ -583,6 +794,13 @@ private:
     juce::TextButton vst3DirBtn { "..." }, s1PluginBtn { "..." }, s2PluginBtn { "..." }, s1LibBtn { "..." }, s2LibBtn { "..." };
     juce::TextButton installBtn { "Install" }, detectBtn { "Auto-Detect" }, uninstallBtn { "Uninstall" };
     juce::Label statusLabel;
+    juce::Label indexTitle, indexInfo;
+    double progressValue = 0.0;
+    juce::ProgressBar progressBar { progressValue };
+    juce::TextButton indexBtn { "Index Presets" };
+    std::unique_ptr<IndexRunner> runner;
+    double indexStartMs = 0.0;
+    int doneAtStart = -1;
     std::unique_ptr<juce::FileChooser> chooser;
 };
 

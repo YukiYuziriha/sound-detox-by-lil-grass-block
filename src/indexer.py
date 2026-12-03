@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from config import AppConfig, load_config
+from config import PROJECT_ROOT, AppConfig, load_config
 from src.embedder import ClapEmbedder
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION
 
@@ -230,6 +230,7 @@ class PresetIndexer:
 
             proc = subprocess.Popen(
                 [sys.executable, "-u", "-m", "src.render_worker", str(manifest_path)],
+                cwd=str(PROJECT_ROOT),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -551,19 +552,36 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Batch index Serum 1 & Serum 2 presets.")
     parser.add_argument("--limit", type=int, default=None, help="Max pending presets to render in this run.")
     parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed presets.")
+    parser.add_argument(
+        "--json-progress",
+        action="store_true",
+        help="Print one JSON object per progress update (used by SerumFinderSetup.exe).",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
     indexer = PresetIndexer(config=cfg)
+    lock = threading.Lock()
 
     def _print_progress(info: dict[str, Any]) -> None:
-        if info.get("log"):
-            line = str(info["log"])
-            enc = sys.stdout.encoding or "utf-8"
-            print(line.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
+        with lock:
+            if args.json_progress:
+                payload = {
+                    k: info.get(k)
+                    for k in ("total", "pending", "rendered", "indexed", "failed", "current_preset", "log")
+                    if k in info
+                }
+                print(json.dumps(payload, ensure_ascii=True), flush=True)
+            elif info.get("log"):
+                line = str(info["log"])
+                enc = sys.stdout.encoding or "utf-8"
+                print(line.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
     counts = indexer.run(limit=args.limit, retry_failed=args.retry_failed, progress_cb=_print_progress)
-    print(f"Summary: {counts}")
+    if args.json_progress:
+        print(json.dumps({**counts, "done": True}), flush=True)
+    else:
+        print(f"Summary: {counts}")
     return 0
 
 
