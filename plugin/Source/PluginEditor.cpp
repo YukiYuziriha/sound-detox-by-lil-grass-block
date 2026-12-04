@@ -450,7 +450,7 @@ private:
 };
 
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
-    : AudioProcessorEditor(&p), audioProcessor(p)
+    : AudioProcessorEditor(&p), audioProcessor(p), uiState(p.getUiState())
 {
     queryFormatManager.registerBasicFormats();
     static bool themePreferenceLoaded = false;
@@ -468,14 +468,14 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     brandButton = std::make_unique<BrandButton>();
     brandButton->onClick = [this] { showAbout(true); };
     addAndMakeVisible(*brandButton);
-    setSize(820, 580);
+    setSize(juce::jlimit(680, 1400, uiState->editorWidth), juce::jlimit(480, 1000, uiState->editorHeight));
     setResizable(true, true);
     setResizeLimits(680, 480, 1400, 1000);
 
     // Header
 
-    statusLabel.setText("Connecting to backend...", juce::dontSendNotification);
-    statusLabel.setColour(juce::Label::textColourId, kTextMuted);
+    statusLabel.setText(uiState->statusText, juce::dontSendNotification);
+    statusLabel.setColour(juce::Label::textColourId, colourForTone(uiState->statusTone));
     statusLabel.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(statusLabel);
 
@@ -500,8 +500,8 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(browseAudioBtn);
 
     inputPlayPauseBtn.onClick = [this] {
-        if (loadedSampleFile.existsAsFile())
-            togglePlayFile(loadedSampleFile, "loaded sample: " + loadedSampleFile.getFileName());
+        if (uiState->loadedSampleFile.existsAsFile())
+            togglePlayFile(uiState->loadedSampleFile, "loaded sample: " + uiState->loadedSampleFile.getFileName());
     };
     inputPlayPauseBtn.setEnabled(false);
     addChildComponent(inputPlayPauseBtn);
@@ -529,13 +529,15 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     synthFilterBox.addItem("All Synths", 1);
     synthFilterBox.addItem("Serum 1", 2);
     synthFilterBox.addItem("Serum 2", 3);
-    synthFilterBox.setSelectedId(1, juce::dontSendNotification);
+    synthFilterBox.setSelectedId(juce::jlimit(1, 3, uiState->synthFilterId), juce::dontSendNotification);
+    synthFilterBox.onChange = [this] { uiState->synthFilterId = synthFilterBox.getSelectedId(); };
     addAndMakeVisible(synthFilterBox);
 
-    excludeArpsToggle.setToggleState(true, juce::dontSendNotification);
+    excludeArpsToggle.setToggleState(uiState->excludeArps, juce::dontSendNotification);
     excludeArpsToggle.onClick = [this] {
-        if (loadedSampleFile.existsAsFile() && loadedSampleValid && !isSearching)
-            runSearchForFile(loadedSampleFile);
+        uiState->excludeArps = excludeArpsToggle.getToggleState();
+        if (uiState->loadedSampleFile.existsAsFile() && uiState->loadedSampleValid && !uiState->isSearching)
+            runSearchForFile(uiState->loadedSampleFile);
     };
     addAndMakeVisible(excludeArpsToggle);
 
@@ -543,21 +545,22 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(topKLabel);
 
     topKSlider.setRange(1, 20, 1);
-    topKSlider.setValue(7, juce::dontSendNotification);
+    topKSlider.setValue(juce::jlimit(1, 20, uiState->topK), juce::dontSendNotification);
     topKSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     topKSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 36, 22);
+    topKSlider.onValueChange = [this] { uiState->topK = juce::roundToInt(topKSlider.getValue()); };
     addAndMakeVisible(topKSlider);
 
     searchNowBtn.getProperties().set(sf::kRole, sf::kPrimary);
     searchNowBtn.setEnabled(false);
     searchNowBtn.onClick = [this] {
-        if (loadedSampleFile.existsAsFile() && loadedSampleValid)
-            runSearchForFile(loadedSampleFile);
+        if (uiState->loadedSampleFile.existsAsFile() && uiState->loadedSampleValid)
+            runSearchForFile(uiState->loadedSampleFile);
     };
     addAndMakeVisible(searchNowBtn);
 
-    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer or your DAW browser.", juce::dontSendNotification);
-    queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
+    queryInfoLabel.setText(uiState->queryInfoText, juce::dontSendNotification);
+    queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
     addAndMakeVisible(queryInfoLabel);
 
     resultsListBox.setModel(this);
@@ -614,7 +617,14 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     sendLookAndFeelChange();  // slider text boxes were created before they had a parent with our look
 
     populateLocalDefaults();
-    switchTab(ActiveTab::Search);
+    if (uiState->loadedSampleFile.existsAsFile()
+        && uiState->loadedWaveformPeaks.empty()
+        && uiState->loadedSampleError.isEmpty())
+    {
+        analyzeLoadedSampleFile(uiState->loadedSampleFile);
+    }
+    syncSearchControlsFromState();
+    switchTab(uiState->activeTab == 1 ? ActiveTab::Settings : ActiveTab::Search);
     updateBackendHealthAsync(true);
     loadConfigAsync();
     startTimerHz(5);
@@ -705,48 +715,54 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(gPal.border);
     g.fillRect(0, 48, getWidth(), 1);
 
-    if (activeTab == ActiveTab::Search)
+    if (uiState != nullptr && uiState->activeTab == 0)
     {
         auto dropZone = juce::Rectangle<float>(14.0f, 58.0f, static_cast<float>(getWidth() - 28), 104.0f);
         g.setColour(isDragOver ? kRowSelected : kPanelBg);
         g.fillRoundedRectangle(dropZone, 8.0f);
 
+        const auto& sampleFile = uiState->loadedSampleFile;
+        const bool sampleValid = uiState->loadedSampleValid;
+        const double sampleDur = uiState->loadedSampleDurationSec;
+        const auto& sampleErr = uiState->loadedSampleError;
+        const auto& peaks = uiState->loadedWaveformPeaks;
+
         juce::Colour borderCol = gPal.border;
         if (isDragOver)
             borderCol = kAccent;
-        else if (loadedSampleFile.existsAsFile())
-            borderCol = loadedSampleValid ? kAccentGreen : gPal.warning;
+        else if (sampleFile.existsAsFile())
+            borderCol = sampleValid ? kAccentGreen : gPal.warning;
 
         g.setColour(borderCol);
-        g.drawRoundedRectangle(dropZone, 8.0f, (isDragOver || loadedSampleFile.existsAsFile()) ? 1.8f : 1.0f);
+        g.drawRoundedRectangle(dropZone, 8.0f, (isDragOver || sampleFile.existsAsFile()) ? 1.8f : 1.0f);
 
         auto topInfo = dropZone.reduced(14.0f, 8.0f).withTrimmedBottom(40.0f);
-        if (loadedSampleFile.existsAsFile())
+        if (sampleFile.existsAsFile())
         {
             topInfo.removeFromLeft(46.0f); // space for inputPlayPauseBtn left of waveform
             auto titleRect = topInfo.removeFromTop(20.0f).toNearestInt();
-            g.setColour(loadedSampleValid ? kAccentGreen : gPal.warning);
+            g.setColour(sampleValid ? kAccentGreen : gPal.warning);
             g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
-            juce::String durText = loadedSampleDurationSec > 0.0
-                                       ? (" (" + juce::String(loadedSampleDurationSec, 2) + "s)")
+            juce::String durText = sampleDur > 0.0
+                                       ? (" (" + juce::String(sampleDur, 2) + "s)")
                                        : "";
-            juce::String headerLine = loadedSampleValid
-                                          ? ("Loaded: " + loadedSampleFile.getFileName() + durText + "  |  Drop another file to replace")
-                                          : (loadedSampleError.isNotEmpty()
-                                                 ? loadedSampleError
-                                                 : ("Too long: " + loadedSampleFile.getFileName() + durText + " > 20s max - trim & replace"));
+            juce::String headerLine = sampleValid
+                                          ? ("Loaded: " + sampleFile.getFileName() + durText + "  |  Drop another file to replace")
+                                          : (sampleErr.isNotEmpty()
+                                                 ? sampleErr
+                                                 : ("Too long: " + sampleFile.getFileName() + durText + " > 20s max - trim & replace"));
             g.drawText(headerLine, titleRect, juce::Justification::centredLeft, true);
 
-            if (!loadedWaveformPeaks.empty() && topInfo.getHeight() >= 10.0f)
+            if (!peaks.empty() && topInfo.getHeight() >= 10.0f)
             {
-                const int nBars = static_cast<int>(loadedWaveformPeaks.size());
+                const int nBars = static_cast<int>(peaks.size());
                 const float barW = topInfo.getWidth() / static_cast<float>(nBars);
                 const float midY = topInfo.getCentreY();
                 const float halfH = juce::jmax(4.0f, topInfo.getHeight() * 0.45f);
-                g.setColour(loadedSampleValid ? kAccent.withAlpha(0.75f) : gPal.warning.withAlpha(0.6f));
+                g.setColour(sampleValid ? kAccent.withAlpha(0.75f) : gPal.warning.withAlpha(0.6f));
                 for (int i = 0; i < nBars; ++i)
                 {
-                    const float h = juce::jmax(2.0f, loadedWaveformPeaks[static_cast<size_t>(i)] * halfH * 2.0f);
+                    const float h = juce::jmax(2.0f, peaks[static_cast<size_t>(i)] * halfH * 2.0f);
                     g.fillRoundedRectangle(topInfo.getX() + static_cast<float>(i) * barW,
                                            midY - h * 0.5f,
                                            juce::jmax(1.5f, barW - 1.5f),
@@ -767,6 +783,12 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
 
 void SerumFinderAudioProcessorEditor::resized()
 {
+    if (uiState != nullptr && getWidth() >= 680 && getHeight() >= 480)
+    {
+        uiState->editorWidth = getWidth();
+        uiState->editorHeight = getHeight();
+    }
+
     auto area = getLocalBounds();
     auto header = area.removeFromTop(48).reduced(12, 8);
     if (brandButton != nullptr)
@@ -781,7 +803,7 @@ void SerumFinderAudioProcessorEditor::resized()
 
     auto content = area.reduced(14, 10);
 
-    if (activeTab == ActiveTab::Search)
+    if (uiState == nullptr || uiState->activeTab == 0)
     {
         auto dropBox = content.removeFromTop(104);
         auto dropTop = dropBox.reduced(14, 8).withTrimmedBottom(40);
@@ -847,7 +869,7 @@ void SerumFinderAudioProcessorEditor::resized()
 
 void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 {
-    activeTab = tab;
+    uiState->activeTab = static_cast<int>(tab);
     const bool isSearch = (tab == ActiveTab::Search);
 
     juce::Component* searchComps[] = {
@@ -856,7 +878,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
-    inputPlayPauseBtn.setVisible(isSearch && loadedSampleFile.existsAsFile());
+    inputPlayPauseBtn.setVisible(isSearch && uiState->loadedSampleFile.existsAsFile());
 
     juce::Component* settingsComps[] = {
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,
@@ -915,7 +937,7 @@ void SerumFinderAudioProcessorEditor::filesDropped(const juce::StringArray& file
 
 int SerumFinderAudioProcessorEditor::getNumRows()
 {
-    return matches.size();
+    return uiState->matches.size();
 }
 
 void SerumFinderAudioProcessorEditor::paintListBoxItem(int, juce::Graphics&, int, int, bool)
@@ -925,7 +947,7 @@ void SerumFinderAudioProcessorEditor::paintListBoxItem(int, juce::Graphics&, int
 juce::Component* SerumFinderAudioProcessorEditor::refreshComponentForRow(
     int rowNumber, bool isRowSelected, juce::Component* existingComponentToUpdate)
 {
-    if (rowNumber < 0 || rowNumber >= matches.size())
+    if (rowNumber < 0 || rowNumber >= uiState->matches.size())
     {
         delete existingComponentToUpdate;  // ListBox contract: no component for rows past the end
         return nullptr;
@@ -936,7 +958,7 @@ juce::Component* SerumFinderAudioProcessorEditor::refreshComponentForRow(
         delete existingComponentToUpdate;
         rowComp = new ResultRowComponent(*this);
     }
-    rowComp->update(rowNumber, matches.getReference(rowNumber), isRowSelected);
+    rowComp->update(rowNumber, uiState->matches.getReference(rowNumber), isRowSelected);
     return rowComp;
 }
 
@@ -947,12 +969,12 @@ void SerumFinderAudioProcessorEditor::listBoxItemDoubleClicked(int row, const ju
 
 bool SerumFinderAudioProcessorEditor::isPathCurrentlyPlaying(const juce::String& path) const
 {
-    return path.isNotEmpty() && audioProcessor.isPreviewPlaying() && currentlyPlayingPath == path;
+    return path.isNotEmpty() && audioProcessor.isPreviewPlaying() && uiState->currentlyPlayingPath == path;
 }
 
 void SerumFinderAudioProcessorEditor::updatePlaybackIcons()
 {
-    inputPlayPauseBtn.setPlaying(isPathCurrentlyPlaying(loadedSampleFile.getFullPathName()));
+    inputPlayPauseBtn.setPlaying(isPathCurrentlyPlaying(uiState->loadedSampleFile.getFullPathName()));
     resultsListBox.updateContent();
     resultsListBox.repaint();
 }
@@ -963,38 +985,38 @@ void SerumFinderAudioProcessorEditor::togglePlayFile(const juce::File& file, con
     if (isPathCurrentlyPlaying(full))
     {
         audioProcessor.stopPreview();
-        currentlyPlayingPath.clear();
-        queryInfoLabel.setText("Paused: " + displayLabel, juce::dontSendNotification);
+        uiState->currentlyPlayingPath.clear();
+        setQueryInfo("Paused: " + displayLabel, SerumFinderAudioProcessor::UiState::InfoTone::Muted);
         updatePlaybackIcons();
         return;
     }
 
     if (!audioProcessor.playPreviewFile(file))
     {
-        currentlyPlayingPath.clear();
-        queryInfoLabel.setText("Audio file missing or unreadable: " + full, juce::dontSendNotification);
+        uiState->currentlyPlayingPath.clear();
+        setQueryInfo("Audio file missing or unreadable: " + full, SerumFinderAudioProcessor::UiState::InfoTone::Warning);
         updatePlaybackIcons();
         return;
     }
 
-    currentlyPlayingPath = full;
-    queryInfoLabel.setText("Playing " + displayLabel, juce::dontSendNotification);
+    uiState->currentlyPlayingPath = full;
+    setQueryInfo("Playing " + displayLabel, SerumFinderAudioProcessor::UiState::InfoTone::Muted);
     updatePlaybackIcons();
 }
 
 void SerumFinderAudioProcessorEditor::playMatchAtRow(int row)
 {
-    if (row < 0 || row >= matches.size())
+    if (row < 0 || row >= uiState->matches.size())
         return;
-    const auto& m = matches.getReference(row);
+    const auto& m = uiState->matches.getReference(row);
     togglePlayFile(juce::File(m.previewWavPath), m.presetName + " (" + juce::String(m.scorePct, 1) + "%)");
 }
 
 void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)
 {
-    if (row < 0 || row >= matches.size())
+    if (row < 0 || row >= uiState->matches.size())
         return;
-    auto path = matches.getReference(row).presetPath;
+    auto path = uiState->matches.getReference(row).presetPath;
     juce::Thread::launch([aliveFlag = alive, client = backend, path] {
         if (aliveFlag->load(std::memory_order_acquire))
             client->revealFile(path);
@@ -1003,18 +1025,18 @@ void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)
 
 void SerumFinderAudioProcessorEditor::dragMatchAtRow(int row)
 {
-    if (isDraggingOut || row < 0 || row >= matches.size())
+    if (isDraggingOut || row < 0 || row >= uiState->matches.size())
         return;
-    auto path = matches.getReference(row).presetPath;
-    auto name = matches.getReference(row).presetName;
+    auto path = uiState->matches.getReference(row).presetPath;
+    auto name = uiState->matches.getReference(row).presetName;
     if (!juce::File(path).existsAsFile())
     {
-        queryInfoLabel.setText("Preset file missing: " + path, juce::dontSendNotification);
+        setQueryInfo("Preset file missing: " + path, SerumFinderAudioProcessor::UiState::InfoTone::Warning);
         return;
     }
 
     isDraggingOut = true;
-    queryInfoLabel.setText("Dragging preset into Serum: " + name, juce::dontSendNotification);
+    setQueryInfo("Dragging preset into Serum: " + name, SerumFinderAudioProcessor::UiState::InfoTone::Muted);
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
     performExternalDragDropOfFiles({ path }, false, this, [safeThis] {
         if (safeThis != nullptr)
@@ -1026,9 +1048,9 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 {
     tickCounter++;
 
-    if (currentlyPlayingPath.isNotEmpty() && !audioProcessor.isPreviewPlaying())
+    if (uiState->currentlyPlayingPath.isNotEmpty() && !audioProcessor.isPreviewPlaying())
     {
-        currentlyPlayingPath.clear();
+        uiState->currentlyPlayingPath.clear();
         updatePlaybackIcons();
     }
 
@@ -1043,20 +1065,21 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
     if (healthBusy->exchange(true))
         return;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend, busy = healthBusy, autoStartIfDown] {
+    juce::Thread::launch([safeThis, state = uiState, client = backend, busy = healthBusy, autoStartIfDown] {
         juce::var health;
         bool ok = client->checkHealth(health);
         if (!ok && autoStartIfDown)
             ok = client->ensureBackendStarted() && client->checkHealth(health);
         busy->store(false);
 
-        juce::MessageManager::callAsync([safeThis, ok, health] {
-            if (safeThis == nullptr)
-                return;
+        juce::MessageManager::callAsync([safeThis, state, ok, health] {
+            using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
             if (!ok)
             {
-                safeThis->statusLabel.setText("Backend offline (run server.py)", juce::dontSendNotification);
-                safeThis->statusLabel.setColour(juce::Label::textColourId, gPal.danger);
+                state->statusText = "Backend offline (run server.py)";
+                state->statusTone = Tone::Danger;
+                if (safeThis != nullptr)
+                    safeThis->setStatusInfo(state->statusText, state->statusTone);
                 return;
             }
             if (auto* obj = health.getDynamicObject())
@@ -1065,76 +1088,117 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
                 int s1 = static_cast<int>(obj->getProperty("serum1_count"));
                 int s2 = static_cast<int>(obj->getProperty("serum2_count"));
                 bool indexing = static_cast<bool>(obj->getProperty("indexing"));
-                safeThis->isIndexing = indexing;
-                safeThis->startIndexBtn.setEnabled(!indexing);
-                safeThis->stopIndexBtn.setEnabled(indexing);
-                safeThis->statusLabel.setText(
-                    "Online  |  Indexed: " + juce::String(total)
-                        + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")",
-                    juce::dontSendNotification);
-                safeThis->statusLabel.setColour(juce::Label::textColourId, kAccentGreen);
-                if (!safeThis->configLoaded)
-                    safeThis->loadConfigAsync();
+                state->statusText = "Online  |  Indexed: " + juce::String(total)
+                                    + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")";
+                state->statusTone = Tone::Success;
+                if (safeThis != nullptr)
+                {
+                    safeThis->isIndexing = indexing;
+                    safeThis->startIndexBtn.setEnabled(!indexing);
+                    safeThis->stopIndexBtn.setEnabled(indexing);
+                    safeThis->setStatusInfo(state->statusText, state->statusTone);
+                    if (!safeThis->configLoaded)
+                        safeThis->loadConfigAsync();
+                }
             }
         });
     });
 }
 
-void SerumFinderAudioProcessorEditor::clearLoadedSample()
+juce::Colour SerumFinderAudioProcessorEditor::colourForTone(SerumFinderAudioProcessor::UiState::InfoTone tone)
 {
-    audioProcessor.stopPreview();
-    currentlyPlayingPath.clear();
-    loadedSampleFile = juce::File();
-    loadedSampleDurationSec = 0.0;
-    loadedSampleValid = false;
-    loadedSamplePlayable = false;
-    loadedSampleError.clear();
-    loadedWaveformPeaks.clear();
-    matches.clear();
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    switch (tone)
+    {
+        case Tone::Success: return gPal.success;
+        case Tone::Warning: return gPal.warning;
+        case Tone::Danger:  return gPal.danger;
+        case Tone::Muted:
+        default:            return kTextMuted;
+    }
+}
+
+void SerumFinderAudioProcessorEditor::setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone)
+{
+    uiState->queryInfoText = text;
+    uiState->queryInfoTone = tone;
+    queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(tone));
+    queryInfoLabel.setText(text, juce::dontSendNotification);
+}
+
+void SerumFinderAudioProcessorEditor::setStatusInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone)
+{
+    uiState->statusText = text;
+    uiState->statusTone = tone;
+    statusLabel.setColour(juce::Label::textColourId, colourForTone(tone));
+    statusLabel.setText(text, juce::dontSendNotification);
+}
+
+void SerumFinderAudioProcessorEditor::syncSearchControlsFromState()
+{
+    const bool hasFile = uiState->loadedSampleFile.existsAsFile();
+    clearInputBtn.setEnabled(hasFile);
+    inputPlayPauseBtn.setEnabled(hasFile && uiState->loadedSamplePlayable);
+    inputPlayPauseBtn.setVisible(uiState->activeTab == 0 && hasFile);
+    inputPlayPauseBtn.setPlaying(hasFile && isPathCurrentlyPlaying(uiState->loadedSampleFile.getFullPathName()));
+    searchNowBtn.setButtonText(uiState->isSearching ? "Searching..." : "Search");
+    searchNowBtn.setEnabled(hasFile && uiState->loadedSampleValid && !uiState->isSearching);
+    queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
+    queryInfoLabel.setText(uiState->queryInfoText, juce::dontSendNotification);
     resultsListBox.updateContent();
     resultsListBox.repaint();
-    inputPlayPauseBtn.setPlaying(false);
-    inputPlayPauseBtn.setEnabled(false);
-    inputPlayPauseBtn.setVisible(false);
-    clearInputBtn.setEnabled(false);
-    searchNowBtn.setEnabled(false);
-    queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
-    queryInfoLabel.setText("Drop any sample (<= 20s) from Explorer or your DAW browser.", juce::dontSendNotification);
     repaint();
 }
 
-void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, bool autoSearch)
+void SerumFinderAudioProcessorEditor::clearLoadedSample()
 {
-    if (!file.existsAsFile())
-        return;
+    audioProcessor.stopPreview();
+    uiState->currentlyPlayingPath.clear();
+    uiState->searchGeneration++;
+    uiState->isSearching = false;
+    uiState->loadedSampleFile = juce::File();
+    uiState->loadedSampleDurationSec = 0.0;
+    uiState->loadedSampleValid = false;
+    uiState->loadedSamplePlayable = false;
+    uiState->loadedSampleError.clear();
+    uiState->loadedWaveformPeaks.clear();
+    uiState->matches.clear();
+    uiState->queryInfoText = "Drop any sample (<= 20s) from Explorer or your DAW browser.";
+    uiState->queryInfoTone = SerumFinderAudioProcessor::UiState::InfoTone::Muted;
+    syncSearchControlsFromState();
+}
 
-    loadedSampleFile = file;
-    loadedSampleDurationSec = 0.0;
-    loadedSampleValid = true;
-    loadedSamplePlayable = false;
-    loadedSampleError.clear();
-    loadedWaveformPeaks.clear();
+void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& file)
+{
+    uiState->loadedSampleFile = file;
+    uiState->loadedSampleDurationSec = 0.0;
+    uiState->loadedSampleValid = true;
+    uiState->loadedSamplePlayable = false;
+    uiState->loadedSampleError.clear();
+    uiState->loadedWaveformPeaks.clear();
 
     if (file.getSize() == 0)
     {
-        loadedSampleValid = false;
-        loadedSampleError = "Empty file: " + file.getFileName() + " (0 bytes)";
+        uiState->loadedSampleValid = false;
+        uiState->loadedSampleError = "Empty file: " + file.getFileName() + " (0 bytes)";
+        return;
     }
-    else if (auto reader = std::unique_ptr<juce::AudioFormatReader>(queryFormatManager.createReaderFor(file)))
+
+    if (auto reader = std::unique_ptr<juce::AudioFormatReader>(queryFormatManager.createReaderFor(file)))
     {
         if (reader->sampleRate > 0.0 && reader->lengthInSamples > 0)
         {
-            loadedSamplePlayable = true;
-            loadedSampleDurationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
-            if (loadedSampleDurationSec > 20.0)
-                loadedSampleValid = false;
+            uiState->loadedSamplePlayable = true;
+            uiState->loadedSampleDurationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+            if (uiState->loadedSampleDurationSec > 20.0)
+                uiState->loadedSampleValid = false;
 
             const int numBars = 96;
             const juce::int64 totalSamples = reader->lengthInSamples;
             const juce::int64 step = juce::jmax<juce::int64>(1, totalSamples / numBars);
             const int chunkSize = static_cast<int>(juce::jmin<juce::int64>(step, 2048));
             juce::AudioBuffer<float> tmpBuf(1, chunkSize);
-            loadedWaveformPeaks.reserve(numBars);
+            uiState->loadedWaveformPeaks.reserve(numBars);
             for (int b = 0; b < numBars; ++b)
             {
                 const juce::int64 startSample = static_cast<juce::int64>(b) * step;
@@ -1143,103 +1207,104 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
                 const int toRead = static_cast<int>(juce::jmin<juce::int64>(chunkSize, totalSamples - startSample));
                 reader->read(&tmpBuf, 0, toRead, startSample, true, false);
                 float pk = tmpBuf.getMagnitude(0, 0, toRead);
-                loadedWaveformPeaks.push_back(juce::jlimit(0.0f, 1.0f, pk));
+                uiState->loadedWaveformPeaks.push_back(juce::jlimit(0.0f, 1.0f, pk));
             }
         }
         else
         {
-            loadedSampleValid = false;
-            loadedSampleError = "Unreadable audio: " + file.getFileName() + " (0 samples)";
+            uiState->loadedSampleValid = false;
+            uiState->loadedSampleError = "Unreadable audio: " + file.getFileName() + " (0 samples)";
         }
     }
+}
 
-    clearInputBtn.setEnabled(true);
-    inputPlayPauseBtn.setEnabled(loadedSamplePlayable);
-    inputPlayPauseBtn.setVisible(activeTab == ActiveTab::Search);
-    inputPlayPauseBtn.setPlaying(isPathCurrentlyPlaying(file.getFullPathName()));
-    searchNowBtn.setEnabled(loadedSampleValid);
-    repaint();
+void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, bool autoSearch)
+{
+    if (!file.existsAsFile())
+        return;
 
-    if (!loadedSampleValid)
+    analyzeLoadedSampleFile(file);
+
+    if (!uiState->loadedSampleValid)
     {
-        queryInfoLabel.setColour(juce::Label::textColourId, gPal.warning);
-        if (loadedSampleError.isNotEmpty())
+        if (uiState->loadedSampleError.isNotEmpty())
         {
-            queryInfoLabel.setText(loadedSampleError, juce::dontSendNotification);
+            setQueryInfo(uiState->loadedSampleError, SerumFinderAudioProcessor::UiState::InfoTone::Warning);
         }
         else
         {
-            queryInfoLabel.setText(
-                "Sample is too long (" + juce::String(loadedSampleDurationSec, 1)
+            setQueryInfo(
+                "Sample is too long (" + juce::String(uiState->loadedSampleDurationSec, 1)
                     + "s). Max allowed is 20s - please trim it to avoid bugs.",
-                juce::dontSendNotification);
+                SerumFinderAudioProcessor::UiState::InfoTone::Warning);
         }
+        syncSearchControlsFromState();
         return;
     }
 
+    syncSearchControlsFromState();
     if (autoSearch)
         runSearchForFile(file);
 }
 
 void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
 {
-    if (isSearching || !file.existsAsFile())
+    if (uiState->isSearching || !file.existsAsFile())
         return;
 
-    if (loadedSampleFile != file)
+    if (uiState->loadedSampleFile != file)
     {
         loadSampleFile(file, false);
-        if (!loadedSampleValid)
+        if (!uiState->loadedSampleValid)
             return;
     }
 
-    isSearching = true;
-    searchNowBtn.setEnabled(false);
-    searchNowBtn.setButtonText("Searching...");
-    queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
     const int topK = juce::roundToInt(topKSlider.getValue());
     const int filterId = synthFilterBox.getSelectedId();
     const juce::String synthFilter = (filterId == 2) ? "serum1" : (filterId == 3 ? "serum2" : "all");
     const bool excludeArps = excludeArpsToggle.getToggleState();
 
-    queryInfoLabel.setText("Analyzing timbre & searching: " + file.getFileName() + "...", juce::dontSendNotification);
+    uiState->synthFilterId = filterId;
+    uiState->excludeArps = excludeArps;
+    uiState->topK = topK;
+    uiState->isSearching = true;
+    const juce::uint64 gen = ++uiState->searchGeneration;
+    setQueryInfo("Analyzing timbre & searching: " + file.getFileName() + "...", SerumFinderAudioProcessor::UiState::InfoTone::Muted);
+    syncSearchControlsFromState();
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, file, topK, synthFilter, excludeArps] {
-        if (!aliveFlag->load(std::memory_order_acquire))
-            return;
-
+    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, gen] {
+        // Keep running even if the DAW closes/hides the editor while the user opens Serum.
         client->ensureBackendStarted();
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
         juce::String err;
         bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, results, indexedTotal, err);
 
-        juce::MessageManager::callAsync([safeThis, ok, results, indexedTotal, err, file] {
-            if (safeThis == nullptr)
+        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, gen] {
+            if (state->searchGeneration != gen)
                 return;
-            safeThis->isSearching = false;
-            safeThis->searchNowBtn.setButtonText("Search");
-            safeThis->searchNowBtn.setEnabled(safeThis->loadedSampleValid);
+            state->isSearching = false;
+            using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
             if (!ok)
             {
-                safeThis->queryInfoLabel.setColour(juce::Label::textColourId, gPal.danger);
-                safeThis->queryInfoLabel.setText("Search error: " + err, juce::dontSendNotification);
-                return;
+                state->queryInfoText = "Search error: " + err;
+                state->queryInfoTone = Tone::Danger;
             }
-            safeThis->queryInfoLabel.setColour(juce::Label::textColourId, kTextMuted);
-            safeThis->matches = results;
-            safeThis->resultsListBox.updateContent();
-            safeThis->resultsListBox.repaint();
-            if (results.isEmpty())
-                safeThis->queryInfoLabel.setText("No matches (indexed presets: " + juce::String(indexedTotal)
-                                                   + "). Index libraries in the second tab first.",
-                                               juce::dontSendNotification);
             else
-                safeThis->queryInfoLabel.setText("Top " + juce::String(results.size())
-                                                   + " timbre matches for " + file.getFileName()
-                                                   + " (drag :: Drag into Serum)",
-                                               juce::dontSendNotification);
+            {
+                state->matches = results;
+                state->queryInfoTone = Tone::Muted;
+                if (results.isEmpty())
+                    state->queryInfoText = "No matches (indexed presets: " + juce::String(indexedTotal)
+                                           + "). Index libraries in the second tab first.";
+                else
+                    state->queryInfoText = "Top " + juce::String(results.size())
+                                           + " timbre matches for " + file.getFileName()
+                                           + " (drag :: Drag into Serum)";
+            }
+            if (safeThis != nullptr)
+                safeThis->syncSearchControlsFromState();
         });
     });
 }

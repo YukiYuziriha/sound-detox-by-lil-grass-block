@@ -123,6 +123,11 @@ private:
     void refreshTheme(const sf::Palette& oldPal);
     void applyThemeColours(const sf::Palette& oldPal);
     static void repaintAll(juce::Component& c);
+    static juce::Colour colourForTone(SerumFinderAudioProcessor::UiState::InfoTone tone);
+    void setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone);
+    void setStatusInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone);
+    void analyzeLoadedSampleFile(const juce::File& file);
+    void syncSearchControlsFromState();
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
     void updateBackendHealthAsync(bool autoStartIfDown);
@@ -148,6 +153,7 @@ private:
     void browseForFolder(juce::TextEditor& target, const juce::String& title);
 
     SerumFinderAudioProcessor& audioProcessor;
+    std::shared_ptr<SerumFinderAudioProcessor::UiState> uiState;
     // Shared with background HTTP threads, so a request still running when the editor
     // closes keeps the client alive instead of touching a destroyed member.
     std::shared_ptr<BackendClient> backend { std::make_shared<BackendClient>() };
@@ -159,21 +165,12 @@ private:
     sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
     sf::ThemeToggle themeToggle;
 
-    ActiveTab activeTab { ActiveTab::Search };
     bool isDragOver { false };
-    bool isSearching { false };
     bool isIndexing { false };
     bool isDraggingOut { false };
     bool configLoaded { false };
     int tickCounter { 0 };
     juce::AudioFormatManager queryFormatManager;
-    juce::File loadedSampleFile;
-    double loadedSampleDurationSec { 0.0 };
-    bool loadedSampleValid { false };
-    bool loadedSamplePlayable { false };
-    juce::String loadedSampleError;
-    std::vector<float> loadedWaveformPeaks;
-    juce::String currentlyPlayingPath;
 
     // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
@@ -195,7 +192,6 @@ private:
     juce::TextButton searchNowBtn { "Search" };
     juce::Label queryInfoLabel;
     juce::ListBox resultsListBox;
-    juce::Array<SearchMatch> matches;
 
     // Settings & Indexer view controls
     juce::Label s1PluginLbl { {}, "Serum 1 Plugin (.dll/.vst3):" };

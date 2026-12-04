@@ -143,18 +143,133 @@ juce::AudioProcessorEditor* SerumFinderAudioProcessor::createEditor()
 
 void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
-    const float g = previewGain.load(std::memory_order_relaxed);
-    destData.append(&g, sizeof(float));
+    auto* root = new juce::DynamicObject();
+    root->setProperty("version", 2);
+    root->setProperty("previewGain", static_cast<double>(previewGain.load(std::memory_order_relaxed)));
+
+    if (uiState != nullptr)
+    {
+        root->setProperty("synthFilterId", uiState->synthFilterId);
+        root->setProperty("excludeArps", uiState->excludeArps);
+        root->setProperty("topK", uiState->topK);
+        root->setProperty("loadedSamplePath", uiState->loadedSampleFile.getFullPathName());
+        root->setProperty("queryInfoText", uiState->queryInfoText);
+        root->setProperty("queryInfoTone", static_cast<int>(uiState->queryInfoTone));
+
+        juce::Array<juce::var> matchArr;
+        for (const auto& m : uiState->matches)
+        {
+            auto* mo = new juce::DynamicObject();
+            mo->setProperty("rank", m.rank);
+            mo->setProperty("presetName", m.presetName);
+            mo->setProperty("synth", m.synth);
+            mo->setProperty("libraryName", m.libraryName);
+            mo->setProperty("extension", m.extension);
+            mo->setProperty("scorePct", m.scorePct);
+            mo->setProperty("cosine", m.cosine);
+            mo->setProperty("presetPath", m.presetPath);
+            mo->setProperty("previewWavPath", m.previewWavPath);
+            mo->setProperty("alsoInText", m.alsoInText);
+            mo->setProperty("duplicateCount", m.duplicateCount);
+            matchArr.add(juce::var(mo));
+        }
+        root->setProperty("matches", matchArr);
+    }
+
+    auto jsonText = juce::JSON::toString(juce::var(root), true);
+    destData.append(jsonText.toRawUTF8(), jsonText.getNumBytesAsUTF8());
 }
 
 void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    if (data != nullptr && sizeInBytes == sizeof(float))
+    if (data == nullptr || sizeInBytes <= 0)
+        return;
+
+    // Backwards compatibility with v1 state (raw 4-byte float previewGain)
+    if (sizeInBytes == sizeof(float))
     {
         float g = 0.80f;
         std::memcpy(&g, data, sizeof(float));
         if (std::isfinite(g))
             setPreviewGain(g);
+        return;
+    }
+
+    auto text = juce::String::fromUTF8(static_cast<const char*>(data), sizeInBytes);
+    auto parsed = juce::JSON::parse(text);
+    auto* root = parsed.getDynamicObject();
+    if (root == nullptr)
+        return;
+
+    if (root->hasProperty("previewGain"))
+    {
+        const float g = static_cast<float>(static_cast<double>(root->getProperty("previewGain")));
+        if (std::isfinite(g))
+            setPreviewGain(g);
+    }
+
+    if (uiState == nullptr)
+        return;
+
+    if (root->hasProperty("synthFilterId"))
+        uiState->synthFilterId = juce::jlimit(1, 3, static_cast<int>(root->getProperty("synthFilterId")));
+    if (root->hasProperty("excludeArps"))
+        uiState->excludeArps = static_cast<bool>(root->getProperty("excludeArps"));
+    if (root->hasProperty("topK"))
+        uiState->topK = juce::jlimit(1, 20, static_cast<int>(root->getProperty("topK")));
+
+    uiState->loadedWaveformPeaks.clear();
+    uiState->loadedSampleDurationSec = 0.0;
+    uiState->loadedSampleError.clear();
+    uiState->loadedSamplePlayable = false;
+    uiState->loadedSampleValid = false;
+    uiState->loadedSampleFile = juce::File();
+
+    const auto samplePath = root->getProperty("loadedSamplePath").toString();
+    if (samplePath.isNotEmpty())
+    {
+        juce::File f(samplePath);
+        if (f.existsAsFile())
+        {
+            uiState->loadedSampleFile = f;
+            uiState->loadedSampleValid = f.getSize() > 0;
+        }
+    }
+
+    uiState->matches.clear();
+    if (auto* arr = root->getProperty("matches").getArray())
+    {
+        for (const auto& item : *arr)
+        {
+            if (auto* mo = item.getDynamicObject())
+            {
+                SearchMatch m;
+                m.rank = static_cast<int>(mo->getProperty("rank"));
+                m.presetName = mo->getProperty("presetName").toString();
+                m.synth = mo->getProperty("synth").toString();
+                m.libraryName = mo->getProperty("libraryName").toString();
+                m.extension = mo->getProperty("extension").toString();
+                m.scorePct = static_cast<double>(mo->getProperty("scorePct"));
+                m.cosine = static_cast<double>(mo->getProperty("cosine"));
+                m.presetPath = mo->getProperty("presetPath").toString();
+                m.previewWavPath = mo->getProperty("previewWavPath").toString();
+                m.alsoInText = mo->getProperty("alsoInText").toString();
+                m.duplicateCount = static_cast<int>(mo->getProperty("duplicateCount"));
+                uiState->matches.add(m);
+            }
+        }
+    }
+
+    if (root->hasProperty("queryInfoText"))
+    {
+        auto qtxt = root->getProperty("queryInfoText").toString();
+        if (qtxt.isNotEmpty())
+            uiState->queryInfoText = qtxt;
+    }
+    if (root->hasProperty("queryInfoTone"))
+    {
+        const int tone = juce::jlimit(0, 3, static_cast<int>(root->getProperty("queryInfoTone")));
+        uiState->queryInfoTone = static_cast<UiState::InfoTone>(tone);
     }
 }
 
