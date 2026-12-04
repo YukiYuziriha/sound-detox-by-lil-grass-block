@@ -1628,7 +1628,12 @@ public:
         vst3Row.setPath(env.defaultVst3Dir);
         s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum_x64.dll or Serum.vst3)", "*.dll;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
         s2Row.onChange = [this] { choose(true, "Select the Serum2.vst3 folder", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
-        vst3Row.onChange = [this] { choose(true, "Select the VST3 plugin folder", {}, [this](juce::File f) { vst3Row.setPath(f.getFullPathName()); }); };
+        vst3Row.onChange = [this] {
+            choose(true, "Select the VST3 plugin folder", {}, [this](juce::File f) {
+                vst3Row.setPath(f.getFullPathName());
+                refreshInUseWarning();
+            });
+        };
         for (auto* c : { &s1Row, &s2Row, &vst3Row })
             addAndMakeVisible(c);
 
@@ -1670,6 +1675,8 @@ public:
         recount();
         if (env.extractError.isNotEmpty())
             showError(env.extractError);
+        else
+            refreshInUseWarning();
         runPythonJob(PythonEnvJob::Mode::Check);
     }
 
@@ -1737,6 +1744,11 @@ public:
                        folderList.getBounds(), juce::Justification::centred);
         }
 
+        g.setColour(p.warning);
+        g.setFont(uiFont(12.5f));
+        g.drawText("If your DAW or Serum Finder is open, close it before installing - leaving it open can cause bugs.",
+                   dawHintArea, juce::Justification::centredLeft, true);
+
         g.setColour(p.border);
         g.fillRect(footerLine);
         g.setColour(p.muted);
@@ -1754,7 +1766,7 @@ public:
         installBtn.setBounds(footer.removeFromRight(150).reduced(0, 4));
         uninstallBtn.setBounds(footer.removeFromLeft(80).reduced(0, 8));
         summaryArea = footer.reduced(12, 0);
-        r.removeFromBottom(14);
+        r.removeFromBottom(12);
 
         pluginsTitle = r.removeFromTop(24);
         r.removeFromTop(4);
@@ -1762,12 +1774,14 @@ public:
         s2Row.setBounds(r.removeFromTop(34));
         r.removeFromTop(14);
 
+        dawHintArea = r.removeFromBottom(20);
+        r.removeFromBottom(4);
         cfaToggle.setBounds(r.removeFromBottom(24));
         r.removeFromBottom(6);
         destTitle = r.removeFromBottom(34);
         vst3Row.setBounds(destTitle);
         destTitle = r.removeFromBottom(24);
-        r.removeFromBottom(14);
+        r.removeFromBottom(10);
 
         auto ftitle = r.removeFromTop(24);
         addFolderBtn.setBounds(ftitle.removeFromRight(120).reduced(0, -2));
@@ -1893,6 +1907,15 @@ private:
         });
     }
 
+    void refreshInUseWarning()
+    {
+        const auto procs = findLockingProcesses(vst3Dir());
+        if (!procs.isEmpty())
+            showError(formatInUseMessage(vst3Dir()), true);
+        else if (forceCloseBtn.isVisible())
+            clearError();
+    }
+
     void handleForceClose()
     {
         forceCloseBtn.setEnabled(false);
@@ -1907,7 +1930,7 @@ private:
     juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
     juce::TextButton forceCloseBtn { "Force close" };
     juce::Label errorLabel;
-    juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, footerLine, summaryArea;
+    juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, dawHintArea, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
     int total = 0, alreadyIndexed = 0;
     bool installBusy = false;
