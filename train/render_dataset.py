@@ -700,6 +700,7 @@ def build_job_list(
     views: int,
     seed: int,
     include_arps: bool,
+    domain_filter: str = "all",
 ) -> list[dict[str, Any]]:
     """Build deterministic list of rendering jobs with strict zero-leakage split rules."""
     splits_data = json.loads(splits_path.read_text(encoding="utf-8"))
@@ -707,6 +708,8 @@ def build_job_list(
     rng = random.Random(seed)
 
     real_records = list(presets_dict.values())
+    if domain_filter != "all":
+        real_records = [r for r in real_records if r.get("domain", "core") == domain_filter]
     if not include_arps:
         real_records = [r for r in real_records if not r.get("is_arp", False)]
 
@@ -732,6 +735,7 @@ def build_job_list(
                 "preset_id": pid,
                 "source": "real",
                 "split": rec["split"],
+                "domain": str(rec.get("domain", "core")),
                 "pack_id": rec["pack_id"],
                 "synth": rec["synth"],
                 "preset_name": rec["preset_name"],
@@ -746,10 +750,20 @@ def build_job_list(
 
     # Strictly train-only bases for mutated_s1 and mutated_s2 (zero val/test leakage).
     train_s1 = [
-        r for r in presets_dict.values() if r["split"] == "train" and r["synth"] == "serum1" and not r.get("is_arp", False)
+        r
+        for r in presets_dict.values()
+        if r["split"] == "train"
+        and r["synth"] == "serum1"
+        and not r.get("is_arp", False)
+        and (domain_filter == "all" or r.get("domain", "core") == domain_filter)
     ]
     train_s2 = [
-        r for r in presets_dict.values() if r["split"] == "train" and r["synth"] == "serum2" and not r.get("is_arp", False)
+        r
+        for r in presets_dict.values()
+        if r["split"] == "train"
+        and r["synth"] == "serum2"
+        and not r.get("is_arp", False)
+        and (domain_filter == "all" or r.get("domain", "core") == domain_filter)
     ]
     if mutated_s1 > 0 and not train_s1:
         raise RuntimeError("No train-split Serum 1 presets found for mutated_s1.")
@@ -766,6 +780,7 @@ def build_job_list(
                 "preset_id": pid,
                 "source": "mutated_s1",
                 "split": "train",
+                "domain": str(base.get("domain", "core")),
                 "pack_id": "synthetic/mutated_s1",
                 "synth": "serum1",
                 "preset_name": f"{base['preset_name']}__mut{i:05d}",
@@ -788,6 +803,7 @@ def build_job_list(
                 "preset_id": pid,
                 "source": "mutated_s2",
                 "split": "train",
+                "domain": str(base.get("domain", "core")),
                 "pack_id": "synthetic/mutated_s2",
                 "synth": "serum2",
                 "preset_name": f"{base['preset_name']}__mut2_{i:05d}",
@@ -810,6 +826,7 @@ def build_job_list(
                 "preset_id": pid,
                 "source": "random_s1",
                 "split": split,
+                "domain": "synthetic",
                 "pack_id": "synthetic/random_s1",
                 "synth": "serum1",
                 "preset_name": f"random_s1_{i:05d}",
@@ -890,10 +907,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=PROJECT_ROOT / "data" / "train" / "dataset")
     ap.add_argument("--splits", type=Path, default=DEFAULT_SPLITS_PATH)
+    ap.add_argument("--domain", choices=("all", "core", "complex_new"), default="all", help="Optional domain filter.")
     ap.add_argument("--real-limit", type=int, default=None, help="Limit number of real presets (default: all).")
     ap.add_argument("--mutated-s1", type=int, default=3000, help="Number of mutated Serum 1 presets (train-only).")
-    ap.add_argument("--mutated-s2", type=int, default=1000, help="Number of mutated Serum 2 presets (train-only).")
-    ap.add_argument("--random-s1", type=int, default=3000, help="Number of random Serum 1 presets (80/10/10 split).")
+    ap.add_argument("--mutated-s2", type=int, default=3000, help="Number of mutated Serum 2 presets (train-only).")
+    ap.add_argument("--random-s1", type=int, default=0, help="Number of random Serum 1 presets (80/10/10 split).")
     ap.add_argument("--views", type=int, default=10, help="Views per preset (includes 1 exact repeat pair).")
     ap.add_argument("--workers", type=int, default=8, help="Parallel render worker processes.")
     ap.add_argument("--shard-size", type=int, default=100, help="Completed presets per shard.")
@@ -926,6 +944,7 @@ def main() -> int:
         views=args.views,
         seed=args.seed,
         include_arps=not args.no_arps,
+        domain_filter=args.domain,
     )
     pending_jobs = [j for j in all_jobs if j["preset_id"] not in done_ids]
 
@@ -1035,6 +1054,7 @@ def main() -> int:
                             "preset_id": job["preset_id"],
                             "source": job["source"],
                             "split": job["split"],
+                            "domain": job.get("domain", "core"),
                             "pack_id": job["pack_id"],
                             "synth": job["synth"],
                             "preset_name": job["preset_name"],

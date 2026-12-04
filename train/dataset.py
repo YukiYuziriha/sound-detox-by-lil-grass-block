@@ -106,6 +106,7 @@ class ShardAudioIndex:
                 "preset_id": pid,
                 "source": str(first["source"]),
                 "split": str(first["split"]),
+                "domain": str(first.get("domain", "core")),
                 "pack_id": str(first["pack_id"]),
                 "synth": str(first["synth"]),
                 "is_bass": bool(first.get("is_bass", False)),
@@ -288,9 +289,15 @@ class PresetBatchSampler(Sampler[list[tuple[int, int]]]):
 class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int]]):
     """Applies on-the-fly waveform augmentations (plus optional same-preset chord mixing)."""
 
-    def __init__(self, index: ShardAudioIndex, augmentor: WaveformAugmentor) -> None:
+    def __init__(
+        self,
+        index: ShardAudioIndex,
+        augmentor: WaveformAugmentor,
+        harmonic_chords: bool = False,
+    ) -> None:
         self.index = index
         self.augmentor = augmentor
+        self.harmonic_chords = bool(harmonic_chords)
 
     def __len__(self) -> int:
         return len(self.index.views)
@@ -300,7 +307,24 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int]]):
         prec = self.index.presets[p_idx]
         raw = self.index.get_clip(v_idx)
         sib_idxs = [si for si in prec["view_indices"] if si != v_idx]
-        sib_clips = [self.index.get_clip(si) for si in sib_idxs[:4]] if sib_idxs else None
+        if self.harmonic_chords and sib_idxs:
+            cur_note = int(self.index.views[v_idx].get("note", 60))
+            in_octave = []
+            other_distinct = []
+            same_note = []
+            for si in sib_idxs:
+                sn = int(self.index.views[si].get("note", 60))
+                diff = abs(sn - cur_note)
+                if 2 <= diff <= 12:
+                    in_octave.append(si)
+                elif diff > 0:
+                    other_distinct.append(si)
+                else:
+                    same_note.append(si)
+            ordered = in_octave + other_distinct + same_note
+            sib_clips = [self.index.get_clip(si) for si in ordered[:4]]
+        else:
+            sib_clips = [self.index.get_clip(si) for si in sib_idxs[:4]] if sib_idxs else None
 
         rng = np.random.default_rng()
         wav = self.augmentor.augment(raw, rng, chord_siblings=sib_clips)

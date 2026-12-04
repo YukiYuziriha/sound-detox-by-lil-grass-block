@@ -225,6 +225,8 @@ def evaluate_val_split(
     real_non_arp = lambda pr: pr["source"] == "real" and not pr["is_arp"]
     metrics = {
         "val_real": _run_subset(real_non_arp, bass_low_only=False),
+        "val_core": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain", "core") == "core", bass_low_only=False),
+        "val_complex": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain") == "complex_new", bass_low_only=False),
         "val_bass_low": _run_subset(lambda pr: real_non_arp(pr) and pr["is_bass"], bass_low_only=True),
         "val_random": _run_subset(lambda pr: pr["source"] == "random_s1", bass_low_only=False),
     }
@@ -242,6 +244,8 @@ def mine_online_hard_negatives(
     top_k: int = 15,
 ) -> dict[int, list[int]]:
     """Compute preset-level mean embeddings and return top-K closest non-identical neighbors."""
+    if len(train_index) < 2:
+        return {}
     frontend.eval()
     encoder.eval()
     pairs: list[tuple[int, int]] = []
@@ -296,8 +300,11 @@ def main() -> int:
     ap.add_argument("--max-views-per-preset", type=int, default=None)
     ap.add_argument("--max-shards", type=int, default=None)
     ap.add_argument("--aug-strength", choices=("full", "light", "none"), default="full")
+    ap.add_argument("--chord-aug-mode", choices=("v1", "harmonic"), default="v1")
     ap.add_argument("--hard-neg-prob", type=float, default=0.50)
-    ap.add_argument("--online-hn-interval", type=int, default=10)
+    ap.add_argument("--online-hn-start", type=int, default=3)
+    ap.add_argument("--online-hn-interval", type=int, default=5)
+    ap.add_argument("--no-preload-ram", action="store_true", help="Stream shard clips via LRU cache instead of preloading all into RAM.")
     ap.add_argument("--num-workers", type=int, default=2)
     ap.add_argument("--patience", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
@@ -313,20 +320,21 @@ def main() -> int:
     sources_set = None if args.sources.strip().lower() == "all" else {s.strip() for s in args.sources.split(",") if s.strip()}
 
     t_load = time.monotonic()
+    preload_ram = not args.no_preload_ram
     train_index = ShardAudioIndex(
         args.dataset_dir,
         splits={"train"},
         sources=sources_set,
         max_shards=args.max_shards,
         max_views_per_preset=args.max_views_per_preset,
-        preload_ram=True,
+        preload_ram=preload_ram,
     )
     val_index = ShardAudioIndex(
         args.dataset_dir,
         splits={"val"},
         sources=sources_set,
         max_shards=args.max_shards,
-        preload_ram=True,
+        preload_ram=preload_ram,
     )
     print(
         f"Loaded dataset in {time.monotonic() - t_load:.1f}s: "
@@ -353,8 +361,12 @@ def main() -> int:
         flush=True,
     )
 
-    augmentor = WaveformAugmentor(strength=args.aug_strength)
-    dataset = ContrastivePresetDataset(train_index, augmentor)
+    if args.chord_aug_mode == "harmonic":
+        augmentor = WaveformAugmentor(strength=args.aug_strength, chord_prob=0.25, chord_max_extra=3)
+        dataset = ContrastivePresetDataset(train_index, augmentor, harmonic_chords=True)
+    else:
+        augmentor = WaveformAugmentor(strength=args.aug_strength)
+        dataset = ContrastivePresetDataset(train_index, augmentor, harmonic_chords=False)
     sampler = PresetBatchSampler(
         train_index,
         batch_presets=args.batch_presets,
@@ -395,7 +407,11 @@ def main() -> int:
     for epoch in range(1, args.epochs + 1):
         t_ep = time.monotonic()
         sampler.set_epoch(epoch)
-        if args.online_hn_interval > 0 and epoch > 1 and (epoch - 1) % args.online_hn_interval == 0:
+        if (
+            args.online_hn_interval > 0
+            and epoch >= args.online_hn_start
+            and (epoch - args.online_hn_start) % args.online_hn_interval == 0
+        ):
             online_hn = mine_online_hard_negatives(train_index, frontend, encoder, device)
             if online_hn:
                 sampler.set_hard_negatives(online_hn)
@@ -451,6 +467,9 @@ def main() -> int:
                         "pool": args.pool,
                         "dropout": args.dropout,
                         "n_params": n_params,
+                        "chord_aug_mode": args.chord_aug_mode,
+                        "online_hn_start": args.online_hn_start,
+                        "online_hn_interval": args.online_hn_interval,
                     },
                     "val_metrics": val_metrics,
                 },
@@ -471,13 +490,18 @@ def main() -> int:
             f.write(json.dumps(rec) + "\n")
 
         vr = val_metrics["val_real"]
+        vc = val_metrics["val_core"]
+        vx = val_metrics["val_complex"]
         vb = val_metrics["val_bass_low"]
         vrand = val_metrics["val_random"]
+        rand_str = f" | rand(n={vrand['n']})={vrand['top1']:.1%}" if vrand["n"] > 0 else ""
         print(
             f"Ep {epoch:02d}/{args.epochs} | loss={train_loss:.4f} ({rec['elapsed_sec']:.1f}s) | "
             f"val_real(n={vr['n']})={vr['top1']:.1%}/{vr['top5']:.1%} | "
-            f"bass_low(n={vb['n']})={vb['top1']:.1%}/{vb['top5']:.1%} | "
-            f"rand(n={vrand['n']})={vrand['top1']:.1%}"
+            f"core(n={vc['n']})={vc['top1']:.1%} | "
+            f"complex(n={vx['n']})={vx['top1']:.1%} | "
+            f"bass_low(n={vb['n']})={vb['top1']:.1%}/{vb['top5']:.1%}"
+            + rand_str
             + (" *BEST*" if improved else ""),
             flush=True,
         )

@@ -220,8 +220,12 @@ class WaveformAugmentor:
         self,
         drum_bank_path: Path = DEFAULT_DRUM_BANK_PATH,
         strength: str = "full",
+        chord_prob: float | None = None,
+        chord_max_extra: int = 2,
     ) -> None:
         self.strength = strength
+        self.chord_prob = chord_prob
+        self.chord_max_extra = max(1, int(chord_max_extra))
         self.reverb_irs = _build_reverb_irs()
         self.drum_loops = load_or_build_drum_bank(drum_bank_path)
         self._eq_freqs = np.fft.rfftfreq(CLIP_SAMPLES, d=1.0 / SR)
@@ -268,16 +272,24 @@ class WaveformAugmentor:
             return align_and_pad_clip(y, CLIP_SAMPLES)
 
         light = self.strength == "light"
+        p_chord = self.chord_prob if self.chord_prob is not None else (0.05 if light else 0.15)
 
         # Optional chord layering using other views of the SAME preset (Stage 3 prep)
-        if chord_siblings and rng.random() < (0.05 if light else 0.15):
-            n_extra = 1 if rng.random() < 0.7 or len(chord_siblings) < 2 else 2
+        if chord_siblings and rng.random() < p_chord:
+            if self.chord_max_extra >= 3:
+                n_extra = int(rng.choice([1, 2, 3], p=[0.20, 0.50, 0.30]))
+            else:
+                n_extra = 1 if rng.random() < 0.7 or len(chord_siblings) < 2 else 2
+            n_pick = min(n_extra, self.chord_max_extra, len(chord_siblings))
+            strum = self.chord_max_extra >= 3 and rng.random() < 0.40
             y = y.copy()
-            for idx in rng.choice(len(chord_siblings), size=min(n_extra, len(chord_siblings)), replace=False):
+            for idx in rng.choice(len(chord_siblings), size=n_pick, replace=False):
                 sib = np.asarray(chord_siblings[int(idx)], dtype=np.float32)
                 sib_gain = float(10.0 ** (rng.uniform(-5.0, 0.0) / 20.0))
-                m = min(y.size, sib.size)
-                y[:m] = y[:m] + sib_gain * sib[:m]
+                delay = int(rng.uniform(0.0, 0.012) * SR) if strum else 0
+                if delay < y.size:
+                    m = min(y.size - delay, sib.size)
+                    y[delay : delay + m] = y[delay : delay + m] + sib_gain * sib[:m]
 
         # Random truncation (simulates short notes or cut tails)
         if rng.random() < (0.12 if light else 0.25):

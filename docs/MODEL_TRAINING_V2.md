@@ -8,8 +8,8 @@
 ## Stage Checklist
 
 - [done] **Stage 0: Environment, Serum 2 check, pack audit, zero-leakage split & v1 baseline** — Recreated `.venv-train` (`torch 2.14.1+cu126`, RTX 2060 `sm_75`), verified `Serum2.vst3 2.1.5` + `serum2_preset_loader 0.7.0` (`6.0–11.0`, `ALL_OK`), audited & SHA-256 deduplicated `7,627 -> 6,984` presets, generated zero-leakage `splits.json`, built `complex-heldout-200`, and measured v1 (`90.5%/95.0%/96.0%` combined Blend vs `72.5%` v3).
-- [pending] **Stage 1: Dataset generation** — Dry-run benchmark on expanded library, time/disk estimate, user approval (>2h job), and full resumable render into `data/train/dataset_v2`.
-- [pending] **Stage 2: Pipeline scaling & targeted complex-sound improvements** — RAM/hard-negative scaling and targeted feature/window/augmentation adjustments driven by Stage 0 failure analysis.
+- [done] **Stage 1: Dataset generation** — Completed full resumable render into `data/train/dataset_v2`: `139` shards, **`13,883 / 13,984` presets (`99.28%`)**, **`138,446` views**, **`7.96 GB`** (`real=6,946`, `mutated_s1=3,000`, `mutated_s2=2,988`, `random_s1=949`; `0` leaks, `100%` finite).
+- [done] **Stage 2: Pipeline scaling & targeted complex-sound improvements** — Added `domain` tracking in `ShardAudioIndex`, domain-stratified validation (`val_core` / `val_complex`, clean `val_random n=0` handling), `--no-preload-ram`, early/frequent online hard-negative mining (`start=3, interval=5`), and `--chord-aug-mode harmonic` (`p=0.25`, 1–3 octave-band voices + optional micro-strum).
 - [pending] **Stage 3: Pilot ablations & full training from scratch** — Compare architectures/capacities/window options on representative pilot subset, get user approval if >2h, and train winning v2 encoder from scratch on RTX 2060.
 - [pending] **Stage 4: Full evaluation (v2 vs v1)** — Export FP32 ONNX, verify PyTorch-vs-ONNX parity, benchmark CPU latency (4t/8t), evaluate across all suites + `complex-heldout-200`, and sweep blend weights / anchor count.
 - [pending] **Stage 5: Integration** — Integrate `models/timbre_encoder_v2.onnx`, bump `FEATURE_VERSION` `4 -> 5`, update `src/timbre.py` / `src/search.py` / `plugin/Installer/Main.cpp`, and verify scratch index + warm API search latency.
@@ -125,4 +125,54 @@
 4. **Slow-evolving `>1.0 s` hypothesis disproven as primary cause:** On `combined_full`, `late_rms_ratio` (`[1..2s] / [0..1s]`) was *lower* on misses (`0.651` Blend / `0.593` Model) than on hits (`0.786` / `0.794`), and `late_spec_drift` was identical (`0.260` vs `0.261`). Keeping the `1.0 s` analysis window as baseline (while optionally testing `1.5 s` only if cheap in Stage 3 pilot) is well supported.
 
 ### Next
-- **Stage 1:** Update `train/render_dataset.py` if needed (`val_random` `n=0` clean logging when `--random-s1 0`), run a ~60-preset dry run across old + `S2/iBenji` S1/S2 packs to measure throughput & disk, and get user approval before the full >2 h render into `data/train/dataset_v2`.
+- **Stage 3:** Run CPU ONNX latency sizing (`base_ch=32/40/48`, `emb_dim=192/256`), pilot ablations on a representative subset (`core` + `complex_new`, comparing `v1` vs `harmonic` chord augmentation & capacities), and full training from scratch on RTX 2060.
+
+---
+
+## Stage 1 — Dataset Generation (Dry-Run & Plan)
+
+### Pipeline Updates (`train/render_dataset.py`)
+- Propagated `"domain"` (`"core"`, `"complex_new"`, `"synthetic"`) into job specs and shard JSON metadata rows so Stage 2/3 validation tracks `val_core` vs `val_complex`.
+- Added `--domain {all,core,complex_new}` filter for domain-targeted dry runs.
+- Updated v2 defaults: `--mutated-s1 3000 --mutated-s2 3000 --random-s1 0` (leaving `random_s1` at `0` unless pilot ablations justify otherwise).
+
+### 100-Preset `complex_new` Dry-Run Benchmark
+- **Command:**
+  ```powershell
+  .\.venv\Scripts\python.exe -m train.render_dataset --out data/train/dry_run_v2 --splits data/train/splits.json --domain complex_new --real-limit 60 --mutated-s1 20 --mutated-s2 20 --random-s1 0 --views 10 --workers 8 --shard-size 25 --seed 42
+  ```
+- **Results:** `4` shards, **`98 / 100` presets succeeded (`978` views)** in `351.8 s` (`17.1 presets/min` overall including small-batch tail drain; **`37.4 presets/min`** steady-state at shard 2 / `75` presets):
+  - `real`: `59 / 60` (`588` views)
+  - `mutated_s1`: `20 / 20` (`200` views)
+  - `mutated_s2`: `19 / 20` (`190` views)
+  - Synth split: `64` Serum 2 + `34` Serum 1.
+- **Integrity, leak & resume verification:**
+  - `98 / 98` repeat pairs (`repeat_group == 0`) verified.
+  - `100%` finite waveforms (`std` `0.0059..0.7188`, mean `0.2138`).
+  - `0` `val`/`test` presets used as `mutated_s1`/`mutated_s2` bases; `978/978` rows tagged `"domain": "complex_new"`.
+  - Resume check skipped all `98` completed presets (`pending=2`, finishing in `19.7 s`).
+- **Measured footprint:** `55.14 MB` total = **`57.74 KB/view`** (**`0.563 MB/preset`** at 10 views).
+
+### Full Render Run (`data/train/dataset_v2` — Completed)
+- **Status:** Completed cleanly across `139` shards (`shard_00000..shard_00138`): **`13,883 / 13,984` presets (`99.28%` success)**, **`138,446` views**, **`7.96 GB`** (`8,153.8 MB`, `60.31 KB/view`; `134.91 GiB` free remaining on `C:`).
+- **Two-phase execution:** Initial 8-worker run completed `11,200` presets (all `5,877` Serum 2 jobs + `5,323` Serum 1 jobs, up to `41.7 presets/min`); resumed tail with `--workers 12` finished remaining `2,683` presets in `4,704.0 s` (`35.5 presets/min`).
+- **Source breakdown:** `real=6,946` (`38` failed = `0.54%`), `mutated_s1=3,000` (`0` failed), `mutated_s2=2,988` (`12` failed), `random_s1=949` (`51` failed).
+- **Split & domain breakdown:**
+  - `train`: `11,460` (`core=5,546`, `complex_new=5,151`, `synthetic=763`)
+  - `val`: `1,161` (`core=631`, `complex_new=445`, `synthetic=85`)
+  - `test`: `1,262` (`core=749`, `complex_new=412`, `synthetic=101`)
+  - Synths: `serum1=8,003`, `serum2=5,880`.
+- **Integrity checks:** `13,846 / 13,883` repeat pairs (`repeat_group == 0`), `0` missing `domain` rows, `0` `val`/`test` base leaks in `mutated_*`, `100%` finite waveforms (`std` `0.0016..0.8384`).
+
+---
+
+## Stage 2 — Pipeline Scaling & Targeted Complex-Sound Improvements
+
+- **RAM & scaling ([`train/dataset.py`](file:///C:/Users/rando/Desktop/serum-finder/train/dataset.py), [`train/train_encoder.py`](file:///C:/Users/rando/Desktop/serum-finder/train/train_encoder.py)):**
+  - `7.96 GB` (`13,883` presets, `float16`) fits comfortably inside `32 GB` system RAM (`preload_ram=True`); added `--no-preload-ram` CLI option for larger future datasets (`>20k` presets).
+  - Propagated `domain` into `ShardAudioIndex.presets` and split validation into `val_real`, `val_core`, `val_complex`, `val_bass_low`, and `val_random` (handling `val_random["n"] == 0` cleanly).
+- **Online hard-negative mining ([`train/train_encoder.py`](file:///C:/Users/rando/Desktop/serum-finder/train/train_encoder.py)):**
+  - Because `2,979` new `S2/iBenji` presets are absent from v1 `data/index/fingerprints.npy`, enabled earlier and more frequent online hard-negative mining defaults: `--online-hn-start 3 --online-hn-interval 5` (chunked `512`-row matmul across all train presets).
+- **Targeted chord augmentation ([`train/dataset.py`](file:///C:/Users/rando/Desktop/serum-finder/train/dataset.py), [`train/features_aug.py`](file:///C:/Users/rando/Desktop/serum-finder/train/features_aug.py)):**
+  - Driven by Stage 0 finding that `7 / 19` v1 complex misses were `chord` queries (`63.2%` T1), added `--chord-aug-mode harmonic`: `ContrastivePresetDataset` prioritizes same-preset views within `2..12` semitones of the anchor view, and `WaveformAugmentor` mixes 1–3 extra voices (`p=0.25`, weighted 20%/50%/30%) with optional `0..12 ms` micro-strum.
+  - Verified with `.venv-train` unit test (`WaveformAugmentor(chord_prob=1.0, chord_max_extra=3)` -> finite float32 output, peak `0.89125`) and `train_encoder.py --help` check.
