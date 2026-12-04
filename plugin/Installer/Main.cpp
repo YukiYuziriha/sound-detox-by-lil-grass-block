@@ -20,6 +20,7 @@
  #endif
  #include <windows.h>
  #include <shellapi.h>
+ #include <restartmanager.h>
 #endif
 
 namespace
@@ -518,10 +519,209 @@ juce::String buildDefenderCfaBatchLine(const juce::File& projectRoot)
 #endif
 }
 
+struct LockingProcess
+{
+    juce::uint32 pid = 0;
+    juce::String name;
+};
+
+juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir)
+{
+    juce::Array<LockingProcess> result;
+#if JUCE_WINDOWS
+    juce::StringArray filePaths;
+    auto collectFiles = [&](const juce::String& name) {
+        auto bundle = targetVst3Dir.getChildFile(name);
+        if (!bundle.exists())
+            return;
+        if (bundle.isDirectory())
+        {
+            for (const auto& f : bundle.findChildFiles(juce::File::findFiles, true))
+                filePaths.add(f.getFullPathName());
+        }
+        else
+        {
+            filePaths.add(bundle.getFullPathName());
+        }
+    };
+    for (const auto& n : kPluginBundleNames)
+        collectFiles(n);
+    for (const auto& n : kLegacyBundleNames)
+        collectFiles(n);
+    if (filePaths.isEmpty())
+        return result;
+
+    DWORD session = 0;
+    WCHAR sessionKey[CCH_RM_SESSION_KEY + 1] = {};
+    if (RmStartSession(&session, 0, sessionKey) != ERROR_SUCCESS)
+        return result;
+
+    std::vector<std::wstring> wideStorage;
+    std::vector<LPCWSTR> widePtrs;
+    wideStorage.reserve((size_t) filePaths.size());
+    widePtrs.reserve((size_t) filePaths.size());
+    for (const auto& p : filePaths)
+    {
+        wideStorage.emplace_back(p.toWideCharPointer());
+        widePtrs.push_back(wideStorage.back().c_str());
+    }
+
+    if (RmRegisterResources(session, (UINT) widePtrs.size(), widePtrs.data(), 0, nullptr, 0, nullptr) == ERROR_SUCCESS)
+    {
+        UINT needed = 0, count = 0;
+        DWORD reasons = RmRebootReasonNone;
+        DWORD rc = RmGetList(session, &needed, &count, nullptr, &reasons);
+        if (rc == ERROR_MORE_DATA && needed > 0)
+        {
+            std::vector<RM_PROCESS_INFO> infos(needed);
+            count = needed;
+            if (RmGetList(session, &needed, &count, infos.data(), &reasons) == ERROR_SUCCESS)
+            {
+                const DWORD selfPid = GetCurrentProcessId();
+                for (UINT i = 0; i < count; ++i)
+                {
+                    const auto& pi = infos[i];
+                    const DWORD pid = pi.Process.dwProcessId;
+                    if (pid == 0 || pid == selfPid || pi.ApplicationType == RmCritical)
+                        continue;
+                    juce::String appName = juce::String(pi.strAppName).trim();
+                    if (appName.isEmpty())
+                        appName = "PID " + juce::String((int) pid);
+                    if (appName.equalsIgnoreCase("Windows Explorer") || appName.equalsIgnoreCase("explorer.exe"))
+                        continue;
+                    bool seen = false;
+                    for (const auto& existing : result)
+                        if (existing.pid == (juce::uint32) pid) { seen = true; break; }
+                    if (!seen)
+                        result.add({ (juce::uint32) pid, appName });
+                }
+            }
+        }
+    }
+    RmEndSession(session);
+#else
+    juce::ignoreUnused(targetVst3Dir);
+#endif
+    return result;
+}
+
+juce::String formatInUseMessage(const juce::File& targetVst3Dir)
+{
+    const auto procs = findLockingProcesses(targetVst3Dir);
+    if (!procs.isEmpty())
+    {
+        juce::StringArray names;
+        for (const auto& p : procs)
+            names.addIfNotAlreadyThere(p.name, true);
+        return "Serum Finder.vst3 is in use by " + names.joinIntoString(", ") + ". Close it or click Force close.";
+    }
+    return "Serum Finder.vst3 is in use. Close your DAW or click Force close.";
+}
+
+bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::File& projectRoot, juce::String& outSummary)
+{
+#if JUCE_WINDOWS
+    juce::StringArray closedNames;
+    juce::Array<juce::uint32> needElevatedPids;
+
+    // 1. Terminate processes reported by Windows Restart Manager as holding Serum Finder.vst3
+    const auto locking = findLockingProcesses(targetVst3Dir);
+    for (const auto& lp : locking)
+    {
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD) lp.pid);
+        if (h != nullptr)
+        {
+            if (TerminateProcess(h, 1))
+            {
+                WaitForSingleObject(h, 3000);
+                closedNames.addIfNotAlreadyThere(lp.name, true);
+            }
+            CloseHandle(h);
+        }
+        else if (GetLastError() == ERROR_ACCESS_DENIED)
+        {
+            needElevatedPids.add(lp.pid);
+            closedNames.addIfNotAlreadyThere(lp.name, true);
+        }
+    }
+
+    // 2. Also stop any lingering Serum Finder backend/indexer Python processes for this install
+    {
+        const auto rootEsc = projectRoot.getFullPathName().replace("'", "''");
+        const juce::String ps =
+            "$root = '" + rootEsc + "'; "
+            "$killed = @(); "
+            "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" -ErrorAction SilentlyContinue | "
+            "ForEach-Object { "
+            "  $cl = $_.CommandLine; "
+            "  if ($cl -and ($cl -like '*server.py*' -or $cl -like '*index_library.py*' -or $cl -like '*render_worker*') "
+            "      -and ($cl -like ('*' + $root + '*') -or $cl -like '*SerumFinder*' -or $cl -like '*serum-finder*')) { "
+            "    try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $killed += $_.Name } catch {} "
+            "  } "
+            "}; "
+            "if ($killed.Count -gt 0) { ($killed | Select-Object -Unique) -join ',' }";
+        juce::ChildProcess cp;
+        if (cp.start(juce::StringArray { "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps },
+                     juce::ChildProcess::wantStdOut))
+        {
+            const double deadline = juce::Time::getMillisecondCounterHiRes() + 8000.0;
+            while (!cp.waitForProcessToFinish(50))
+            {
+                if (juce::Time::getMillisecondCounterHiRes() > deadline)
+                {
+                    cp.kill();
+                    break;
+                }
+            }
+            auto out = cp.readAllProcessOutput().trim();
+            if (out.isNotEmpty())
+            {
+                juce::StringArray pyNames;
+                pyNames.addTokens(out, ",", "");
+                for (const auto& n : pyNames)
+                    if (n.trim().isNotEmpty())
+                        closedNames.addIfNotAlreadyThere(n.trim(), true);
+            }
+        }
+    }
+
+    // 3. If a locking DAW process was elevated, kill it via one elevated taskkill call
+    if (!needElevatedPids.isEmpty())
+    {
+        juce::String bat;
+        for (auto pid : needElevatedPids)
+            bat << "taskkill /F /PID " << juce::String((int) pid) << " >nul 2>&1\r\n";
+        bat << "ver >nul\r\n";
+        juce::String elevErr;
+        if (!runElevatedBatchScript(bat, elevErr))
+        {
+            outSummary = "Could not force-close elevated process: " + elevErr;
+            return false;
+        }
+    }
+
+    juce::Thread::sleep(350);
+    if (!closedNames.isEmpty())
+    {
+        outSummary = "Closed " + closedNames.joinIntoString(", ") + ". Click Install to continue.";
+        return true;
+    }
+    outSummary = "No locking process found. Click Install to try again.";
+    return true;
+#else
+    juce::ignoreUnused(targetVst3Dir, projectRoot);
+    outSummary = "Force close is only available on Windows.";
+    return false;
+#endif
+}
+
 // Removes `names` from targetDir and copies `sources` into it, elevating only when needed.
 bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sources, const juce::StringArray& removeNames,
-                 juce::String& outError, const juce::String& extraElevatedCommands = {})
+                 juce::String& outError, const juce::String& extraElevatedCommands = {}, bool* outInUse = nullptr)
 {
+    if (outInUse != nullptr)
+        *outInUse = false;
+
     if (isDirectoryDirectlyWritable(targetDir))
     {
         for (const auto& n : removeNames)
@@ -535,12 +735,16 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
                 tmpRm.deleteRecursively();
             if (!f.moveFileTo(tmpRm))
             {
-                outError = n + " is in use. Please close your DAW and try again.";
+                if (outInUse != nullptr)
+                    *outInUse = true;
+                outError = formatInUseMessage(targetDir);
                 return false;
             }
             if (!tmpRm.deleteRecursively() || tmpRm.exists())
             {
-                outError = "Failed to remove " + f.getFullPathName() + ". Please close your DAW and try again.";
+                if (outInUse != nullptr)
+                    *outInUse = true;
+                outError = formatInUseMessage(targetDir);
                 return false;
             }
         }
@@ -566,11 +770,14 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
         const auto dst = escapeBatchPath(targetDir.getChildFile(n).getFullPathName());
         const auto tmpName = escapeBatchPath(n + ".__sf_rm");
         const auto tmpDst = dst + ".__sf_rm";
-        // Rename before rmdir: if a DAW holds the VST3 DLL open, ren fails cleanly (exit 2)
-        // without stripping Plugin.ico/moduleinfo.json, and rmdir's exit 0 cannot hide failure.
+        // Clear +S/+H/+R first because cmd.exe's `ren` refuses to see System-attributed VST3 icon folders.
+        // Restore +S if `ren` fails (DAW holds DLL open) so nothing is damaged and exit 2 signals "in use".
+        bat << "if exist \"" << tmpDst << "\" attrib -s -h -r \"" << tmpDst << "\" >nul 2>&1\r\n";
         bat << "if exist \"" << tmpDst << "\" rmdir /s /q \"" << tmpDst << "\" >nul 2>&1\r\n";
         bat << "if exist \"" << tmpDst << "\" del /f /q \"" << tmpDst << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << dst << "\" attrib -s -h -r \"" << dst << "\" >nul 2>&1\r\n";
         bat << "if exist \"" << dst << "\" ren \"" << dst << "\" \"" << tmpName << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << dst << "\" attrib +s \"" << dst << "\" >nul 2>&1\r\n";
         bat << "if exist \"" << dst << "\" exit /b 2\r\n";
         bat << "if exist \"" << tmpDst << "\" rmdir /s /q \"" << tmpDst << "\" >nul 2>&1\r\n";
         bat << "if exist \"" << tmpDst << "\" del /f /q \"" << tmpDst << "\" >nul 2>&1\r\n";
@@ -582,13 +789,22 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
             << "\\\" /E /I /H /Y >nul || exit /b 1\r\n";
     if (extraElevatedCommands.isNotEmpty())
         bat << extraElevatedCommands;
-    return runElevatedBatchScript(bat, outError);
+    const bool ok = runElevatedBatchScript(bat, outError);
+    if (!ok && outError.containsIgnoreCase("in use"))
+    {
+        if (outInUse != nullptr)
+            *outInUse = true;
+        outError = formatInUseMessage(targetDir);
+    }
+    return ok;
 }
 
 bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::String& s1Plugin,
                     const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage,
-                    bool allowDefenderCfa = true)
+                    bool allowDefenderCfa = true, bool* outInUse = nullptr)
 {
+    if (outInUse != nullptr)
+        *outInUse = false;
     if (env.extractError.isNotEmpty())
     {
         outMessage = env.extractError;
@@ -611,7 +827,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
     juce::StringArray removeNames(kPluginBundleNames);
     removeNames.addArray(kLegacyBundleNames);
     const juce::String cfaCmd = allowDefenderCfa ? buildDefenderCfaBatchLine(env.projectRoot) : juce::String();
-    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd))
+    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd, outInUse))
     {
         outMessage = err;
         return false;
@@ -626,16 +842,20 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
     return true;
 }
 
-bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage)
+bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage, bool* outInUse = nullptr)
 {
+    if (outInUse != nullptr)
+        *outInUse = false;
     juce::StringArray names(kPluginBundleNames);
     names.addArray(kLegacyBundleNames);
-    if (!syncBundles(targetVst3Dir, {}, names, outMessage))
+    if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
         return false;
     for (const auto& n : names)
         if (targetVst3Dir.getChildFile(n).exists())
         {
-            outMessage = n + " could not be removed (it may still be loaded in your DAW). Please close your DAW and try again.";
+            if (outInUse != nullptr)
+                *outInUse = true;
+            outMessage = formatInUseMessage(targetVst3Dir);
             return false;
         }
     outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName() + ".";
@@ -1432,6 +1652,11 @@ public:
         errorLabel.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(errorLabel);
 
+        styleButton(forceCloseBtn, sf::kDanger);
+        forceCloseBtn.setTooltip("Force-close any DAW or background Serum Finder process locking Serum Finder.vst3");
+        forceCloseBtn.onClick = [this] { handleForceClose(); };
+        addChildComponent(forceCloseBtn);
+
         cfaToggle.setToggleState(true, juce::dontSendNotification);
         cfaToggle.setTooltip("Prevents Windows Security 'Protected folder access blocked' alerts while Serum indexes presets.");
         addAndMakeVisible(cfaToggle);
@@ -1459,10 +1684,30 @@ public:
     int totalPresets() const { return total; }
     bool allowDefenderCfa() const { return cfaToggle.getToggleState(); }
 
-    void showError(const juce::String& message)
+    void showError(const juce::String& message, bool showForceClose = false)
     {
         errorLabel.setText(message, juce::dontSendNotification);
         errorLabel.setColour(juce::Label::textColourId, paletteOf(*this).danger);
+        forceCloseBtn.setVisible(showForceClose);
+        forceCloseBtn.setEnabled(true);
+        resized();
+        repaint();
+    }
+
+    void showStatus(const juce::String& message, bool success)
+    {
+        errorLabel.setText(message, juce::dontSendNotification);
+        errorLabel.setColour(juce::Label::textColourId, success ? paletteOf(*this).success : paletteOf(*this).danger);
+        forceCloseBtn.setVisible(false);
+        resized();
+        repaint();
+    }
+
+    void clearError()
+    {
+        errorLabel.setText({}, juce::dontSendNotification);
+        forceCloseBtn.setVisible(false);
+        resized();
     }
 
     void setBusy(bool busy)
@@ -1528,7 +1773,13 @@ public:
         addFolderBtn.setBounds(ftitle.removeFromRight(120).reduced(0, -2));
         foldersTitle = ftitle;
         r.removeFromTop(6);
-        errorLabel.setBounds(r.removeFromBottom(22));
+        auto errRow = r.removeFromBottom(28);
+        if (forceCloseBtn.isVisible())
+        {
+            forceCloseBtn.setBounds(errRow.removeFromRight(116).reduced(0, 1));
+            errRow.removeFromRight(8);
+        }
+        errorLabel.setBounds(errRow);
         folderList.setBounds(r);
     }
 
@@ -1642,10 +1893,19 @@ private:
         });
     }
 
+    void handleForceClose()
+    {
+        forceCloseBtn.setEnabled(false);
+        juce::String summary;
+        const bool ok = forceCloseLockingProcesses(vst3Dir(), env.projectRoot, summary);
+        showStatus(summary, ok);
+    }
+
     PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::ListBox folderList;
     juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
+    juce::TextButton forceCloseBtn { "Force close" };
     juce::Label errorLabel;
     juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
@@ -2263,13 +2523,15 @@ private:
     {
         setup.setBusy(true);
         juce::String msg;
-        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg, setup.allowDefenderCfa());
+        bool inUse = false;
+        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg, setup.allowDefenderCfa(), &inUse);
         setup.setBusy(false);
         if (!ok)
         {
-            setup.showError(msg);
+            setup.showError(msg, inUse);
             return;
         }
+        setup.clearError();
         indexPage.setInstalledTo(msg);
         showStep(1);
         startIndexing();
@@ -2278,7 +2540,13 @@ private:
     void uninstall()
     {
         juce::String msg;
-        const bool ok = performUninstall(setup.vst3Dir(), msg);
+        bool inUse = false;
+        const bool ok = performUninstall(setup.vst3Dir(), msg, &inUse);
+        if (!ok && inUse)
+        {
+            setup.showError(msg, true);
+            return;
+        }
         ConfirmOverlay::Spec s;
         s.kind = ok ? ConfirmOverlay::Kind::info : ConfirmOverlay::Kind::error;
         s.title = ok ? "Uninstalled" : "Uninstall failed";
