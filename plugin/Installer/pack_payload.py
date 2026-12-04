@@ -56,15 +56,7 @@ def main() -> int:
     entries.append(("payload_version.txt", f"{digest}\n".encode("utf-8")))
 
     args.out_zip.parent.mkdir(parents=True, exist_ok=True)
-    tmp_zip = args.out_zip.with_suffix(".zip.tmp")
-    fixed_dt = (2026, 1, 1, 0, 0, 0)
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for arcname, data in entries:
-            zi = zipfile.ZipInfo(arcname, date_time=fixed_dt)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(zi, data)
-    os.replace(tmp_zip, args.out_zip)
-
+    args.out_rc.parent.mkdir(parents=True, exist_ok=True)
     zip_fwd = args.out_zip.resolve().as_posix()
     rc_text = (
         f"// sha256: {digest}\n"
@@ -92,9 +84,22 @@ def main() -> int:
         "END\n\n"
         f'101 RCDATA "{zip_fwd}"\n'
     )
-    args.out_rc.parent.mkdir(parents=True, exist_ok=True)
-    if not args.out_rc.is_file() or args.out_rc.read_text(encoding="utf-8") != rc_text:
-        args.out_rc.write_text(rc_text, encoding="utf-8")
+
+    if args.out_zip.is_file() and args.out_rc.is_file() and args.out_rc.read_text(encoding="utf-8") == rc_text:
+        zip_mb = args.out_zip.stat().st_size / (1024 * 1024)
+        print(f"Standalone payload up to date: {len(entries)} files, {zip_mb:.2f} MB (sha256={digest[:12]})")
+        return 0
+
+    tmp_zip = args.out_zip.with_suffix(".zip.tmp")
+    fixed_dt = (2026, 1, 1, 0, 0, 0)
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for arcname, data in entries:
+            zi = zipfile.ZipInfo(arcname, date_time=fixed_dt)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi, data)
+    os.replace(tmp_zip, args.out_zip)
+
+    args.out_rc.write_text(rc_text, encoding="utf-8")
 
     zip_mb = args.out_zip.stat().st_size / (1024 * 1024)
     print(f"Packed standalone payload: {len(entries)} files, {zip_mb:.2f} MB (sha256={digest[:12]})")

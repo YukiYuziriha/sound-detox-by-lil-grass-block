@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -67,6 +68,7 @@ class TimbreEmbedder:
     def __init__(self, model_path: Path | None = None, threads: int | None = None) -> None:
         self.model_path = Path(model_path) if model_path is not None else DEFAULT_ONNX_PATH
         self.threads = int(threads) if threads is not None else min(8, os.cpu_count() or 4)
+        self._lock = threading.Lock()
         self._session: Any = None
         self._win_lo: Any = None
         self._win_hi: Any = None
@@ -78,31 +80,41 @@ class TimbreEmbedder:
         return self._session is not None
 
     def _ensure_frontend(self) -> None:
-        if self._w_lo is not None:
+        if self._w_hi is not None:
             return
-        import torch
+        with self._lock:
+            if self._w_hi is not None:
+                return
+            import torch
 
-        self._win_lo = torch.hann_window(4096, dtype=torch.float32)
-        self._win_hi = torch.hann_window(1024, dtype=torch.float32)
-        self._w_lo = torch.from_numpy(_build_semitone_filterbank(TIMBRE_MIDI_LO, 36, n_fft=8192, sr=TIMBRE_SR))
-        self._w_hi = torch.from_numpy(_build_semitone_filterbank(TIMBRE_MIDI_LO + 36, 60, n_fft=1024, sr=TIMBRE_SR))
+            win_lo = torch.hann_window(4096, dtype=torch.float32)
+            win_hi = torch.hann_window(1024, dtype=torch.float32)
+            w_lo = torch.from_numpy(_build_semitone_filterbank(TIMBRE_MIDI_LO, 36, n_fft=8192, sr=TIMBRE_SR))
+            w_hi = torch.from_numpy(_build_semitone_filterbank(TIMBRE_MIDI_LO + 36, 60, n_fft=1024, sr=TIMBRE_SR))
+            self._win_lo = win_lo
+            self._win_hi = win_hi
+            self._w_lo = w_lo
+            self._w_hi = w_hi
 
     def _get_session(self) -> Any:
         if self._session is not None:
             return self._session
-        if not self.model_path.is_file():
-            raise FileNotFoundError(f"Timbre encoder ONNX model not found: {self.model_path}")
-        import onnxruntime as ort
+        with self._lock:
+            if self._session is not None:
+                return self._session
+            if not self.model_path.is_file():
+                raise FileNotFoundError(f"Timbre encoder ONNX model not found: {self.model_path}")
+            import onnxruntime as ort
 
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = self.threads
-        opts.inter_op_num_threads = 1
-        self._session = ort.InferenceSession(
-            str(self.model_path),
-            sess_options=opts,
-            providers=["CPUExecutionProvider"],
-        )
-        return self._session
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = self.threads
+            opts.inter_op_num_threads = 1
+            self._session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            return self._session
 
     def extract_spectrograms(self, clips_22k: Sequence[np.ndarray] | np.ndarray) -> np.ndarray:
         """Convert mono 22,050 Hz waveforms -> [B, 1, 96, 88] float32 log-CQT spectrograms."""

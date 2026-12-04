@@ -151,6 +151,8 @@ private:
     // Shared with background HTTP threads, so a request still running when the editor
     // closes keeps the client alive instead of touching a destroyed member.
     std::shared_ptr<BackendClient> backend { std::make_shared<BackendClient>() };
+    // Atomic lifetime flag read by background threads (SafePointer is message-thread-only in JUCE).
+    std::shared_ptr<std::atomic<bool>> alive { std::make_shared<std::atomic<bool>>(true) };
     // One health check / status poll in flight at a time (the timer would otherwise pile them up)
     std::shared_ptr<std::atomic<bool>> healthBusy { std::make_shared<std::atomic<bool>>(false) };
     std::shared_ptr<std::atomic<bool>> pollBusy { std::make_shared<std::atomic<bool>>(false) };
@@ -168,6 +170,8 @@ private:
     juce::File loadedSampleFile;
     double loadedSampleDurationSec { 0.0 };
     bool loadedSampleValid { false };
+    bool loadedSamplePlayable { false };
+    juce::String loadedSampleError;
     std::vector<float> loadedWaveformPeaks;
     juce::String currentlyPlayingPath;
 

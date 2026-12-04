@@ -16,11 +16,12 @@ SerumFinderAudioProcessor::~SerumFinderAudioProcessor()
 void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+    const int preparedBlockSize = juce::jmax(1024, samplesPerBlock);
     const juce::ScopedLock sl(previewLock);
-    previewMixBuffer.setSize(2, juce::jmax(1024, samplesPerBlock), false, true, true);
+    previewMixBuffer.setSize(2, preparedBlockSize, false, true, true);
     smoothedPreviewGain.reset(currentSampleRate, 0.02);
     smoothedPreviewGain.setCurrentAndTargetValue(previewGain.load(std::memory_order_relaxed));
-    transportSource.prepareToPlay(samplesPerBlock, currentSampleRate);
+    transportSource.prepareToPlay(preparedBlockSize, currentSampleRate);
 }
 
 void SerumFinderAudioProcessor::releaseResources()

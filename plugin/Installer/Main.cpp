@@ -6,6 +6,8 @@
 // that are already indexed, so leaving early is a common reason for "it finds nothing".
 
 #include <JuceHeader.h>
+#include <memory>
+#include <string>
 #include "../Source/SFTheme.h"
 #include "../Source/SFLogo.h"
 
@@ -53,6 +55,7 @@ struct DetectedEnv
     juce::String s1Plugin;
     juce::String s2Plugin;
     juce::Array<PresetFolder> folders;
+    juce::String extractError;
 };
 
 bool isRepoRoot(const juce::File& dir)
@@ -76,7 +79,7 @@ juce::File getStandaloneRoot()
         .getChildFile("SerumFinder");
 }
 
-bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir)
+bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& outError)
 {
 #if JUCE_WINDOWS
     HMODULE mod = GetModuleHandleW(nullptr);
@@ -87,15 +90,22 @@ bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir)
     HGLOBAL loaded = LoadResource(mod, res);
     const void* raw = (loaded != nullptr) ? LockResource(loaded) : nullptr;
     if (raw == nullptr || size == 0)
+    {
+        outError = "Embedded installer payload resource could not be loaded.";
         return false;
+    }
 
     juce::MemoryInputStream memStream(raw, (size_t) size, false);
     juce::ZipFile zip(memStream);
     if (zip.getNumEntries() <= 0)
+    {
+        outError = "Embedded installer payload archive is empty or corrupted.";
         return false;
+    }
 
     juce::String embeddedVersion;
-    if (const int verIdx = zip.getIndexOfFileName("payload_version.txt"); verIdx >= 0)
+    const int verIdx = zip.getIndexOfFileName("payload_version.txt");
+    if (verIdx >= 0)
     {
         if (std::unique_ptr<juce::InputStream> s(zip.createStreamForEntry(verIdx)); s != nullptr)
             embeddedVersion = s->readEntireStreamAsString().trim();
@@ -111,25 +121,82 @@ bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir)
         return true;
 
     if (!targetDir.createDirectory())
+    {
+        outError = "Could not create standalone folder: " + targetDir.getFullPathName();
         return false;
+    }
 
-    // Replace only the extracted VST3 bundle; keep config.json, .venv, and data/ intact.
-    if (auto oldVst3 = targetDir.getChildFile("Serum Finder.vst3"); oldVst3.exists())
-        oldVst3.deleteRecursively();
+    // Stage the VST3 bundle separately so an interrupted unpack never deletes the existing one.
+    auto stageDir = targetDir.getChildFile(".payload_stage");
+    if (stageDir.exists())
+        stageDir.deleteRecursively();
+    if (!stageDir.createDirectory())
+    {
+        outError = "Could not create staging folder in " + targetDir.getFullPathName();
+        return false;
+    }
 
     for (int i = 0; i < zip.getNumEntries(); ++i)
     {
-        if (zip.uncompressEntry(i, targetDir, true).failed())
+        if (i == verIdx)
+            continue;  // written last only after everything else succeeded
+        const auto* entry = zip.getEntry(i);
+        const bool isVst3Entry = entry != nullptr
+            && (entry->filename.startsWith("Serum Finder.vst3/") || entry->filename.startsWith("Serum Finder.vst3\\"));
+        const auto resUnpack = zip.uncompressEntry(i, isVst3Entry ? stageDir : targetDir, true);
+        if (resUnpack.failed())
+        {
+            stageDir.deleteRecursively();
+            outError = "Failed to extract installer files ("
+                + (entry != nullptr ? entry->filename : juce::String(i)) + "): " + resUnpack.getErrorMessage();
             return false;
+        }
+    }
+
+    auto stagedVst3 = stageDir.getChildFile("Serum Finder.vst3");
+    if (stagedVst3.exists())
+    {
+        auto liveVst3 = targetDir.getChildFile("Serum Finder.vst3");
+        auto bakVst3 = targetDir.getChildFile("Serum Finder.vst3.__bak");
+        if (bakVst3.exists())
+            bakVst3.deleteRecursively();
+        const bool hadOld = liveVst3.exists();
+        if (hadOld && !liveVst3.moveFileTo(bakVst3))
+        {
+            stageDir.deleteRecursively();
+            outError = "Could not replace " + liveVst3.getFullPathName() + " (file may be in use).";
+            return false;
+        }
+        if (!stagedVst3.moveFileTo(liveVst3))
+        {
+            if (hadOld)
+                bakVst3.moveFileTo(liveVst3);
+            stageDir.deleteRecursively();
+            outError = "Could not finalize extracted VST3 bundle in " + targetDir.getFullPathName();
+            return false;
+        }
+        if (bakVst3.exists())
+            bakVst3.deleteRecursively();
+    }
+    stageDir.deleteRecursively();
+
+    if (verIdx >= 0)
+    {
+        const auto resVer = zip.uncompressEntry(verIdx, targetDir, true);
+        if (resVer.failed())
+        {
+            outError = "Failed to write payload version marker: " + resVer.getErrorMessage();
+            return false;
+        }
     }
     return true;
 #else
-    juce::ignoreUnused(targetDir);
+    juce::ignoreUnused(targetDir, outError);
     return false;
 #endif
 }
 
-juce::File findProjectRoot()
+juce::File findProjectRoot(juce::String& outExtractError)
 {
     auto dir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
     for (int i = 0; i < 8; ++i)
@@ -146,7 +213,7 @@ juce::File findProjectRoot()
         return cwd;
 
     auto standalone = getStandaloneRoot();
-    extractEmbeddedPayloadIfNeeded(standalone);
+    extractEmbeddedPayloadIfNeeded(standalone, outExtractError);
     return standalone;
 }
 
@@ -179,7 +246,7 @@ juce::File findDocsSubdir(const juce::String& relative)
 DetectedEnv detectEnvironment()
 {
     DetectedEnv env;
-    env.projectRoot = findProjectRoot();
+    env.projectRoot = findProjectRoot(env.extractError);
 
     auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3");
     auto synthInRoot = env.projectRoot.getChildFile("Serum Finder.vst3");
@@ -334,12 +401,18 @@ bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plu
     return true;
 }
 
+juce::String escapeBatchPath(const juce::String& path)
+{
+    return path.replace("%", "%%");
+}
+
 bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outError)
 {
 #if JUCE_WINDOWS
     auto batFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
                        .getChildFile("serum_finder_install_" + juce::String(juce::Time::getMillisecondCounter()) + ".bat");
-    if (!batFile.replaceWithText("@echo off\r\n" + batchBody + "\r\n"))
+    // Switch cmd.exe to UTF-8 (65001) so non-ASCII user profiles/paths work on non-English Windows (e.g. CP866).
+    if (!batFile.replaceWithText("@echo off\r\nchcp 65001 >nul\r\n" + batchBody + "\r\n"))
     {
         outError = "Failed to write temporary installer batch script.";
         return false;
@@ -370,9 +443,14 @@ bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outErro
         CloseHandle(sei.hProcess);
     }
     batFile.deleteFile();
+    if (exitCode == 2)
+    {
+        outError = "Serum Finder.vst3 is in use. Please close your DAW and try again.";
+        return false;
+    }
     if (exitCode != 0)
     {
-        outError = "Elevated copy exited with code " + juce::String((int) exitCode);
+        outError = "Elevated operation exited with code " + juce::String((int) exitCode);
         return false;
     }
     return true;
@@ -426,7 +504,7 @@ juce::String buildDefenderCfaBatchLine(const juce::File& projectRoot)
     juce::StringArray quoted;
     for (const auto& exe : exes)
     {
-        auto escaped = exe.replace("'", "''");
+        auto escaped = escapeBatchPath(exe.replace("'", "''"));
         quoted.add("'" + escaped + "'");
     }
     return "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
@@ -447,11 +525,25 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
     if (isDirectoryDirectlyWritable(targetDir))
     {
         for (const auto& n : removeNames)
-            if (auto f = targetDir.getChildFile(n); f.exists() && !f.deleteRecursively())
+        {
+            auto f = targetDir.getChildFile(n);
+            if (!f.exists())
+                continue;
+            // Rename first so a DAW-locked DLL fails atomically without half-deleting the bundle.
+            auto tmpRm = targetDir.getChildFile(n + ".__sf_rm");
+            if (tmpRm.exists())
+                tmpRm.deleteRecursively();
+            if (!f.moveFileTo(tmpRm))
             {
-                outError = "Failed to remove " + f.getFullPathName();
+                outError = n + " is in use. Please close your DAW and try again.";
                 return false;
             }
+            if (!tmpRm.deleteRecursively() || tmpRm.exists())
+            {
+                outError = "Failed to remove " + f.getFullPathName() + ". Please close your DAW and try again.";
+                return false;
+            }
+        }
         for (const auto& src : sources)
             if (!src.copyDirectoryTo(targetDir.getChildFile(src.getFileName())))
             {
@@ -467,14 +559,26 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
     }
 
     juce::String bat;
-    bat << "if not exist \"" << targetDir.getFullPathName() << "\" mkdir \"" << targetDir.getFullPathName() << "\" || exit /b 1\r\n";
+    const auto targetEsc = escapeBatchPath(targetDir.getFullPathName());
+    bat << "if not exist \"" << targetEsc << "\" mkdir \"" << targetEsc << "\" || exit /b 1\r\n";
     for (const auto& n : removeNames)
     {
-        auto dst = targetDir.getChildFile(n).getFullPathName();
-        bat << "if exist \"" << dst << "\" rmdir /s /q \"" << dst << "\"\r\n";
+        const auto dst = escapeBatchPath(targetDir.getChildFile(n).getFullPathName());
+        const auto tmpName = escapeBatchPath(n + ".__sf_rm");
+        const auto tmpDst = dst + ".__sf_rm";
+        // Rename before rmdir: if a DAW holds the VST3 DLL open, ren fails cleanly (exit 2)
+        // without stripping Plugin.ico/moduleinfo.json, and rmdir's exit 0 cannot hide failure.
+        bat << "if exist \"" << tmpDst << "\" rmdir /s /q \"" << tmpDst << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << tmpDst << "\" del /f /q \"" << tmpDst << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << dst << "\" ren \"" << dst << "\" \"" << tmpName << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << dst << "\" exit /b 2\r\n";
+        bat << "if exist \"" << tmpDst << "\" rmdir /s /q \"" << tmpDst << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << tmpDst << "\" del /f /q \"" << tmpDst << "\" >nul 2>&1\r\n";
+        bat << "if exist \"" << tmpDst << "\" exit /b 2\r\n";
     }
     for (const auto& src : sources)
-        bat << "xcopy \"" << src.getFullPathName() << "\" \"" << targetDir.getChildFile(src.getFileName()).getFullPathName()
+        bat << "xcopy \"" << escapeBatchPath(src.getFullPathName()) << "\" \""
+            << escapeBatchPath(targetDir.getChildFile(src.getFileName()).getFullPathName())
             << "\\\" /E /I /H /Y >nul || exit /b 1\r\n";
     if (extraElevatedCommands.isNotEmpty())
         bat << extraElevatedCommands;
@@ -485,6 +589,11 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
                     const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage,
                     bool allowDefenderCfa = true)
 {
+    if (env.extractError.isNotEmpty())
+    {
+        outMessage = env.extractError;
+        return false;
+    }
     if (!env.synthVst3.exists())
     {
         outMessage = "Plugin build not found: " + env.synthVst3.getFullPathName();
@@ -523,6 +632,12 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage)
     names.addArray(kLegacyBundleNames);
     if (!syncBundles(targetVst3Dir, {}, names, outMessage))
         return false;
+    for (const auto& n : names)
+        if (targetVst3Dir.getChildFile(n).exists())
+        {
+            outMessage = n + " could not be removed (it may still be loaded in your DAW). Please close your DAW and try again.";
+            return false;
+        }
     outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName() + ".";
     return true;
 }
@@ -588,7 +703,8 @@ public:
             return;
         }
 
-        juce::String pending;
+        // Accumulate raw UTF-8 bytes until '\n' so multi-byte characters (e.g. Cyrillic paths) are never split.
+        std::string rawPending;
         juce::String lastErrorLine;
         auto handleLine = [&](const juce::String& line) {
             if (line.isEmpty())
@@ -628,17 +744,21 @@ public:
                 wait(50);
                 continue;
             }
-            pending += juce::String::fromUTF8(buf, n);
-            int nl;
-            while ((nl = pending.indexOfChar('\n')) >= 0)
+            rawPending.append(buf, (size_t) n);
+            size_t nl;
+            while ((nl = rawPending.find('\n')) != std::string::npos)
             {
-                auto line = pending.substring(0, nl).trim();
-                pending = pending.substring(nl + 1);
+                auto line = juce::String::fromUTF8(rawPending.data(), (int) nl).trim();
+                rawPending.erase(0, nl + 1);
                 handleLine(line);
             }
         }
-        if (auto tail = pending.trim(); tail.isNotEmpty())
-            handleLine(tail);
+        if (!rawPending.empty())
+        {
+            auto tail = juce::String::fromUTF8(rawPending.data(), (int) rawPending.size()).trim();
+            if (tail.isNotEmpty())
+                handleLine(tail);
+        }
 
         if (threadShouldExit())
         {
@@ -891,8 +1011,9 @@ public:
     PythonEnvJob(juce::File root, Mode m) : juce::Thread("SerumFinderPythonEnv"), projectRoot(std::move(root)), mode(m) {}
     ~PythonEnvJob() override
     {
-        // The worker polls threadShouldExit() and kills its own child processes
+        // Kill the active child process first so blocking readProcessOutput() unblocks immediately.
         signalThreadShouldExit();
+        killActiveProcess();
         stopThread(4000);
     }
 
@@ -932,7 +1053,12 @@ public:
 
         // Setup
         auto base = findBasePython();
-        if (!venvPython().existsAsFile())
+        const auto venvDir = projectRoot.getChildFile(".venv");
+        // Verify pip is intact too: an interrupted venv creation can leave python.exe without ensurepip.
+        const bool needCreate = !venvPython().existsAsFile() || !venvHasPip();
+        if (threadShouldExit())
+            return;
+        if (needCreate)
         {
             if (base.isEmpty())
             {
@@ -940,7 +1066,17 @@ public:
                 return;
             }
             emit("Creating Python environment...");
-            if (runStreaming({ base, "-m", "venv", projectRoot.getChildFile(".venv").getFullPathName() }) != 0 || threadShouldExit())
+            juce::StringArray venvCmd { base, "-m", "venv" };
+            if (venvDir.exists())
+                venvCmd.add("--clear");
+            venvCmd.add(venvDir.getFullPathName());
+            int venvRc = runStreaming(venvCmd);
+            if (venvRc != 0 && !threadShouldExit() && venvDir.exists())
+            {
+                venvDir.deleteRecursively();
+                venvRc = runStreaming({ base, "-m", "venv", venvDir.getFullPathName() });
+            }
+            if (venvRc != 0 || threadShouldExit())
             {
                 done(State::Failed, base, "Could not create the Python environment.");
                 return;
@@ -966,6 +1102,17 @@ public:
     }
 
 private:
+    void killActiveProcess()
+    {
+        std::shared_ptr<juce::ChildProcess> p;
+        {
+            const juce::ScopedLock sl(processLock);
+            p = activeProc;
+        }
+        if (p != nullptr)
+            p->kill();
+    }
+
     void emit(const juce::String& line)
     {
         lastLine = line;
@@ -981,65 +1128,107 @@ private:
 
     int runStreaming(const juce::StringArray& cmd)
     {
-        if (!proc.start(cmd, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
-            return -1;
-        juce::String pending;
-        char buf[2048];
+        auto p = std::make_shared<juce::ChildProcess>();
+        {
+            const juce::ScopedLock sl(processLock);
+            if (threadShouldExit())
+                return -1;
+            if (!p->start(cmd, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr))
+                return -1;
+            activeProc = p;
+        }
+        struct ActiveGuard
+        {
+            juce::CriticalSection& lock;
+            std::shared_ptr<juce::ChildProcess>& slot;
+            ~ActiveGuard()
+            {
+                const juce::ScopedLock sl(lock);
+                slot.reset();
+            }
+        } guard { processLock, activeProc };
+
+        // Read 1 byte at a time into a raw UTF-8 byte buffer so lines appear immediately
+        // (JUCE's Windows readProcessOutput blocks until the full buffer fills) without splitting UTF-8.
+        std::string rawPending;
+        char buf[1];
         while (!threadShouldExit())
         {
-            const int n = proc.readProcessOutput(buf, (int) sizeof(buf));
+            const int n = p->readProcessOutput(buf, (int) sizeof(buf));
             if (n <= 0)
             {
-                if (!proc.isRunning())
+                if (!p->isRunning())
                     break;
                 wait(50);
                 continue;
             }
-            pending += juce::String::fromUTF8(buf, n);
-            int nl;
-            while ((nl = pending.indexOfAnyOf("\r\n")) >= 0)
+            rawPending.append(buf, (size_t) n);
+            size_t nl;
+            while ((nl = rawPending.find_first_of("\r\n")) != std::string::npos)
             {
-                auto line = pending.substring(0, nl).trim();
-                pending = pending.substring(nl + 1);
+                auto line = juce::String::fromUTF8(rawPending.data(), (int) nl).trim();
+                rawPending.erase(0, nl + 1);
                 if (line.length() > 2)
                     emit(line.substring(0, 140));
             }
         }
+        if (!rawPending.empty() && !threadShouldExit())
+        {
+            auto tail = juce::String::fromUTF8(rawPending.data(), (int) rawPending.size()).trim();
+            if (tail.length() > 2)
+                emit(tail.substring(0, 140));
+        }
         if (threadShouldExit())
         {
-            proc.kill();
+            p->kill();
             return -1;
         }
-        return (int) proc.getExitCode();
+        return (int) p->getExitCode();
     }
 
     juce::String captureOutput(const juce::StringArray& cmd, int timeoutMs)
     {
-        juce::ChildProcess p;
-        if (!p.start(cmd, juce::ChildProcess::wantStdOut))
-            return {};
-        // Read in a loop (readAllProcessOutput() would block past the timeout on a hung process)
-        juce::MemoryOutputStream out;
-        char buf[1024];
-        const auto deadline = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
-        for (;;)
+        auto p = std::make_shared<juce::ChildProcess>();
         {
-            const int n = p.readProcessOutput(buf, (int) sizeof(buf));
-            if (n > 0)
+            const juce::ScopedLock sl(processLock);
+            if (threadShouldExit())
+                return {};
+            if (!p->start(cmd, juce::ChildProcess::wantStdOut))
+                return {};
+            activeProc = p;
+        }
+        struct ActiveGuard
+        {
+            juce::CriticalSection& lock;
+            std::shared_ptr<juce::ChildProcess>& slot;
+            ~ActiveGuard()
             {
-                out.write(buf, (size_t) n);
-                continue;
+                const juce::ScopedLock sl(lock);
+                slot.reset();
             }
-            if (!p.isRunning())
-                break;
-            if (threadShouldExit() || juce::Time::getMillisecondCounter() > deadline)
+        } guard { processLock, activeProc };
+
+        // Commands run through captureOutput print only a single short line (<100 bytes), so waiting
+        // on process exit enforces timeoutMs and threadShouldExit() reliably even if a child hangs
+        // without printing anything (unlike readProcessOutput, which blocks until the buffer fills).
+        const double deadlineMs = juce::Time::getMillisecondCounterHiRes() + (double) timeoutMs;
+        while (!p->waitForProcessToFinish(50))
+        {
+            if (threadShouldExit() || juce::Time::getMillisecondCounterHiRes() > deadlineMs)
             {
-                p.kill();
+                p->kill();
                 return {};
             }
-            wait(30);
         }
-        return p.getExitCode() == 0 ? out.toString().trim() : juce::String();
+        if (threadShouldExit())
+            return {};
+        const auto text = p->readAllProcessOutput().trim();
+        return p->getExitCode() == 0 ? text : juce::String();
+    }
+
+    bool venvHasPip()
+    {
+        return captureOutput({ venvPython().getFullPathName(), "-m", "pip", "--version" }, 20000).isNotEmpty();
     }
 
     bool depsImport()
@@ -1081,7 +1270,8 @@ private:
 
     juce::File projectRoot;
     Mode mode;
-    juce::ChildProcess proc;
+    juce::CriticalSection processLock;
+    std::shared_ptr<juce::ChildProcess> activeProc;
     juce::String lastLine;
 };
 
@@ -1253,6 +1443,8 @@ public:
         addAndMakeVisible(pyBanner);
 
         recount();
+        if (env.extractError.isNotEmpty())
+            showError(env.extractError);
         runPythonJob(PythonEnvJob::Mode::Check);
     }
 
@@ -1810,6 +2002,12 @@ public:
 
     bool isShowing() const { return isVisible(); }
 
+    void dismiss()
+    {
+        setVisible(false);
+        onDone = nullptr;
+    }
+
     void paint(juce::Graphics& g) override
     {
         const auto& p = palette();
@@ -2140,6 +2338,8 @@ private:
 
     void finishEarly()
     {
+        if (runner == nullptr && lastProgress.done)
+            return;
         if (runner != nullptr)
         {
             skipToDone = true;
@@ -2190,6 +2390,7 @@ private:
         if (ok)
         {
             skipToDone = false;
+            dialog.dismiss();
             done.setSummary(lastProgress.indexed, lastProgress.failed);
             showStep(2);
             return;

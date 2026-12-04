@@ -609,6 +609,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         b->getProperties().set(sf::kRole, sf::kGhost);
     startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
     stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
+    stopIndexBtn.setEnabled(false);
     applyThemeColours(gPal);
     sendLookAndFeelChange();  // slider text boxes were created before they had a parent with our look
 
@@ -621,6 +622,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
 SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
+    alive->store(false, std::memory_order_release);
     stopTimer();
     liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
@@ -730,7 +732,9 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
                                        : "";
             juce::String headerLine = loadedSampleValid
                                           ? ("Loaded: " + loadedSampleFile.getFileName() + durText + "  |  Drop another file to replace")
-                                          : ("Too long: " + loadedSampleFile.getFileName() + durText + " > 20s max - trim & replace");
+                                          : (loadedSampleError.isNotEmpty()
+                                                 ? loadedSampleError
+                                                 : ("Too long: " + loadedSampleFile.getFileName() + durText + " > 20s max - trim & replace"));
             g.drawText(headerLine, titleRect, juce::Justification::centredLeft, true);
 
             if (!loadedWaveformPeaks.empty() && topInfo.getHeight() >= 10.0f)
@@ -991,9 +995,8 @@ void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)
     if (row < 0 || row >= matches.size())
         return;
     auto path = matches.getReference(row).presetPath;
-    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend, path] {
-        if (safeThis != nullptr)
+    juce::Thread::launch([aliveFlag = alive, client = backend, path] {
+        if (aliveFlag->load(std::memory_order_acquire))
             client->revealFile(path);
     });
 }
@@ -1063,6 +1066,8 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
                 int s2 = static_cast<int>(obj->getProperty("serum2_count"));
                 bool indexing = static_cast<bool>(obj->getProperty("indexing"));
                 safeThis->isIndexing = indexing;
+                safeThis->startIndexBtn.setEnabled(!indexing);
+                safeThis->stopIndexBtn.setEnabled(indexing);
                 safeThis->statusLabel.setText(
                     "Online  |  Indexed: " + juce::String(total)
                         + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")",
@@ -1082,6 +1087,8 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     loadedSampleFile = juce::File();
     loadedSampleDurationSec = 0.0;
     loadedSampleValid = false;
+    loadedSamplePlayable = false;
+    loadedSampleError.clear();
     loadedWaveformPeaks.clear();
     matches.clear();
     resultsListBox.updateContent();
@@ -1104,12 +1111,20 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     loadedSampleFile = file;
     loadedSampleDurationSec = 0.0;
     loadedSampleValid = true;
+    loadedSamplePlayable = false;
+    loadedSampleError.clear();
     loadedWaveformPeaks.clear();
 
-    if (auto reader = std::unique_ptr<juce::AudioFormatReader>(queryFormatManager.createReaderFor(file)))
+    if (file.getSize() == 0)
+    {
+        loadedSampleValid = false;
+        loadedSampleError = "Empty file: " + file.getFileName() + " (0 bytes)";
+    }
+    else if (auto reader = std::unique_ptr<juce::AudioFormatReader>(queryFormatManager.createReaderFor(file)))
     {
         if (reader->sampleRate > 0.0 && reader->lengthInSamples > 0)
         {
+            loadedSamplePlayable = true;
             loadedSampleDurationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
             if (loadedSampleDurationSec > 20.0)
                 loadedSampleValid = false;
@@ -1131,10 +1146,15 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
                 loadedWaveformPeaks.push_back(juce::jlimit(0.0f, 1.0f, pk));
             }
         }
+        else
+        {
+            loadedSampleValid = false;
+            loadedSampleError = "Unreadable audio: " + file.getFileName() + " (0 samples)";
+        }
     }
 
     clearInputBtn.setEnabled(true);
-    inputPlayPauseBtn.setEnabled(true);
+    inputPlayPauseBtn.setEnabled(loadedSamplePlayable);
     inputPlayPauseBtn.setVisible(activeTab == ActiveTab::Search);
     inputPlayPauseBtn.setPlaying(isPathCurrentlyPlaying(file.getFullPathName()));
     searchNowBtn.setEnabled(loadedSampleValid);
@@ -1143,10 +1163,17 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     if (!loadedSampleValid)
     {
         queryInfoLabel.setColour(juce::Label::textColourId, gPal.warning);
-        queryInfoLabel.setText(
-            "Sample is too long (" + juce::String(loadedSampleDurationSec, 1)
-                + "s). Max allowed is 20s - please trim it to avoid bugs.",
-            juce::dontSendNotification);
+        if (loadedSampleError.isNotEmpty())
+        {
+            queryInfoLabel.setText(loadedSampleError, juce::dontSendNotification);
+        }
+        else
+        {
+            queryInfoLabel.setText(
+                "Sample is too long (" + juce::String(loadedSampleDurationSec, 1)
+                    + "s). Max allowed is 20s - please trim it to avoid bugs.",
+                juce::dontSendNotification);
+        }
         return;
     }
 
@@ -1178,8 +1205,8 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     queryInfoLabel.setText("Analyzing timbre & searching: " + file.getFileName() + "...", juce::dontSendNotification);
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend, file, topK, synthFilter, excludeArps] {
-        if (safeThis == nullptr)
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, file, topK, synthFilter, excludeArps] {
+        if (!aliveFlag->load(std::memory_order_acquire))
             return;
 
         client->ensureBackendStarted();
@@ -1409,8 +1436,8 @@ void SerumFinderAudioProcessorEditor::removeLibraryAtRow(int row)
 void SerumFinderAudioProcessorEditor::loadConfigAsync()
 {
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend] {
-        if (safeThis == nullptr)
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend] {
+        if (!aliveFlag->load(std::memory_order_acquire))
             return;
         juce::var cfg;
         if (!client->getConfig(cfg))
@@ -1431,8 +1458,8 @@ void SerumFinderAudioProcessorEditor::loadConfigAsync()
 
                 if (auto* libs = obj->getProperty("preset_libraries").getArray())
                 {
-                    if (!libs->isEmpty())
-                        safeThis->libraries.clear();
+                    // Respect the saved list from config.json (do not re-add deleted defaults).
+                    safeThis->libraries.clear();
                     for (const auto& item : *libs)
                     {
                         if (auto* lib = item.getDynamicObject())
@@ -1448,7 +1475,6 @@ void SerumFinderAudioProcessorEditor::loadConfigAsync()
                     safeThis->librariesListBox.repaint();
                 }
             }
-            safeThis->populateLocalDefaults();
         });
     });
 }
@@ -1457,8 +1483,8 @@ void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
 {
     populateLocalDefaults();
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend] {
-        if (safeThis == nullptr)
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend] {
+        if (!aliveFlag->load(std::memory_order_acquire))
             return;
         juce::var detected;
         if (!client->detectPaths(detected))
@@ -1515,8 +1541,8 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
 
     juce::var payload(root);
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend, payload] {
-        if (safeThis == nullptr)
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload] {
+        if (!aliveFlag->load(std::memory_order_acquire))
             return;
         client->ensureBackendStarted();
         juce::String err;
@@ -1532,6 +1558,9 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
 
 void SerumFinderAudioProcessorEditor::startIndexingAsync()
 {
+    if (isIndexing)
+        return;
+
     auto* root = new juce::DynamicObject();
     root->setProperty("serum1_plugin_path", s1PluginEdit.getText().trim());
     root->setProperty("serum2_plugin_path", s2PluginEdit.getText().trim());
@@ -1552,9 +1581,11 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
     juce::var payload(root);
 
     isIndexing = true;
+    startIndexBtn.setEnabled(false);
+    stopIndexBtn.setEnabled(true);
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend, payload] {
-        if (safeThis == nullptr)
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload] {
+        if (!aliveFlag->load(std::memory_order_acquire))
             return;
         client->ensureBackendStarted();
         juce::String err;
@@ -1565,6 +1596,8 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
             if (!ok)
             {
                 safeThis->isIndexing = false;
+                safeThis->startIndexBtn.setEnabled(true);
+                safeThis->stopIndexBtn.setEnabled(false);
                 safeThis->indexStatsLabel.setText("Could not start indexing: " + err, juce::dontSendNotification);
                 return;
             }
@@ -1575,9 +1608,8 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
 
 void SerumFinderAudioProcessorEditor::stopIndexingAsync()
 {
-    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend] {
-        if (safeThis == nullptr)
+    juce::Thread::launch([aliveFlag = alive, client = backend] {
+        if (!aliveFlag->load(std::memory_order_acquire))
             return;
         juce::String err;
         client->stopIndexing(err);
@@ -1609,6 +1641,8 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                 auto cur = obj->getProperty("current_preset").toString();
 
                 safeThis->isIndexing = running;
+                safeThis->startIndexBtn.setEnabled(!running);
+                safeThis->stopIndexBtn.setEnabled(running);
                 safeThis->indexProgressValue = total > 0 ? static_cast<double>(indexed + failed) / static_cast<double>(total) : 0.0;
 
                 safeThis->indexStatsLabel.setText(

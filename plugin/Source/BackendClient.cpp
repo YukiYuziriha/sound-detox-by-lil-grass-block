@@ -112,10 +112,18 @@ bool BackendClient::ensureBackendStarted()
     if (checkHealth(health))
         return true;
 
-    // Serialise: concurrent callers (health timer, search, save) must not each spawn a server
+    // Serialise both within this process and across bridged/separate DAW processes
     std::lock_guard<std::mutex> lock(serverSpawnMutex());
+    juce::InterProcessLock ipcLock("SerumFinderServerSpawn");
+    struct ScopedIpcUnlock
+    {
+        juce::InterProcessLock& l;
+        bool locked;
+        ~ScopedIpcUnlock() { if (locked) l.exit(); }
+    } ipcGuard { ipcLock, ipcLock.enter(45000) };
+
     if (checkHealth(health))
-        return true;  // started by another caller while we waited for the lock
+        return true;  // started by another caller or process while we waited for the lock
 
     auto& proc = serverProcess();
     if (proc == nullptr || !proc->isRunning())
@@ -140,16 +148,18 @@ bool BackendClient::ensureBackendStarted()
         }
     }
 
-    // A cold start (importing PyTorch + loading the CLAP model) can take well over 5 s
-    for (int i = 0; i < 160; ++i)
+    // A cold start (importing PyTorch + loading the CLAP model) can take well over 5 s.
+    // Bound by wall-clock time so Windows loopback connect timeouts (~1-2 s) don't turn this into minutes.
+    const double deadlineMs = juce::Time::getMillisecondCounterHiRes() + 45000.0;
+    while (juce::Time::getMillisecondCounterHiRes() < deadlineMs)
     {
         juce::Thread::sleep(250);
         if (checkHealth(health))
             return true;
         if (!proc->isRunning())
-            return false;  // server exited (bad install, port in use, ...)
+            return checkHealth(health);  // another process may have won the port race
     }
-    return false;
+    return checkHealth(health);
 }
 
 bool BackendClient::getConfig(juce::var& outJson) const

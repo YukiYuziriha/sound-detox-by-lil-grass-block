@@ -6,6 +6,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -259,7 +260,7 @@ class BatchHostSession:
         elif self._mode == "pedalboard_vst3":
             fxp_info = parse_fxp(preset_path)
             vp_bytes = build_vstpreset(self._pb_pd0, fxp_info.chunk)
-            with tempfile.NamedTemporaryFile(suffix=".vstpreset", delete=False) as tf:
+            with tempfile.NamedTemporaryFile(suffix=".vstpreset", delete=False, dir=_ascii_temp_dir()) as tf:
                 tf.write(vp_bytes)
                 tmp_vp = tf.name
             try:
@@ -277,7 +278,8 @@ class BatchHostSession:
                 self._s2_cache_blob = serum2_preset_loader.convert_preset_tree(tree)
                 self._s2_cache_key = str(preset_path)
             blob = self._s2_cache_blob
-            with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+            # DawDreamer cannot open non-ASCII paths on Windows (e.g. Cyrillic %TEMP%)
+            with tempfile.NamedTemporaryFile(suffix=".bin", delete=False, dir=_ascii_temp_dir()) as tf:
                 tf.write(blob)
                 tmp_state = tf.name
             try:
@@ -331,37 +333,62 @@ class BatchHostSession:
         feats: list[np.ndarray] = []
         clips: list[np.ndarray] = []
         used_notes: list[int] = []
-        for n in notes:
-            self.load_preset(preset_path)
-            is_preview = n == self.note_midi
-            if is_preview:
-                # The audition note doubles as an anchor: its first WINDOW_SEC is the same audio
-                raw = self.render_note(n, self.note_duration, self.tail_duration)
-            else:
-                raw = self.render_note(n, ANCHOR_NOTE_SEC, ANCHOR_TAIL_SEC)
-            try:
-                proc = postprocess_audio(raw, self.sample_rate)
-            except SilentRenderError:
-                continue
-            if is_preview:
-                write_wav(output_wav, proc, self.sample_rate)
-                wet_ok = True
-            if n in ANCHOR_NOTES:
-                mono = to_mono_feature_sr(proc, self.sample_rate)
-                feats.append(fingerprint(spectrogram(mono)))
-                clips.append(align_and_pad_clip(mono))
-                used_notes.append(int(n))
+        fallback_proc: np.ndarray | None = None
+        fallback_dist: int = 10**9
+
+        def _render_pass(settle_sec: float = 0.0) -> None:
+            nonlocal wet_ok, fallback_proc, fallback_dist
+            for n in notes:
+                self.load_preset(preset_path)
+                if settle_sec > 0.0:
+                    time.sleep(settle_sec)
+                is_preview = n == self.note_midi
+                if is_preview:
+                    # The audition note doubles as an anchor: its first WINDOW_SEC is the same audio
+                    raw = self.render_note(n, self.note_duration, self.tail_duration)
+                else:
+                    raw = self.render_note(n, ANCHOR_NOTE_SEC, ANCHOR_TAIL_SEC)
+                try:
+                    proc = postprocess_audio(raw, self.sample_rate)
+                except SilentRenderError:
+                    continue
+                dist = abs(int(n) - int(self.note_midi))
+                if dist < fallback_dist:
+                    fallback_dist = dist
+                    fallback_proc = proc
+                if is_preview:
+                    write_wav(output_wav, proc, self.sample_rate)
+                    wet_ok = True
+                if n in ANCHOR_NOTES:
+                    mono = to_mono_feature_sr(proc, self.sample_rate)
+                    feats.append(fingerprint(spectrogram(mono)))
+                    clips.append(align_and_pad_clip(mono))
+                    used_notes.append(int(n))
+
+        _render_pass(settle_sec=0.0)
+        if not feats and self._mode == "dawdreamer_serum2":
+            # Serum 2 multisample/drum-kit patches can load sample assets asynchronously on load_state()
+            _render_pass(settle_sec=0.2)
 
         if not feats:
             raise SilentRenderError(f"Rendered audio is silent across all notes for {preset_path.name}")
         if not wet_ok:
-            # Silent on the default note (e.g. keysplit): use a note that does sound as preview
-            self.load_preset(preset_path)
-            alt = postprocess_audio(
-                self.render_note(used_notes[len(used_notes) // 2], self.note_duration, self.tail_duration),
-                self.sample_rate,
-            )
-            write_wav(output_wav, alt, self.sample_rate)
+            # Silent on the default note (e.g. keysplit): try rendering a longer preview on a
+            # note that already sounded, and fall back to the saved non-silent audio if the reload
+            # misses (e.g. async Serum 2 multisample reload).
+            alt_note = used_notes[len(used_notes) // 2]
+            try:
+                self.load_preset(preset_path)
+                if self._mode == "dawdreamer_serum2":
+                    time.sleep(0.15)
+                alt = postprocess_audio(
+                    self.render_note(alt_note, self.note_duration, self.tail_duration),
+                    self.sample_rate,
+                )
+                write_wav(output_wav, alt, self.sample_rate)
+            except SilentRenderError:
+                assert fallback_proc is not None
+                write_wav(output_wav, fallback_proc, self.sample_rate)
 
         return (
             output_wav,

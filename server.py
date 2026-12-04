@@ -51,11 +51,12 @@ from config import (
     PROJECT_ROOT,
     AppConfig,
     PresetLibraryConfig,
+    atomic_replace,
     detect_default_paths,
     load_config,
     save_config,
 )
-from src.embedder import AudioTooLongError, ClapEmbedder
+from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError
 from src.indexer import PresetIndexer
 from src.search import IndexBusyError, PresetSearchEngine, SilentQueryError
 from src.timbre import TimbreEmbedder
@@ -107,7 +108,10 @@ def write_backend_discovery_file(cfg: AppConfig) -> None:
         "host": cfg.backend_host,
         "port": cfg.backend_port,
     }
-    (base_dir / "backend.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    target = base_dir / "backend.json"
+    tmp = base_dir / "backend.json.tmp"
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_replace(tmp, target)
 
 
 def _append_log(msg: str) -> None:
@@ -169,7 +173,8 @@ def health() -> dict[str, Any]:
 
 @app.get("/config")
 def get_config() -> dict[str, Any]:
-    return _config.to_dict()
+    with _state_lock:
+        return _config.to_dict()
 
 
 @app.get("/detect-paths")
@@ -179,11 +184,12 @@ def get_detected_paths() -> dict[str, Any]:
 
 @app.post("/config")
 def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
-    global _config
+    global _config, _status_indexer
     with _state_lock:
         if _index_status["running"]:
             raise HTTPException(status_code=409, detail="Stop indexing before changing configuration.")
 
+        old_libs = [(os.path.normcase(str(l.path)), bool(l.enabled)) for l in _config.preset_libraries]
         _config.serum1_plugin_path = Path(req.serum1_plugin_path).expanduser() if req.serum1_plugin_path.strip() else None
         _config.serum2_plugin_path = Path(req.serum2_plugin_path).expanduser() if req.serum2_plugin_path.strip() else None
         _config.preset_libraries = [
@@ -196,9 +202,26 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
             for lib in req.preset_libraries
             if lib.path.strip()
         ]
+        new_libs = [(os.path.normcase(str(l.path)), bool(l.enabled)) for l in _config.preset_libraries]
         save_config(_config)
         _search_engine.config = _config
-        return _config.to_dict()
+        result = _config.to_dict()
+        libs_changed = old_libs != new_libs
+        db_exists = (_config.index_dir / "presets.db").is_file()
+        if libs_changed and db_exists:
+            if _status_indexer is None or _status_indexer.config is not _config:
+                _status_indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
+            export_indexer = _status_indexer
+        else:
+            export_indexer = None
+
+    if export_indexer is not None:
+        try:
+            export_indexer.export_index()
+            _search_engine.reload_if_needed()
+        except Exception as exc:
+            print(f"[server] Warning: failed to refresh index after library change: {exc}", file=sys.stderr)
+    return result
 
 
 @app.post("/search-path")
@@ -215,7 +238,7 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
-    except (AudioTooLongError, SilentQueryError) as exc:
+    except (AudioTooLongError, SilentQueryError, InvalidAudioError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IndexBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -248,7 +271,7 @@ async def search_presets(
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
-    except (AudioTooLongError, SilentQueryError) as exc:
+    except (AudioTooLongError, SilentQueryError, InvalidAudioError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IndexBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -305,10 +328,13 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
 
 @app.post("/index/stop")
 def stop_indexing() -> dict[str, Any]:
+    should_log = False
     with _state_lock:
         if _index_stop_event is not None:
             _index_stop_event.set()
-            _append_log("Stop requested by user...")
+            should_log = bool(_index_status["running"])
+    if should_log:
+        _append_log("Stop requested by user...")
     return {"stopping": True}
 
 
@@ -319,9 +345,11 @@ _status_indexer: PresetIndexer | None = None
 def index_status() -> dict[str, Any]:
     global _status_indexer
     # One cached indexer: constructing one runs schema checks on every 600 ms poll
-    if _status_indexer is None or _status_indexer.config is not _config:
-        _status_indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
-    db_counts = _status_indexer.get_counts()
+    with _state_lock:
+        if _status_indexer is None or _status_indexer.config is not _config:
+            _status_indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
+        indexer = _status_indexer
+    db_counts = indexer.get_counts()
     with _state_lock:
         status = dict(_index_status)
         if not status["running"]:
@@ -347,7 +375,6 @@ def reveal_in_explorer(req: RevealRequest) -> dict[str, Any]:
 
 def main() -> None:
     cfg = load_config()
-    write_backend_discovery_file(cfg)
     has_tty = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
     uvicorn.run(
         app,

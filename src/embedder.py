@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 
 import librosa
 import numpy as np
@@ -17,15 +18,31 @@ class AudioTooLongError(ValueError):
     """Raised when an input sample exceeds the maximum allowed query duration."""
 
 
+class InvalidAudioError(ValueError):
+    """Raised when an input audio file is empty, corrupted, or cannot be decoded."""
+
+
 def get_audio_duration(audio_path: Path) -> float:
     """Return audio duration in seconds without decoding the full waveform when possible."""
+    try:
+        if audio_path.stat().st_size == 0:
+            raise InvalidAudioError("Audio file is empty (0 bytes).")
+    except OSError as exc:
+        raise InvalidAudioError(f"Cannot read audio file: {exc}") from exc
+
     try:
         info = sf.info(str(audio_path))
         if info.samplerate > 0:
             return float(info.frames) / float(info.samplerate)
     except Exception:
         pass
-    return float(librosa.get_duration(path=str(audio_path)))
+    try:
+        dur = float(librosa.get_duration(path=str(audio_path)))
+    except Exception as exc:
+        raise InvalidAudioError(f"Unreadable or unsupported audio file: {exc}") from exc
+    if not np.isfinite(dur) or dur < 0.0:
+        raise InvalidAudioError("Audio file has an invalid duration.")
+    return dur
 
 
 def dereverberate_mid_core(
@@ -112,8 +129,13 @@ def load_and_preprocess_audio(
                 f"Please trim the sample to <= {enforce_max_duration:.0f}s to avoid bugs."
             )
 
-    y, _ = librosa.load(str(audio_path), sr=target_sr, mono=not apply_dereverb)
+    try:
+        y, _ = librosa.load(str(audio_path), sr=target_sr, mono=not apply_dereverb)
+    except Exception as exc:
+        raise InvalidAudioError(f"Failed to decode audio file: {exc}") from exc
     y = np.asarray(y, dtype=np.float32)
+    if y.size > 0 and not np.isfinite(y).all():
+        raise InvalidAudioError("Audio file contains NaN or Inf samples.")
 
     if y.size == 0:
         return np.zeros(target_sr, dtype=np.float32)
@@ -148,6 +170,7 @@ class ClapEmbedder:
     def __init__(self, model_name: str = "laion/clap-htsat-unfused", device: str | None = None) -> None:
         self.model_name = model_name
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._lock = threading.Lock()
         self._processor: ClapProcessor | None = None
         self._model: ClapModel | None = None
 
@@ -159,13 +182,18 @@ class ClapEmbedder:
         """Lazy-load CLAP model and processor into memory (offline-first from local cache)."""
         if self.is_loaded:
             return
-        try:
-            self._processor = ClapProcessor.from_pretrained(self.model_name, local_files_only=True)
-            self._model = ClapModel.from_pretrained(self.model_name, local_files_only=True).to(self.device)
-        except Exception:
-            self._processor = ClapProcessor.from_pretrained(self.model_name)
-            self._model = ClapModel.from_pretrained(self.model_name).to(self.device)
-        self._model.eval()
+        with self._lock:
+            if self.is_loaded:
+                return
+            try:
+                processor = ClapProcessor.from_pretrained(self.model_name, local_files_only=True)
+                model = ClapModel.from_pretrained(self.model_name, local_files_only=True).to(self.device)
+            except Exception:
+                processor = ClapProcessor.from_pretrained(self.model_name)
+                model = ClapModel.from_pretrained(self.model_name).to(self.device)
+            model.eval()
+            self._processor = processor
+            self._model = model
 
     def _extract_audio_tensor(self, outputs: object) -> torch.Tensor:
         if isinstance(outputs, torch.Tensor):

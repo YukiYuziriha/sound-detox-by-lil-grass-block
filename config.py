@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -106,16 +107,91 @@ def _resolve_path(value: str | Path | None, base_dir: Path) -> Path | None:
     return path
 
 
+def atomic_replace(src: Path, dst: Path, retries: int = 12, delay_sec: float = 0.05) -> None:
+    """Replace dst with src atomically, retrying transient Windows sharing/AV locks."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(delay_sec)
+
+
+def _win32_known_documents_dir() -> Path | None:
+    """Query Windows FOLDERID_Documents via SHGetKnownFolderPath (honors OneDrive KFM)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", wintypes.BYTE * 8),
+            ]
+
+        folder_id = _GUID(
+            0xFDD39AD0,
+            0x238F,
+            0x46AF,
+            (wintypes.BYTE * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+        )
+        ptr = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(ptr))
+        if hr == 0 and ptr.value:
+            try:
+                p = Path(ptr.value)
+                if p.is_dir():
+                    return p
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(ptr)
+    except Exception:
+        pass
+    return None
+
+
+def _documents_candidates() -> list[Path]:
+    """Candidate Documents directories in priority order (known folder, ~/Documents, OneDrive)."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        known = _win32_known_documents_dir()
+        if known is not None:
+            candidates.append(known)
+        candidates.append(Path.home() / "Documents")
+        candidates.append(Path.home() / "OneDrive" / "Documents")
+    else:
+        candidates.append(Path.home() / "Documents")
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for p in candidates:
+        key = os.path.normcase(str(p.resolve())) if p.exists() else os.path.normcase(str(p))
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
 def _documents_dir() -> Path:
     """Return current user's Documents directory without hardcoding usernames."""
-    if sys.platform == "win32":
-        onedrive_docs = Path.home() / "OneDrive" / "Documents"
-        std_docs = Path.home() / "Documents"
-        if std_docs.is_dir():
-            return std_docs
-        if onedrive_docs.is_dir():
-            return onedrive_docs
+    for p in _documents_candidates():
+        if p.is_dir():
+            return p
     return Path.home() / "Documents"
+
+
+def _find_docs_subdir(*parts: str) -> Path | None:
+    """Find the first candidate Documents directory containing the given subpath."""
+    for base in _documents_candidates():
+        cand = base.joinpath(*parts)
+        if cand.is_dir():
+            return cand
+    return None
 
 
 def detect_default_paths() -> dict[str, Any]:
@@ -153,10 +229,9 @@ def detect_default_paths() -> dict[str, Any]:
     serum1_plugin = next((p for p in serum1_candidates if p.exists()), None)
     serum2_plugin = next((p for p in serum2_candidates if p.exists()), None)
 
-    docs = _documents_dir()
     libraries: list[dict[str, Any]] = []
-    s1_presets = docs / "Xfer" / "Serum Presets" / "Presets"
-    if s1_presets.is_dir():
+    s1_presets = _find_docs_subdir("Xfer", "Serum Presets", "Presets")
+    if s1_presets is not None:
         libraries.append(
             {
                 "name": "Serum 1 Presets",
@@ -165,8 +240,8 @@ def detect_default_paths() -> dict[str, Any]:
                 "enabled": True,
             }
         )
-    s2_presets = docs / "Xfer" / "Serum 2 Presets" / "Presets"
-    if s2_presets.is_dir():
+    s2_presets = _find_docs_subdir("Xfer", "Serum 2 Presets", "Presets")
+    if s2_presets is not None:
         libraries.append(
             {
                 "name": "Serum 2 Presets",
@@ -191,8 +266,21 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
     target_path = config_path or DEFAULT_CONFIG_PATH
 
     if target_path.exists():
-        # utf-8-sig: tolerate a BOM (PowerShell 5.1 / Notepad write one)
-        raw = json.loads(target_path.read_text(encoding="utf-8-sig"))
+        raw: Any = None
+        try:
+            # utf-8-sig: tolerate a BOM (PowerShell 5.1 / Notepad write one)
+            raw = json.loads(target_path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            print(f"[config] Warning: ignoring unreadable config {target_path}: {exc}", file=sys.stderr)
+            raw = None
+        if not isinstance(raw, dict):
+            if raw is not None:
+                print(f"[config] Warning: expected JSON object in {target_path}, using defaults.", file=sys.stderr)
+            raw = {}
+    else:
+        raw = {}
+
+    if raw:
         if raw.get("serum1_plugin_path"):
             cfg.serum1_plugin_path = _resolve_path(raw["serum1_plugin_path"], PROJECT_ROOT)
         elif raw.get("serum_plugin_path"):
@@ -202,17 +290,21 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
             cfg.serum2_plugin_path = _resolve_path(raw["serum2_plugin_path"], PROJECT_ROOT)
 
         libs: list[PresetLibraryConfig] = []
-        for item in raw.get("preset_libraries", []):
-            p = _resolve_path(item.get("path"), PROJECT_ROOT)
-            if p is not None:
-                libs.append(
-                    PresetLibraryConfig(
-                        name=str(item.get("name") or p.name),
-                        synth=str(item.get("synth") or "serum1"),
-                        path=p,
-                        enabled=bool(item.get("enabled", True)),
+        raw_libs = raw.get("preset_libraries", [])
+        if isinstance(raw_libs, list):
+            for item in raw_libs:
+                if not isinstance(item, dict):
+                    continue
+                p = _resolve_path(item.get("path"), PROJECT_ROOT)
+                if p is not None:
+                    libs.append(
+                        PresetLibraryConfig(
+                            name=str(item.get("name") or p.name),
+                            synth=str(item.get("synth") or "serum1"),
+                            path=p,
+                            enabled=bool(item.get("enabled", True)),
+                        )
                     )
-                )
         if not libs and raw.get("presets_dir"):
             p = _resolve_path(raw.get("presets_dir"), PROJECT_ROOT)
             if p is not None:
@@ -260,7 +352,7 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
             cfg.serum1_plugin_path = Path(detected["serum1_plugin_path"])
         if cfg.serum2_plugin_path is None and detected["serum2_plugin_path"]:
             cfg.serum2_plugin_path = Path(detected["serum2_plugin_path"])
-        if not cfg.preset_libraries:
+        if not cfg.preset_libraries and "preset_libraries" not in raw:
             for item in detected["preset_libraries"]:
                 cfg.preset_libraries.append(
                     PresetLibraryConfig(
@@ -309,5 +401,5 @@ def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
     # Write-then-rename so a crash mid-write never leaves a truncated config.json
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
-    os.replace(tmp, target)
+    atomic_replace(tmp, target)
     return target

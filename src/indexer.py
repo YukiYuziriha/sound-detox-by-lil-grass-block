@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 import numpy as np
 
-from config import PROJECT_ROOT, AppConfig, load_config
+from config import PROJECT_ROOT, AppConfig, atomic_replace, load_config
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
@@ -217,6 +217,29 @@ class PresetIndexer:
             return self.config.serum2_plugin_path
         return self.config.serum1_plugin_path
 
+    def _active_library_prefixes(self) -> list[str]:
+        """Normalized directory prefixes for all enabled preset libraries in config."""
+        prefixes: list[str] = []
+        for lib in self.config.preset_libraries:
+            if not lib.enabled:
+                continue
+            try:
+                resolved = str(lib.path.resolve())
+            except OSError:
+                resolved = str(lib.path)
+            norm = os.path.normcase(os.path.normpath(resolved))
+            if not norm.endswith(os.sep):
+                norm += os.sep
+            prefixes.append(norm)
+        return prefixes
+
+    @staticmethod
+    def _in_library_prefixes(preset_path: str, prefixes: list[str]) -> bool:
+        if not prefixes:
+            return False
+        norm = os.path.normcase(os.path.normpath(preset_path))
+        return any(norm.startswith(pref) for pref in prefixes)
+
     def _run_render_batch(
         self,
         synth_kind: str,
@@ -235,12 +258,14 @@ class PresetIndexer:
 
         idx = 0
         init_failures = 0
+        last_init_error = ""
         while idx < len(items):
             if stop_event is not None and stop_event.is_set():
                 break
             if init_failures >= 2:
                 # The host failed to start twice in a row: it will not start for the rest either
-                err_msg = f"Host initialization keeps timing out for {synth_kind}; skipped the rest of this batch"
+                reason = f" ({last_init_error})" if last_init_error else ""
+                err_msg = f"Host initialization failed twice for {synth_kind}{reason}; skipped the rest of this batch"
                 for rem in items[idx:]:
                     self._update_row(rem["id"], "failed", error=err_msg)
                 idx = len(items)
@@ -301,8 +326,9 @@ class PresetIndexer:
                     stderr_tail.append(err_line.rstrip())
 
             reader_t = threading.Thread(target=_reader, daemon=True)
+            stderr_t = threading.Thread(target=_stderr_reader, daemon=True)
             reader_t.start()
-            threading.Thread(target=_stderr_reader, daemon=True).start()
+            stderr_t.start()
 
             ready = False
             processed_in_worker = 0
@@ -337,11 +363,11 @@ class PresetIndexer:
                         proc.kill()
                         if not ready:
                             init_failures += 1
-                            err_msg = f"Host initialization timed out for {synth_kind}"
-                            self._update_row(items[idx]["id"], "failed", error=err_msg)
+                            last_init_error = f"Host initialization timed out for {synth_kind}"
                             if progress_cb:
-                                progress_cb({**self.get_counts(), "log": err_msg})
-                            idx += 1
+                                progress_cb({**self.get_counts(), "log": f"{last_init_error} (attempt {init_failures}/2)"})
+                            if init_failures < 2 and (stop_event is None or not stop_event.is_set()):
+                                time.sleep(1.0)
                         else:
                             cur_item = items[idx]
                             err_msg = f"Render timed out (>{timeout_sec:.0f}s): {Path(cur_item['preset_path']).name}"
@@ -352,16 +378,24 @@ class PresetIndexer:
                         break
 
                     if raw_line is None:
-                        # stdout closed: the worker is exiting. Wait for its exit code instead of
-                        # racing proc.poll(), and never respawn for an item that made no progress.
+                        # stdout closed: the worker is exiting. Wait for its exit code and drain stderr
+                        # before reading stderr_tail.
                         try:
                             code = proc.wait(timeout=5.0)
                         except subprocess.TimeoutExpired:
                             proc.kill()
                             code = proc.wait()
-                        if idx < len(items):
+                        stderr_t.join(timeout=1.0)
+                        detail = f": {stderr_tail[-1]}" if stderr_tail else ""
+                        if not ready:
+                            init_failures += 1
+                            last_init_error = f"Worker exited before ready (code {code}){detail}"
+                            if progress_cb:
+                                progress_cb({**self.get_counts(), "log": f"{last_init_error} (attempt {init_failures}/2)"})
+                            if init_failures < 2 and (stop_event is None or not stop_event.is_set()):
+                                time.sleep(1.0)
+                        elif idx < len(items):
                             cur_item = items[idx]
-                            detail = f": {stderr_tail[-1]}" if stderr_tail else ""
                             err_msg = (
                                 f"Worker exited (code {code}) on {Path(cur_item['preset_path']).name}{detail}"
                             )
@@ -383,6 +417,8 @@ class PresetIndexer:
                     if ev == "ready":
                         ready = True
                         init_failures = 0
+                        last_init_error = ""
+                        stderr_tail.clear()
                         continue
                     if ev == "init_error":
                         err_msg = f"Host init error ({synth_kind}): {msg.get('error')}"
@@ -406,6 +442,7 @@ class PresetIndexer:
                             self._update_row(cur_item["id"], "failed", error=str(msg.get("error", "Render failed")))
                         idx += 1
                         processed_in_worker += 1
+                        stderr_tail.clear()
                         if progress_cb:
                             name = Path(cur_item["preset_path"]).name
                             log_line = f"[{synth_kind}] {st}: {name}" + (
@@ -419,6 +456,14 @@ class PresetIndexer:
                     proc.wait(timeout=3.0)
                 except Exception:
                     pass
+                reader_t.join(timeout=1.0)
+                stderr_t.join(timeout=1.0)
+                for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
                 manifest_path.unlink(missing_ok=True)
 
             if processed_in_worker == 0 and idx >= len(items):
@@ -472,7 +517,9 @@ class PresetIndexer:
                     or fps.shape[0] != clips.shape[0]
                     or not preview.is_file()
                 ):
-                    # Missing/legacy artefacts: render this preset again
+                    # Missing/legacy/corrupt artefacts: delete corrupt .npz and render this preset again
+                    if feat_paths and feat_paths[0].suffix == ".npz":
+                        feat_paths[0].unlink(missing_ok=True)
                     self._update_row(int(r["id"]), "pending", preview_wav=str(preview), anchor_wavs=[])
                     continue
                 ready.append((r, fps, clips, feat_paths[0]))
@@ -561,6 +608,7 @@ class PresetIndexer:
                 """
             ).fetchall()
 
+        enabled_prefixes = self._active_library_prefixes()
         presets_meta: list[dict[str, Any]] = []
         anchor_to_preset: list[int] = []
         fp_chunks: list[np.ndarray] = []
@@ -570,6 +618,9 @@ class PresetIndexer:
         hash_updates: list[tuple[str, str, int]] = []
 
         for r in rows:
+            preset_path_str = str(r["preset_path"])
+            if not self._in_library_prefixes(preset_path_str, enabled_prefixes):
+                continue
             fps = np.frombuffer(r["fingerprints"], dtype=np.float16)
             t_embs = np.frombuffer(r["timbre_embs"], dtype=np.float16)
             clap = np.frombuffer(r["embedding"], dtype=np.float32)
@@ -584,7 +635,6 @@ class PresetIndexer:
             t_embs = t_embs.reshape(-1, TIMBRE_DIM)
             if fps.shape[0] != t_embs.shape[0]:
                 continue
-            preset_path_str = str(r["preset_path"])
             synth_str = str(r["synth"])
             file_hash = str(r["file_hash"] or "")
             content_hash = str(r["content_hash"] or "")
@@ -639,10 +689,10 @@ class PresetIndexer:
         (idx / "metadata.json.tmp").write_text(json.dumps(meta_payload), encoding="utf-8")
 
         # metadata.json last: the search engine reloads when it changes
-        os.replace(idx / "timbre.npy.tmp", idx / "timbre.npy")
-        os.replace(idx / "fingerprints.npy.tmp", idx / "fingerprints.npy")
-        os.replace(idx / "clap.npy.tmp", idx / "clap.npy")
-        os.replace(idx / "metadata.json.tmp", idx / "metadata.json")
+        atomic_replace(idx / "timbre.npy.tmp", idx / "timbre.npy")
+        atomic_replace(idx / "fingerprints.npy.tmp", idx / "fingerprints.npy")
+        atomic_replace(idx / "clap.npy.tmp", idx / "clap.npy")
+        atomic_replace(idx / "metadata.json.tmp", idx / "metadata.json")
         (idx / "embeddings.npy").unlink(missing_ok=True)  # pre-v2 index file
         return len(presets_meta)
 
@@ -661,15 +711,23 @@ class PresetIndexer:
         if progress_cb:
             progress_cb({**self.get_counts(), "log": f"Library scan complete (+{added} new presets)."})
 
+        # Embed any leftover rendered rows from an interrupted run first so rows with
+        # missing/corrupt .npz artefacts are reset to 'pending' and rendered in this same run.
+        if stop_event is None or not stop_event.is_set():
+            self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb)
+
+        enabled_prefixes = self._active_library_prefixes()
         with self._connect() as conn:
-            query = "SELECT id, preset_path, synth, preview_wav FROM presets WHERE status = 'pending' ORDER BY synth ASC, id ASC"
-            if limit is not None and limit > 0:
-                rows = conn.execute(query + " LIMIT ?", (int(limit),)).fetchall()
-            else:
-                rows = conn.execute(query).fetchall()
+            rows = conn.execute(
+                "SELECT id, preset_path, synth, preview_wav FROM presets WHERE status = 'pending' ORDER BY synth ASC, id ASC"
+            ).fetchall()
+
+        active_rows = [r for r in rows if self._in_library_prefixes(str(r["preset_path"]), enabled_prefixes)]
+        if limit is not None and limit > 0:
+            active_rows = active_rows[: int(limit)]
 
         by_synth: dict[str, list[dict[str, Any]]] = {"serum1": [], "serum2": []}
-        for r in rows:
+        for r in active_rows:
             by_synth.setdefault(str(r["synth"]), []).append(
                 {
                     "id": int(r["id"]),
