@@ -1613,9 +1613,6 @@ void SerumFinderAudioProcessorEditor::resized()
         librariesListBox.setBounds(content.removeFromTop(120));
         content.removeFromTop(8);
 
-        indexProgressBar.setBounds(content.removeFromTop(20));
-        content.removeFromTop(8);
-
         auto actionRow = content.removeFromTop(28);
         constexpr int startW = 185;
         constexpr int gap1 = 6;
@@ -1630,6 +1627,8 @@ void SerumFinderAudioProcessorEditor::resized()
         centeredRow.removeFromLeft(gap2);
         retryFailedToggle.setBounds(centeredRow.removeFromLeft(retryW));
 
+        content.removeFromTop(8);
+        indexProgressBar.setBounds(content.removeFromTop(20));
         content.removeFromTop(6);
         indexStatsLabel.setBounds(content.removeFromTop(20));
         content.removeFromTop(4);
