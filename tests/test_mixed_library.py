@@ -88,6 +88,62 @@ class TestMixedLibrary(unittest.TestCase):
             self.assertEqual(self.search.stats()["sample"], expected - 1)
             self.assertEqual(list(self.cfg.cache_dir.glob("*.wav")), [])
 
+    def test_serum_layout_keeps_pack_samples_and_prunes_indexed_assets(self) -> None:
+        serum = self.library / "Synth Data"
+
+        def audio(relative_path: str, frequency: float) -> Path:
+            path = self.library / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return _signal(path, frequency)
+
+        table = audio("Synth Data/TaBLeS/Table.wav", 420)
+        regular = audio("Tables/Table Percussion.wav", 190)
+        # The old scanner included the wavetable; simulate upgrading an existing index.
+        self.assertEqual(self.index.run()["indexed"], 2)
+        original = table.read_bytes()
+
+        pack = "Synth Data/Presets/Downloaded/Presets & Wavetables"
+        loops = audio(f"{pack}/Loops/Loop.wav", 210)
+        one_shot = audio(f"{pack}/One-Shots/Kick.aiff", 220)
+        ambiguous = audio(f"{pack}/Extra.wav", 240)
+        wavetable = audio(f"{pack}/Pack Wavetables/Shape.wav", 440)
+        audio(f"{pack}/Single-Cycle Waveforms/Shape.wav", 490)
+        audio(f"{pack}/Noise Osc Samples/Noise.wav", 500)
+        audio("Synth Data/Samples/Sample.wav", 260)
+        audio("Synth Data/Impulses/Room.flac", 520)
+        audio("Synth Data/Multisamples/Keys.flac", 540)
+        for folder in ("MACOSX", "__MACOSX"):
+            metadata = audio(f"{pack}/{folder}/Fake.wav", 580).with_suffix(".fxp")
+            metadata.touch()
+        preset = loops.parent.parent / "Native.SerumPreset"
+        preset.touch()
+        legacy = table.with_suffix(".fxp")
+        legacy.touch()  # An audio-only exclusion does not hide presets.
+        self.cfg.preset_libraries.append(self.preset_root)
+        self.index.scan_libraries()
+
+        def paths(source: str) -> set[Path]:
+            with self.index._connect() as conn:
+                return {Path(row[0]) for row in conn.execute(
+                    "SELECT preset_path FROM presets WHERE source = ?", (source,),
+                )}
+
+        expected = {regular, loops, one_shot, ambiguous, serum / "Samples" / "Sample.wav"}
+        self.assertEqual(paths("sample"), expected)
+        self.assertEqual(paths("preset"), {preset, legacy})
+        self.assertEqual(self.index.export_index(), 1)
+        self.assertEqual(self.search.stats()["sample"], 1)
+        self.assertEqual(table.read_bytes(), original)
+
+        explicit = PresetLibraryConfig("Explicit samples", "serum2", wavetable.parent, source="sample")
+        self.cfg.preset_libraries.append(explicit)
+        self.index.scan_libraries()
+        self.assertEqual(paths("sample"), expected | {wavetable})
+        self.cfg.preset_libraries.remove(explicit)
+        self.index.scan_libraries()
+        self.assertEqual(paths("sample"), expected)
+        self.assertTrue(wavetable.is_file())
+
     def test_overlapping_roots_source_changes_and_safe_removal(self) -> None:
         nested = self.library / "nested"
         nested.mkdir()

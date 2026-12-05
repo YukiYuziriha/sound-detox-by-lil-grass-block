@@ -18,6 +18,8 @@ The CPU-limit wrapper is provided by the sibling Heaven checkout; see [developme
 2. Start indexing. The status shows scan and indexing progress while you use the plugin. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
 3. Drop an audio reference. A sample result auditions and drags out its original audio; a preset result previews its cached render and can be dragged to Serum. Bitwig drag handoff still needs a live smoke test.
 
+When Sound Detox recognizes a Serum library by its folder structure, sample search skips Serum's asset directories (such as `Tables`, `Impulses`, and `Multisamples`) and clearly labeled wavetable, single-cycle, and noise-oscillator directories in preset packs. Pack loops and one-shots remain eligible. The next indexing scan removes newly excluded entries without deleting any source files. To include audio from an otherwise excluded asset folder, add that folder directly.
+
 The installer may download Python dependencies, and the backend may download the supporting `laion/clap-htsat-unfused` checkpoint on first use if it is not already cached. Inference is local. For offline use, prepare those dependencies and cache the checkpoint while online; `HF_HUB_OFFLINE=1` disables Hugging Face network access. The ONNX timbre encoder is already in the build. Current performance and ranking on large mixed libraries have not been benchmarked.
 
 ## Enable legacy `.fxp` rendering

@@ -31,6 +31,7 @@ from src import features as F
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio, preprocess_clap_waveform
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
+from src.library_scan import LibraryFolderPolicy
 from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
@@ -305,7 +306,7 @@ class PresetIndexer:
         return counts
 
     def scan_libraries(self) -> int:
-        """Merge configured roots by source; requeue changed files and prune deleted rows."""
+        """Merge configured roots by source; requeue changed files and prune ineligible rows."""
         now = time.time()
         inserted = 0
         modified = 0
@@ -314,6 +315,7 @@ class PresetIndexer:
 
         entries = active_library_entries(self.config)
         accessible_entries = [e for e in entries if e[3]]
+        policies = {e[1]: LibraryFolderPolicy(e[1]) for e in accessible_entries}
         cache_root = self.config.cache_dir.resolve()
 
         with self._connect() as conn:
@@ -335,8 +337,11 @@ class PresetIndexer:
 
             for _prefix, lib_root, _lib_name, _is_dir, source in accessible_entries:
                 extensions = _SAMPLE_EXTENSIONS if source == "sample" else SUPPORTED_EXTENSIONS
+                policy = policies[lib_root]
                 for path in sorted(lib_root.rglob("*")):
                     if path.suffix.lower() not in extensions or not path.is_file():
+                        continue
+                    if not policy.allows(path.parent, source):
                         continue
                     try:
                         resolved_path = path.resolve()
@@ -447,9 +452,15 @@ class PresetIndexer:
                 if norm_key in seen_keys:
                     continue
                 preset_path_str = str(prev["preset_path"])
-                if not match_library_entry(preset_path_str, prev["source"], accessible_entries):
+                source = prev["source"]
+                path = Path(preset_path_str)
+                configured_roots = [entry for entry in entries if match_library_entry(preset_path_str, source, [entry])]
+                if not any(entry[3] for entry in configured_roots):
                     continue
-                if os.path.isfile(preset_path_str):
+                if path.is_file() and any(
+                    not entry[3] or policies[entry[1]].allows(path.parent, source)
+                    for entry in configured_roots
+                ):
                     continue
                 conn.execute("DELETE FROM presets WHERE id = ?", (int(prev["id"]),))
                 removed += 1
