@@ -110,6 +110,86 @@ def _metrics_dict(r: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _select_anchor_indices(rows: list[tuple[int, dict[str, Any]]], k_anchors: int) -> list[int]:
+    """Select up to k_anchors pitch-spaced distinct views from (clip_idx, row) pairs."""
+    seen_keys: set[tuple[int, int, float]] = set()
+    uniq: list[tuple[int, int]] = []
+    for clip_idx, vm in rows:
+        key = (int(vm["note"]), int(vm["velocity"]), float(vm["length"]))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            uniq.append((int(vm["note"]), clip_idx))
+    uniq.sort(key=lambda x: x[0])
+    if len(uniq) <= k_anchors:
+        return [ci for _, ci in uniq]
+    picks = np.linspace(0, len(uniq) - 1, k_anchors).round().astype(int).tolist()
+    return [uniq[i][1] for i in picks]
+
+
+def _reembed_core_from_dataset(
+    dataset_dir: Path,
+    core_presets: list[dict[str, Any]],
+    embedder: TimbreEmbedder,
+    k_anchors: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Extract real views from dataset shards for core_presets and embed with `embedder`."""
+    target_by_path: dict[str, int] = {
+        str(Path(p["preset_path"]).resolve()).lower(): idx for idx, p in enumerate(core_presets)
+    }
+    by_core_idx: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    selected_clips: list[np.ndarray] = []
+
+    shard_jsons = sorted(Path(dataset_dir).glob("shard_*.json"))
+    for jp in shard_jsons:
+        npz_p = jp.with_suffix(".npz")
+        if not npz_p.is_file():
+            continue
+        rows = json.loads(jp.read_text(encoding="utf-8"))
+        wanted: list[tuple[int, int, dict[str, Any]]] = []
+        for k, row in enumerate(rows):
+            if str(row.get("source", "")) != "real":
+                continue
+            raw_p = row.get("base_preset_path") or row.get("preset_path", "")
+            if not raw_p:
+                continue
+            rp = str(Path(raw_p).resolve()).lower()
+            cidx = target_by_path.get(rp)
+            if cidx is not None:
+                wanted.append((cidx, k, row))
+        if not wanted:
+            continue
+        with np.load(npz_p, allow_pickle=False) as d:
+            flat = np.asarray(d["audio_flat"], dtype=np.float16)
+            offs = np.asarray(d["offsets"], dtype=np.int64)
+            for cidx, k, row in wanted:
+                clip = flat[int(offs[k]) : int(offs[k + 1])].astype(np.float32)
+                ci = len(selected_clips)
+                selected_clips.append(clip)
+                by_core_idx[cidx].append((ci, row))
+
+    clips_to_embed: list[np.ndarray] = []
+    core_a2p_list: list[int] = []
+    for cidx in range(len(core_presets)):
+        entries = by_core_idx.get(cidx)
+        if not entries:
+            continue
+        for ci in _select_anchor_indices(entries, k_anchors):
+            clips_to_embed.append(selected_clips[ci])
+            core_a2p_list.append(cidx)
+
+    selected_clips.clear()
+    print(
+        f"Re-embedding {len(clips_to_embed)} core views ({len(by_core_idx)}/{len(core_presets)} presets) "
+        f"from {dataset_dir.name} ...",
+        flush=True,
+    )
+    emb_parts: list[np.ndarray] = []
+    for s in range(0, len(clips_to_embed), 256):
+        emb_parts.append(embedder.embed_waveforms(clips_to_embed[s : s + 256], batch_size=64).astype(np.float32))
+    core_timbre = np.vstack(emb_parts) if emb_parts else np.zeros((0, 0), dtype=np.float32)
+    return core_timbre, np.asarray(core_a2p_list, dtype=np.int64), len(by_core_idx)
+
+
 def _compute_gallery_diagnostics(
     clips: list[np.ndarray],
     a2p: np.ndarray,
@@ -171,9 +251,12 @@ def _score_pool(
     gal_timbre: np.ndarray,
     gal_fp: np.ndarray,
     gal_clap: np.ndarray,
-    a2p: np.ndarray,
-    slots: np.ndarray,
-    max_anchors: int,
+    t_a2p: np.ndarray,
+    t_slots: np.ndarray,
+    t_max_anchors: int,
+    fp_a2p: np.ndarray,
+    fp_slots: np.ndarray,
+    fp_max_anchors: int,
     valid_mask: np.ndarray,
     group_ids: np.ndarray,
     target_preset_indices: list[int],
@@ -181,6 +264,7 @@ def _score_pool(
     items: list[dict[str, Any]],
     preset_diags: list[dict[str, float]],
     show_misses: int,
+    do_sweep: bool = False,
 ) -> dict[str, Any]:
     valid_idx = np.flatnonzero(valid_mask)
     pos_map = {int(orig_i): pos for pos, orig_i in enumerate(valid_idx.tolist())}
@@ -189,32 +273,32 @@ def _score_pool(
     targets = np.asarray([pos_map[t] for t in target_preset_indices], dtype=np.int64)
 
     n_presets = len(presets)
-    m_rows, f_rows, c_rows, cw_rows = [], [], [], []
+    m_rows, f_rows, c_rows, alpha_rows = [], [], [], []
     own_anchor_max_cos: list[float] = []
     for qt, qfp, qc, tgt in zip(q_timbre_list, q_fp_list, q_clap_list, target_preset_indices):
         t_anc = gal_timbre @ qt
-        t_sc, _ = _aggregate_anchor_scores(t_anc, a2p, slots, n_presets, max_anchors, tau=0.05)
-        own_mask = a2p == tgt
+        t_sc, _ = _aggregate_anchor_scores(t_anc, t_a2p, t_slots, n_presets, t_max_anchors, tau=0.05)
+        own_mask = t_a2p == tgt
         own_anchor_max_cos.append(float(np.max(t_anc[own_mask])) if np.any(own_mask) else 0.0)
 
         fp_anc = (gal_fp @ qfp.T).max(axis=1)
-        fp_sc, best_slot = _aggregate_anchor_scores(fp_anc, a2p, slots, n_presets, max_anchors, tau=0.05)
+        fp_sc, best_slot = _aggregate_anchor_scores(fp_anc, fp_a2p, fp_slots, n_presets, fp_max_anchors, tau=0.05)
 
         top_fp = np.argpartition(-fp_sc, min(5, fp_sc.size) - 1)[: min(5, fp_sc.size)]
         med_slot = float(np.median(best_slot[top_fp]))
         alpha = float(np.clip((med_slot - 1.5) / 2.0, 0.0, 1.0))
-        cw = 0.08 + alpha * (0.30 - 0.08)
 
         c_sc = gal_clap @ qc
         m_rows.append(t_sc[valid_idx])
         f_rows.append(fp_sc[valid_idx])
         c_rows.append(c_sc[valid_idx])
-        cw_rows.append(cw)
+        alpha_rows.append(alpha)
 
     m_mat = np.stack(m_rows)
     f_mat = np.stack(f_rows)
     c_mat = np.stack(c_rows)
-    cw_vec = np.asarray(cw_rows, dtype=np.float32)[:, None]
+    alpha_vec = np.asarray(alpha_rows, dtype=np.float32)[:, None]
+    cw_vec = 0.08 + alpha_vec * (0.30 - 0.08)
 
     blend_mat = (1.0 * m_mat + 0.25 * f_mat + cw_vec * c_mat) / (1.25 + cw_vec)
     fp_clap_mat = (f_mat + cw_vec * c_mat) / (1.0 + cw_vec)
@@ -231,6 +315,27 @@ def _score_pool(
     print(f"  CLAP only              : {_fmt(r_clap)}")
     print(f"  FP + CLAP (v3 base)    : {_fmt(r_fp_clap)}")
     print(f"  v1 Blend (1, .25, cw)  : {_fmt(r_blend)}")
+
+    sweep_best: dict[str, Any] | None = None
+    if do_sweep:
+        best_key = (-1.0, -1.0, -1.0)
+        for w_fp in (0.0, 0.10, 0.15, 0.25, 0.35):
+            for c_lo in (0.04, 0.08, 0.12):
+                for c_hi in (0.15, 0.20, 0.30, 0.40):
+                    if c_hi < c_lo:
+                        continue
+                    cw = c_lo + alpha_vec * (c_hi - c_lo)
+                    sc = (m_mat + w_fp * f_mat + cw * c_mat) / (1.0 + w_fp + cw)
+                    rs, _ = _compute_ranks(sc, targets, inv_idx, n_groups)
+                    key = (float(np.mean(rs == 1)), float(np.mean(rs <= 5)), float(np.mean(rs <= 7)))
+                    if key > best_key:
+                        best_key = key
+                        sweep_best = {"w_fp": w_fp, "c_lo": c_lo, "c_hi": c_hi, **_metrics_dict(rs)}
+        if sweep_best is not None:
+            print(
+                f"  Sweep best (w_fp={sweep_best['w_fp']:.2f}, cw={sweep_best['c_lo']:.2f}..{sweep_best['c_hi']:.2f}): "
+                f"T1={sweep_best['t1']:6.1%}  T5={sweep_best['t5']:6.1%}  T7={sweep_best['t7']:6.1%}  med={sweep_best['med']}"
+            )
 
     def _slice_table(title: str, key_fn: Any) -> dict[str, dict[str, Any]]:
         print(f"  By {title}:")
@@ -346,6 +451,7 @@ def _score_pool(
         "clap": _metrics_dict(r_clap),
         "fp_clap": _metrics_dict(r_fp_clap),
         "blend": _metrics_dict(r_blend),
+        "sweep_best": sweep_best,
         "by_split": by_split,
         "by_synth": by_synth,
         "by_context": by_ctx,
@@ -370,6 +476,9 @@ def main() -> int:
     ap.add_argument("--onnx", type=Path, default=DEFAULT_ONNX)
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--complex-only", action="store_true", help="Skip loading core data/index pool.")
+    ap.add_argument("--reembed-core-from", type=Path, default=None, help="Re-embed core presets from dataset_v2 shards instead of loading data/index/timbre.npy.")
+    ap.add_argument("--anchors", type=int, default=10)
+    ap.add_argument("--sweep", action="store_true", help="Sweep blend weights on each pool.")
     ap.add_argument("--show-misses", type=int, default=25)
     ap.add_argument("--json", type=Path, default=None)
     args = ap.parse_args()
@@ -433,9 +542,12 @@ def main() -> int:
         gal_timbre=c_timbre,
         gal_fp=c_fp,
         gal_clap=c_clap,
-        a2p=c_a2p,
-        slots=c_slots,
-        max_anchors=c_max_anc,
+        t_a2p=c_a2p,
+        t_slots=c_slots,
+        t_max_anchors=c_max_anc,
+        fp_a2p=c_a2p,
+        fp_slots=c_slots,
+        fp_max_anchors=c_max_anc,
         valid_mask=c_valid,
         group_ids=c_gids,
         target_preset_indices=c_targets,
@@ -443,16 +555,32 @@ def main() -> int:
         items=items,
         preset_diags=preset_diags,
         show_misses=args.show_misses,
+        do_sweep=args.sweep,
     )
 
     if not args.complex_only:
         idx_dir = _resolve_index_dir()
         raw_meta = json.loads((idx_dir / "metadata.json").read_text(encoding="utf-8"))
         core_presets = raw_meta["presets"]
-        core_timbre = np.load(str(idx_dir / "timbre.npy")).astype(np.float32).reshape(-1, F.TIMBRE_DIM)
         core_fp = np.load(str(idx_dir / "fingerprints.npy")).astype(np.float32).reshape(-1, F.FEATURE_DIM)
         core_clap = np.load(str(idx_dir / "clap.npy")).astype(np.float32)
         core_a2p = np.asarray(raw_meta["anchor_to_preset"], dtype=np.int64)
+
+        if args.reembed_core_from is not None:
+            core_timbre, core_t_a2p, core_covered = _reembed_core_from_dataset(
+                args.reembed_core_from, core_presets, embedder, args.anchors
+            )
+            out_payload["core_reembed_covered"] = core_covered
+        else:
+            emb_dim = int(c_timbre.shape[1])
+            raw_t = np.load(str(idx_dir / "timbre.npy")).astype(np.float32)
+            if raw_t.size % emb_dim != 0:
+                raise RuntimeError(
+                    f"data/index/timbre.npy size {raw_t.size} does not divide by emb_dim={emb_dim}; "
+                    f"pass --reembed-core-from data/train/dataset_v2"
+                )
+            core_timbre = raw_t.reshape(-1, emb_dim)
+            core_t_a2p = core_a2p
 
         for p in core_presets:
             p.setdefault("domain", "core")
@@ -463,8 +591,10 @@ def main() -> int:
         comb_timbre = np.vstack([core_timbre, c_timbre])
         comb_fp = np.vstack([core_fp, c_fp])
         comb_clap = np.vstack([core_clap, c_clap])
-        comb_a2p = np.concatenate([core_a2p, c_a2p + n_core])
-        comb_slots, comb_max_anc = _build_slots(comb_a2p, len(comb_presets))
+        comb_t_a2p = np.concatenate([core_t_a2p, c_a2p + n_core])
+        comb_t_slots, comb_t_max_anc = _build_slots(comb_t_a2p, len(comb_presets))
+        comb_fp_a2p = np.concatenate([core_a2p, c_a2p + n_core])
+        comb_fp_slots, comb_fp_max_anc = _build_slots(comb_fp_a2p, len(comb_presets))
 
         comb_valid = np.asarray([not is_arp_preset(p) for p in comb_presets], dtype=bool)
         comb_gids = np.asarray(
@@ -482,9 +612,12 @@ def main() -> int:
             gal_timbre=comb_timbre,
             gal_fp=comb_fp,
             gal_clap=comb_clap,
-            a2p=comb_a2p,
-            slots=comb_slots,
-            max_anchors=comb_max_anc,
+            t_a2p=comb_t_a2p,
+            t_slots=comb_t_slots,
+            t_max_anchors=comb_t_max_anc,
+            fp_a2p=comb_fp_a2p,
+            fp_slots=comb_fp_slots,
+            fp_max_anchors=comb_fp_max_anc,
             valid_mask=comb_valid,
             group_ids=comb_gids,
             target_preset_indices=comb_targets,
@@ -492,6 +625,7 @@ def main() -> int:
             items=items,
             preset_diags=preset_diags,
             show_misses=args.show_misses,
+            do_sweep=args.sweep,
         )
 
     if args.json:

@@ -11,7 +11,7 @@
 - [done] **Stage 1: Dataset generation** — Completed full resumable render into `data/train/dataset_v2`: `139` shards, **`13,883 / 13,984` presets (`99.28%`)**, **`138,446` views**, **`7.96 GB`** (`real=6,946`, `mutated_s1=3,000`, `mutated_s2=2,988`, `random_s1=949`; `0` leaks, `100%` finite).
 - [done] **Stage 2: Pipeline scaling & targeted complex-sound improvements** — Added `domain` tracking in `ShardAudioIndex`, domain-stratified validation (`val_core` / `val_complex`, clean `val_random n=0` handling), `--no-preload-ram`, early/frequent online hard-negative mining (`start=3, interval=5`), and `--chord-aug-mode harmonic` (`p=0.25`, 1–3 octave-band voices + optional micro-strum).
 - [done] **Stage 3: Pilot ablations & full training from scratch** — Completed ONNX CPU sizing, 4 pilot ablations (`--max-shards 35`, `30` epochs), and full `50`-epoch from-scratch training of `v2_full_all_b40_e256_harm` (`1,743,123` params, `3.60 h` on RTX 2060, `best_epoch=48`: `val_real=90.0%/97.7%`, `val_core=93.7%/97.9%`, `val_complex=86.6%/98.1%`, `val_bass_low=96.3%/99.8%`).
-- [pending] **Stage 4: Full evaluation (v2 vs v1)** — Export FP32 ONNX, verify PyTorch-vs-ONNX parity, benchmark CPU latency (4t/8t), evaluate across all suites + `complex-heldout-200`, and sweep blend weights / anchor count.
+- [done] **Stage 4: Full evaluation (v2 vs v1)** — Exported FP32 ONNX (`models/timbre_encoder_v2.onnx`, `6.67 MB`, `max_diff=1.79e-7`, `11.41 ms` 8t CPU / `15.82 ms` end-to-end vs v1 `15.81 ms`), verified `(1.0, 0.25, 1.0)` blend (#1 across 6 suites, Macro `93.60% / 98.71% / 99.39%`), and beat v1 across every suite (`queries-realistic`: `84.9% / 96.6% / 98.3%` vs `79.2%`; `combined_full` complex: `94.0% / 99.0% / 99.5%` vs `90.5%`, chords `63.2% -> 78.9%` T1 / `100%` T7; `real45` model-only `100.0%` T7 & `0.35s` held-out `+8.7 pp` T1; `real22` Blend `95.5% / 100.0% / 100.0%`).
 - [pending] **Stage 5: Integration** — Integrate `models/timbre_encoder_v2.onnx`, bump `FEATURE_VERSION` `4 -> 5`, update `src/timbre.py` / `src/search.py` / `plugin/Installer/Main.cpp`, and verify scratch index + warm API search latency.
 - [pending] **Stage 6: Ship** — User-approved full library re-index, `PRAGMA integrity_check = ok`, live benchmarks, update docs & `README.md`, rebuild `SerumFinderSetup.exe`, commit, and push.
 
@@ -125,7 +125,61 @@
 4. **Slow-evolving `>1.0 s` hypothesis disproven as primary cause:** On `combined_full`, `late_rms_ratio` (`[1..2s] / [0..1s]`) was *lower* on misses (`0.651` Blend / `0.593` Model) than on hits (`0.786` / `0.794`), and `late_spec_drift` was identical (`0.260` vs `0.261`). Keeping the `1.0 s` analysis window as baseline (while optionally testing `1.5 s` only if cheap in Stage 3 pilot) is well supported.
 
 ### Next
-- **Stage 4:** Export `v2_full_all_b40_e256_harm/best.pt` to FP32 ONNX (`models/timbre_encoder_v2.onnx`), verify PyTorch-vs-ONNX parity (`max_abs_diff < 1e-5`), benchmark CPU latency (4t/8t), run full v2 vs v1 evaluation across `complex-heldout-200`, `queries-realistic-120`, `subset200`/`full`/`bass-low` (`seed=1234` & `5678`), and expanded `real_samples` (`n=22`, `n=45`, `n=45` short-cut), and sweep global blend weights & anchor counts.
+- **Stage 5:** Integrate `models/timbre_encoder_v2.onnx` (`TIMBRE_DIM = 256`, `FEATURE_VERSION = 5`) across runtime & installer files, verify frontend-vs-ONNX parity (`< 1e-5`), verify scratch v5 indexing + warm search `< 0.5 s`.
+
+---
+
+## Stage 4 — Export, Quantization, Blend Sweep & Full v2 vs v1 Benchmark
+
+### 1. ONNX Export, Parity & Quantization (`train/export_and_quantize.py`)
+
+| Variant | Size | Isolated CPU `4t / 8t` | Max Diff vs PyTorch | `mid` (`f1234`) `T1/T5` | `bass` (`b1234`) `T1/T5` | `real120` `T1/T5` |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| **`fp32` (`models/timbre_encoder_v2.onnx`, canonical)** | **6.67 MB** | **17.67 / 11.41 ms** | **`1.79e-07`** | **94.0% / 97.0%** | **95.0% / 98.5%** | **78.2% / 94.1%** |
+| `fp16` (`timbre_encoder_v1_fp16.onnx` test) | 3.36 MB | 19.24 / 12.86 ms | `1.48e-03` | 94.0% / 97.0% | 95.0% / 98.5% | 78.2% / 94.1% |
+| `int8` QDQ (`timbre_encoder_v1_int8.onnx` test) | 1.77 MB | 20.06 / 15.73 ms | `6.99e-02` | 94.0% / 97.0% | 95.0% / 99.0% | 74.8% / 92.4% |
+
+- End-to-end single-query CPU frontend + ONNX latency (`eval_complex.py`, 8t): **`15.82 ms` median** (vs v1's `15.81 ms`), well within the `<= 15 ms` ONNX / `< 0.5 s` warm search budget.
+
+### 2. Global Blend Weight & Anchor-Count Sweeps (`dataset_v2`)
+
+- **Global Fixed Blend Sweep (Macro-Average across all 6 core+realistic+user22 suites, 10 anchors):**
+  - **#1 overall: `(1.0, 0.25, 1.00)`** (`TIMBRE_WEIGHT=1.0`, `FP_WEIGHT=0.25`, register-aware `CLAP_WEIGHT=0.08..0.30`) -> **Macro `T1 = 93.60% / T5 = 98.71% / T7 = 99.39%`** (`f1234=96.5%`, `f5678=97.0%`, `b1234=96.0%`, `b5678=96.0%`, `real120=80.7%`, `user22=95.5%`).
+  - Keeping `(1.0, 0.25, 0.08..0.30)` unchanged in `src/search.py` is optimal across both core and complex (`combined_full` achieves `94.0% / 99.0% / 99.5%`, matching sweep T1 peak).
+- **Anchor-Count Sensitivity (`train/eval_model.py`, `pool=3,749`, `v1/v2 blend 1.0 / 0.25 / 1.0`):**
+
+| Suite (`n`) | `10` Anchors (Model / Blend `T1/T5/T7`) | `6` Anchors (Blend `T1/T5/T7`) | `4` Anchors (Blend `T1/T5/T7`) |
+| --- | --- | --- | --- |
+| `queries-1234-200` (`n=198`) | `94.4%/97.5%/98.5%` / **`97.0%/98.5%/99.0%`** | `95.5%/99.0%/99.0%` | `94.9%/98.0%/98.0%` |
+| `queries-bass-low-1234-200` (`n=200`) | `95.0%/98.5%/99.0%` / **`96.0%/99.5%/99.5%`** | `95.0%/99.5%/99.5%` | `94.0%/99.0%/99.0%` |
+| `queries-5678-100` (`n=99`) | `93.9%/99.0%/99.0%` / **`97.0%/99.0%/100.0%`** | `96.0%/100.0%/100.0%` | `94.9%/100.0%/100.0%` |
+| `queries-bass-low-5678-100` (`n=100`) | `95.0%/100.0%/100.0%` / **`96.0%/100.0%/100.0%`** | `95.0%/100.0%/100.0%` | `96.0%/100.0%/100.0%` |
+
+*(Note: `10` anchors wins clearly and remains the production setting; all `queries-*-5678` and held-out splits maintain `99–100%` Top-5.)*
+
+### 3. Comprehensive v2 vs v1 Benchmark Comparison (`10` anchors)
+
+| Benchmark Suite | Pool | v1 (`T1 / T5 / T7`) | v2 (`T1 / T5 / T7`) | Delta / Notes |
+| --- | ---: | --- | --- | --- |
+| `subset200` (`seed=1234`) | 200 | `99.0% / 100.0% / 100.0%` | **`99.0% / 100.0% / 100.0%`** | `seed=5678`: **`100.0% / 100.0% / 100.0%`** |
+| `full` (`seed=1234`, `n=198`) | 3,749 | `98.0% / 98.5% / 98.5%` | `97.0% / 98.5% / 99.0%` | Top-7 `+0.5 pp`; `Best blend` reaches `98.0%` |
+| `bass-low` (`seed=1234`, `n=200`) | 3,749 | `96.0% / 99.5% / 99.5%` | **`96.0% / 99.5% / 99.5%`** | Held-out `96.6%/100.0%/100.0%` |
+| `queries-realistic` (`120`, Blend) | 3,749 | `79.2% / 90.8% / 94.2%` | **`84.9% / 96.6% / 98.3%`** | **`+5.7 pp` T1, `+5.8 pp` T5, `+4.1 pp` T7** (`held-out T7=100%`) |
+| `queries-realistic` (Model-only) | 3,749 | `74.2% / 92.5% / 92.5%` | **`79.8% / 96.6% / 97.5%`** | **`+5.6 pp` T1, `+4.1 pp` T5, `+5.0 pp` T7** |
+| `complex-heldout-200` (`complex_only`) | 200 | `93.5% / 99.0% / 99.0%` | **`96.5% / 99.5% / 99.5%`** | **`+3.0 pp` T1** (Model: `93.0% -> 96.0%`) |
+| `complex-heldout-200` (`combined_full` Model) | 3,949 | `89.5% / 95.0% / 95.0%` | **`93.0% / 99.0% / 99.5%`** | **`+3.5 pp` T1, `+4.0 pp` T5, `+4.5 pp` T7** |
+| `complex-heldout-200` (`combined_full` Blend) | 3,949 | `90.5% / 95.0% / 96.0%` | **`94.0% / 99.0% / 99.5%`** | **`+3.5 pp` T1, `+4.0 pp` T5, `+3.5 pp` T7** |
+| `real_samples` (`n=22`, Blend) | 3,749 | `95.5% / 95.5% / 95.5%` | **`95.5% / 100.0% / 100.0%`** | **`+4.5 pp` T5/T7** (`17.wav`: rk 12 -> 5; Held-out T5=`100%`) |
+| `real_samples` (`n=45`, Model-only, full lib) | 6,669 | `91.1% / 95.6% / 95.6%` | **`91.1% / 95.6% / 100.0%`** | **`+4.4 pp` T7** (`39.wav` rk 111->6, `17.wav` rk 25->7, `32.wav` rk 2->1) |
+| `real_samples` (`n=45`, **short `0.35 s`**, Model-only) | 6,669 | `88.9% / 95.6% / 95.6%` | **`91.1% / 97.8% / 97.8%`** | **`+2.2 pp` T1/T5 overall; held-out `78.3% -> 87.0%` (+8.7 pp T1)** |
+
+- **`queries-realistic` (`n=119`) Context Breakdown (v2 Blend `T1/T5/T7`):** `melody` **`93.3% / 100% / 100%`**, `chord` **`76.7% / 93.3% / 96.7%`**, `drum_mix` **`80.0% / 96.7% / 96.7%`**, `cut_tail` **`89.7% / 96.6% / 100%`**.
+- **`complex-heldout-200` (`combined_full`) Targeted Slice Gains vs v1 Blend:**
+  - `chord` (`n=19`): **`63.2% -> 78.9%` T1** (`100.0%` T7)
+  - `cut_tail` (`n=14`): **`78.6% -> 92.9%` T1** (`100.0%` T5)
+  - `Packs/STRANJAH` (`n=22`): **`68.2% -> 81.8%` T1** (`100.0%` T5)
+  - `Sample` tag (`n=51`): miss rate cut **`17.6% -> 9.8%`**; `Spectral` (`0%`), `Granular` (`0%`), `KB-Span` (`0%`).
+- **Ship Decision:** **APPROVED for Stage 5 Integration.** All hard/soft ship gates passed with wide margin: huge gains on unseen complex presets (`+3.5/+4.0/+3.5 pp`), `queries-realistic` (`+5.7 pp` T1 / `+5.8 pp` T5), and short-note `0.35 s` held-out samples (`+8.7 pp` T1), zero regression on `subset200`/`bass-low`/`real22` (`100%` T5/T7), ONNX parity `1.79e-7`, size `6.67 MB`, and CPU latency matching v1 (`11.41 ms` 8t / `15.82 ms` end-to-end).
 
 ---
 

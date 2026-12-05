@@ -56,6 +56,38 @@ SAMPLE_SPECS: list[tuple[str, str, str, str]] = [
     ("20.wav", "CHRD - Got The Loot", "chords", "note G"),
 ]
 
+SAMPLE_SPECS_V2_EXTRA: list[tuple[str, str, str, str]] = [
+    ("21.wav", "Cruel Breeze", "bass", "note F (IBENJI PRIVATE PACK 6)"),
+    ("22.wav", "NEURO JUNKY 2", "bass", "note F"),
+    ("23.wav", "XLNT-BS SUSTAIN Muncher", "bass", "note D#"),
+    ("24.wav", "tp_osdb_bass_sub_classic", "bass", "note D"),
+    ("25.wav", "Bass_Titties", "bass", "note F"),
+    ("26.wav", "TP_TKSDN_Bass_Voice_Bass_B", "bass", "note B"),
+    ("27.wav", "Saucy Snake", "bass", "note E"),
+    ("28.wav", "Rasp Sway", "bass", "note A"),
+    ("29.wav", "FRENKIE", "bass", "note D#"),
+    ("30.wav", "INSTRUMENT - Marimba", "marimba", "note A"),
+    ("31.wav", "RKU_S2B1_bass_lead_foghorn_crown", "bass", "note D"),
+    ("32.wav", "RKU_S2B3_bass_lead_crunch_", "bass", "note E"),
+    ("33.wav", "XLNT-FX Getting Hot Take Your Pants Off", "bass", "note B"),
+    ("34.wav", "BS - DONT B SQUARE 2", "bass", "note C#"),
+    ("35.wav", "LD - ACID 303", "lead", "note G"),
+    ("36.wav", "SUB - Harmonix", "bass", "note F#"),
+    ("37.wav", "MOSQUITO", "bass", "note C"),
+    ("38.wav", "RKU_S2B2_bass_lead_quatro", "bass", "note D"),
+    ("39.wav", "RKU_S2B2_bass_lead_sub_cronchy", "bass", "note G"),
+    ("40.wav", "Bass_Taiko", "bass", "note F"),
+    ("41.wav", "Bass_Sussy_Yai", "bass", "note E"),
+    ("42.wav", "808 - Blown Out", "bass", "note C"),
+    ("43.wav", "KEYS - Acoustic Piano", "piano", "note C"),
+]
+
+SAMPLE_SPECS_45: list[tuple[str, str, str, str]] = SAMPLE_SPECS + SAMPLE_SPECS_V2_EXTRA
+
+PATH_HINTS: dict[str, str] = {
+    "21.wav": "IBENJI PRIVATE PACK 6",
+}
+
 SAMPLE8_CANDIDATES = (
     "[AM] Legendary Synth UPD 03.02.2025 1",
     "[AM] Legendary Synth UPD 10.02.2025 1",
@@ -104,24 +136,44 @@ def resolve_manifest(
     samples_dir: Path,
     presets: list[dict[str, Any]],
     splits_by_path: dict[str, dict[str, Any]],
+    specs: list[tuple[str, str, str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve SAMPLE_SPECS against indexed metadata.json and splits.json."""
     by_name: dict[str, list[int]] = defaultdict(list)
+    by_name_stripped: dict[str, list[int]] = defaultdict(list)
     for idx, p in enumerate(presets):
-        by_name[str(p.get("preset_name", ""))].append(idx)
+        raw_n = str(p.get("preset_name", ""))
+        by_name[raw_n].append(idx)
+        by_name_stripped[raw_n.strip().lower()].append(idx)
 
+    active_specs = SAMPLE_SPECS if specs is None else specs
     items: list[dict[str, Any]] = []
-    for fname, preset_name, kind, note_desc in SAMPLE_SPECS:
+    for fname, preset_name, kind, note_desc in active_specs:
         fpath = samples_dir / fname
         if not fpath.is_file():
             raise FileNotFoundError(f"Missing real sample file: {fpath}")
-        matches = by_name.get(preset_name) or by_name.get(preset_name.strip())
+        matches = (
+            by_name.get(preset_name)
+            or by_name.get(preset_name.strip())
+            or by_name_stripped.get(preset_name.strip().lower())
+        )
         if not matches:
-            raise KeyError(f"Preset not found in index metadata.json: {preset_name!r} (for {fname})")
+            raise KeyError(f"Preset not found in gallery: {preset_name!r} (for {fname})")
         pidx = matches[0]
+        hint = PATH_HINTS.get(fname)
+        if hint and len(matches) > 1:
+            hinted = [m for m in matches if hint.lower() in str(presets[m].get("preset_path", "")).lower()]
+            if hinted:
+                pidx = hinted[0]
         p = presets[pidx]
         rp = str(Path(p["preset_path"]).resolve())
-        sp = splits_by_path.get(rp, {}).get("split", "unknown")
+        sp_entry = splits_by_path.get(rp)
+        if sp_entry is None:
+            # Case-insensitive fallback on Windows paths
+            rp_low = rp.lower()
+            sp_entry = next((v for k, v in splits_by_path.items() if k.lower() == rp_low), {})
+        sp = sp_entry.get("split", p.get("split", "unknown"))
+        dom = sp_entry.get("domain", p.get("domain", "core"))
         items.append(
             {
                 "file": fname,
@@ -129,12 +181,29 @@ def resolve_manifest(
                 "preset_name": p["preset_name"],
                 "synth": p.get("synth", "serum1"),
                 "split": sp,
+                "domain": dom,
                 "group_id": int(p.get("group_id", pidx)),
                 "kind": kind,
                 "notes": note_desc,
             }
         )
     return items
+
+
+def _truncate_active_audio(y: np.ndarray, sr: int, max_sec: float) -> np.ndarray:
+    """Slice `max_sec` seconds starting just before audio onset (-40 dB), with a 3 ms cosine fade-out."""
+    arr = np.asarray(y, dtype=np.float32)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak < 1e-6:
+        return arr[: int(round(max_sec * sr))]
+    above = np.flatnonzero(np.abs(arr / peak) > 10.0 ** (-40.0 / 20.0))
+    start = max(0, (int(above[0]) if above.size else 0) - int(0.005 * sr))
+    n_keep = max(1, int(round(max_sec * sr)))
+    seg = arr[start : start + n_keep].copy()
+    fade = min(int(0.003 * sr), seg.size // 4)
+    if fade > 1:
+        seg[-fade:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32)))
+    return seg
 
 
 def _group_rank(
@@ -176,9 +245,10 @@ def _run_baseline(args: argparse.Namespace) -> int:
 
     presets = engine._presets
     splits_by_path = _load_splits_by_path(args.samples_dir)
-    items = resolve_manifest(args.samples_dir, presets, splits_by_path)
+    specs = SAMPLE_SPECS_45 if int(args.suite) == 45 else SAMPLE_SPECS
+    items = resolve_manifest(args.samples_dir, presets, splits_by_path, specs=specs)
 
-    if args.save_manifest:
+    if args.save_manifest and int(args.suite) == 22 and not args.truncate_sec:
         manifest_path = args.samples_dir / "manifest.json"
         manifest_path.write_text(json.dumps({"items": items}, indent=2), encoding="utf-8")
         print(f"Saved manifest ({len(items)} samples) to {manifest_path}")
@@ -195,13 +265,19 @@ def _run_baseline(args: argparse.Namespace) -> int:
     clap_vecs: list[np.ndarray] = []
     clap_files: list[str] = []
 
-    print(f"\nEvaluating {len(items)} real samples against {valid.size} non-arp presets (live v{F.FEATURE_VERSION}):")
+    trunc_tag = f", truncate={args.truncate_sec:.2f}s" if args.truncate_sec else ""
+    print(f"\nEvaluating {len(items)} real samples (suite={args.suite}{trunc_tag}) against {valid.size} non-arp presets (live v{F.FEATURE_VERSION}):")
     print(f"{'File':20s} | {'Target':38s} | {'S':2s} | {'Split':5s} | {'Rank':>5s} | {'Score':>6s} | Top-1 Prediction")
     print("-" * 125)
 
     for it in items:
         qpath = args.samples_dir / it["file"]
-        scores = engine.score_all(qpath)
+        if args.truncate_sec:
+            y_full = F.load_mono(qpath, sr=engine.cfg.sample_rate)
+            y_short = _truncate_active_audio(y_full, engine.cfg.sample_rate, float(args.truncate_sec))
+            scores = engine.score_all(y_short, sr=engine.cfg.sample_rate)
+        else:
+            scores = engine.score_all(qpath)
         scores_pool = scores[valid]
         rank, best_loc, own_sc = _group_rank(scores_pool, pool_gids, it["group_id"])
         best_item = presets[int(valid[best_loc])]
@@ -245,10 +321,16 @@ def _run_baseline(args: argparse.Namespace) -> int:
     all_ranks = [r["rank"] for r in results_rows]
     in_ranks = [r["rank"] for r in results_rows if r["split"] == "train"]
     ho_ranks = [r["rank"] for r in results_rows if r["split"] in ("val", "test")]
-    print(f"\nSummary (live v{F.FEATURE_VERSION}):")
+    orig22 = {f for f, *_ in SAMPLE_SPECS}
+    orig_ranks = [r["rank"] for r in results_rows if r["file"] in orig22]
+    new_ranks = [r["rank"] for r in results_rows if r["file"] not in orig22]
+    print(f"\nSummary (live v{F.FEATURE_VERSION}, suite={args.suite}{trunc_tag}):")
     print(f"  Overall         : {_summary(all_ranks)}")
     print(f"  In-dist (train) : {_summary(in_ranks)}")
     print(f"  Held-out (v+t)  : {_summary(ho_ranks)}")
+    if new_ranks:
+        print(f"  Orig 22         : {_summary(orig_ranks)}")
+        print(f"  New 23          : {_summary(new_ranks)}")
 
     if args.json:
         r_arr = np.asarray(all_ranks, dtype=np.int64)
@@ -440,6 +522,162 @@ def _run_ckpt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_onnx(args: argparse.Namespace) -> int:
+    """Evaluate an ONNX timbre encoder (model-only) over all real presets in dataset_v2."""
+    from src.preprocess import clean_query_for_matching, weighted_segment_aggregate
+    from src.timbre import TIMBRE_SR, TimbreEmbedder
+    from train.eval_complex import _aggregate_anchor_scores, _build_slots, _select_anchor_indices
+
+    splits_by_path = _load_splits_by_path(args.samples_dir)
+    if not splits_by_path:
+        raise RuntimeError(f"Missing {SPLITS_PATH}; needed for --onnx dataset_v2 evaluation.")
+
+    dataset_dir = Path(args.dataset_dir)
+    by_preset_id: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    all_clips: list[np.ndarray] = []
+    shard_jsons = sorted(dataset_dir.glob("shard_*.json"))
+    print(f"Loading real views from {len(shard_jsons)} shards in {dataset_dir} ...", flush=True)
+    for jp in shard_jsons:
+        npz_p = jp.with_suffix(".npz")
+        if not npz_p.is_file():
+            continue
+        rows = json.loads(jp.read_text(encoding="utf-8"))
+        wanted = [(k, row) for k, row in enumerate(rows) if str(row.get("source", "")) == "real"]
+        if not wanted:
+            continue
+        with np.load(npz_p, allow_pickle=False) as d:
+            flat = np.asarray(d["audio_flat"], dtype=np.float16)
+            offs = np.asarray(d["offsets"], dtype=np.int64)
+            for k, row in wanted:
+                ci = len(all_clips)
+                all_clips.append(flat[int(offs[k]) : int(offs[k + 1])].astype(np.float32))
+                by_preset_id[str(row["preset_id"])].append((ci, row))
+
+    presets: list[dict[str, Any]] = []
+    gal_clips: list[np.ndarray] = []
+    a2p_list: list[int] = []
+    for _pid, entries in sorted(by_preset_id.items()):
+        first = entries[0][1]
+        p_idx = len(presets)
+        pp = str(first.get("base_preset_path") or first.get("preset_path", ""))
+        presets.append(
+            {
+                "preset_path": pp,
+                "preset_name": first["preset_name"],
+                "synth": first.get("synth", "serum1"),
+                "split": first.get("split", "unknown"),
+                "domain": first.get("domain", "core"),
+                "is_arp": bool(first.get("is_arp", False)),
+                "group_id": int(first.get("group_id", p_idx)),
+            }
+        )
+        for ci in _select_anchor_indices(entries, args.anchors):
+            gal_clips.append(all_clips[ci])
+            a2p_list.append(p_idx)
+    all_clips.clear()
+
+    specs = SAMPLE_SPECS_45 if int(args.suite) == 45 else SAMPLE_SPECS
+    items = resolve_manifest(args.samples_dir, presets, splits_by_path, specs=specs)
+    valid = np.asarray([i for i, p in enumerate(presets) if not _is_arp_preset(p)], dtype=np.int64)
+    pool_gids = np.asarray([int(presets[i].get("group_id", i)) for i in valid.tolist()], dtype=np.int64)
+
+    embedder = TimbreEmbedder(model_path=args.onnx, threads=8)
+    print(f"Embedding {len(gal_clips)} anchors across {len(presets)} presets with {args.onnx.name} ...", flush=True)
+    emb_parts: list[np.ndarray] = []
+    for s in range(0, len(gal_clips), 256):
+        emb_parts.append(embedder.embed_waveforms(gal_clips[s : s + 256], batch_size=64).astype(np.float32))
+    gal_vecs = np.vstack(emb_parts) if emb_parts else np.zeros((0, 0), dtype=np.float32)
+    gal_clips.clear()
+    a2p = np.asarray(a2p_list, dtype=np.int64)
+    slots, max_anchors = _build_slots(a2p, len(presets))
+
+    trunc_runs: list[float | None] = [args.truncate_sec]
+    if args.also_short is not None and args.also_short != args.truncate_sec:
+        trunc_runs.append(float(args.also_short))
+
+    all_payloads: dict[str, Any] = {}
+    for trunc_sec in trunc_runs:
+        trunc_tag = f", truncate={trunc_sec:.2f}s" if trunc_sec else ""
+        run_key = f"short_{int(round(trunc_sec * 1000))}ms" if trunc_sec else "full"
+        print(
+            f"\nEvaluating {len(items)} real samples (suite={args.suite}{trunc_tag}, model-only ONNX {args.onnx.name}) "
+            f"against {valid.size} non-arp presets:"
+        )
+        print(f"{'File':20s} | {'Target':34s} | {'Dom':7s} | {'Split':5s} | {'Rank':>5s} | {'Score':>6s} | Top-1 Prediction")
+        print("-" * 120)
+
+        rows_out: list[dict[str, Any]] = []
+        for it in items:
+            qpath = args.samples_dir / it["file"]
+            y, _ = librosa.load(str(qpath), sr=TIMBRE_SR, mono=True)
+            y_arr = np.asarray(y, dtype=np.float32)
+            if trunc_sec:
+                y_arr = _truncate_active_audio(y_arr, TIMBRE_SR, float(trunc_sec))
+
+            if args.use_preprocess:
+                segs, diag = clean_query_for_matching(y_arr, sr=TIMBRE_SR)
+                weights = diag["weights"]
+            else:
+                segs = [y_arr]
+                weights = [1.0]
+
+            seg_embs = embedder.embed_waveforms(segs, batch_size=max(1, len(segs)))
+            m_per_seg = []
+            for q_emb in seg_embs:
+                m_anc = gal_vecs @ q_emb
+                m_s, _ = _aggregate_anchor_scores(m_anc, a2p, slots, len(presets), max_anchors, tau=0.05)
+                m_per_seg.append(m_s)
+            m_preset = weighted_segment_aggregate(m_per_seg, weights)
+            sc_pool = m_preset[valid]
+            rk, best_loc, own_sc = _group_rank(sc_pool, pool_gids, it["group_id"])
+            pred_name = presets[int(valid[best_loc])]["preset_name"]
+            rows_out.append({**it, "rank": rk, "own_score": float(own_sc), "top1_pred": pred_name})
+            print(
+                f"{it['file']:20s} | {it['preset_name'][:34]:34s} | {it['domain'][:7]:7s} | "
+                f"{it['split']:5s} | {rk:5d} | {own_sc:>6s} | {pred_name}"
+            )
+
+        orig22 = {f for f, *_ in SAMPLE_SPECS}
+        all_r = [r["rank"] for r in rows_out]
+        in_r = [r["rank"] for r in rows_out if r["split"] == "train"]
+        ho_r = [r["rank"] for r in rows_out if r["split"] in ("val", "test")]
+        core_r = [r["rank"] for r in rows_out if r["domain"] == "core"]
+        cpx_r = [r["rank"] for r in rows_out if r["domain"] == "complex_new"]
+        orig_r = [r["rank"] for r in rows_out if r["file"] in orig22]
+        new_r = [r["rank"] for r in rows_out if r["file"] not in orig22]
+
+        print(f"\nSummary (ONNX {args.onnx.name}, suite={args.suite}{trunc_tag}, preprocess={args.use_preprocess}):")
+        print(f"  Overall         : {_summary(all_r)}")
+        print(f"  In-dist (train) : {_summary(in_r)}")
+        print(f"  Held-out (v+t)  : {_summary(ho_r)}")
+        print(f"  Core domain     : {_summary(core_r)}")
+        print(f"  Complex domain  : {_summary(cpx_r)}")
+        if new_r:
+            print(f"  Orig 22         : {_summary(orig_r)}")
+            print(f"  New 23          : {_summary(new_r)}")
+
+        r_arr = np.asarray(all_r, dtype=np.int64)
+        all_payloads[run_key] = {
+            "onnx": str(args.onnx),
+            "suite": int(args.suite),
+            "truncate_sec": trunc_sec,
+            "use_preprocess": bool(args.use_preprocess),
+            "pool_size": int(valid.size),
+            "n": len(rows_out),
+            "top1": float(np.mean(r_arr == 1)),
+            "top5": float(np.mean(r_arr <= 5)),
+            "top7": float(np.mean(r_arr <= 7)),
+            "median_rank": int(np.median(r_arr)),
+            "samples": rows_out,
+        }
+
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        out_obj = all_payloads[next(iter(all_payloads))] if len(all_payloads) == 1 else all_payloads
+        args.json.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
+    return 0
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -450,7 +688,11 @@ def main() -> int:
     ap.add_argument("--save-manifest", action="store_true")
     ap.add_argument("--cache-clap", action="store_true", help="Save clap_cache.npz for fast .venv-train blending.")
     ap.add_argument("--ckpt", type=Path, default=None, help="Evaluate a trained TimbreEncoder checkpoint.")
+    ap.add_argument("--onnx", type=Path, default=None, help="Evaluate an exported ONNX encoder against dataset_dir.")
     ap.add_argument("--dataset-dir", type=Path, default=PROJECT_ROOT / "data" / "train" / "dataset")
+    ap.add_argument("--suite", type=int, choices=[22, 45], default=22)
+    ap.add_argument("--truncate-sec", type=float, default=None, help="Trim query to first N seconds after onset.")
+    ap.add_argument("--also-short", type=float, default=None, help="Also evaluate truncated to N seconds in the same ONNX gallery pass.")
     ap.add_argument("--anchors", type=int, default=10)
     ap.add_argument("--w-fp", type=float, default=0.5)
     ap.add_argument("--w-clap-scale", type=float, default=1.0)
@@ -458,6 +700,8 @@ def main() -> int:
     ap.add_argument("--json", type=Path, default=None)
     args = ap.parse_args()
 
+    if args.onnx is not None:
+        return _run_onnx(args)
     if args.ckpt is not None:
         return _run_ckpt(args)
     return _run_baseline(args)
