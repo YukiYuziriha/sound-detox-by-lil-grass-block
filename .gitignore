@@ -15,5 +15,7 @@ plugin/build/
 plugin/build-macos/
 plugin/_deps/
 plugin/CMakeUserPresets.json
+SerumFinderSetup.exe
+Serum Finder.vst3/
 dist/
 docs/

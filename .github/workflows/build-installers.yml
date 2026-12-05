@@ -1,0 +1,143 @@
+name: Build Installers (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugin/**"
+      - "src/**"
+      - "models/**"
+      - "config.py"
+      - "server.py"
+      - "index_library.py"
+      - "requirements.txt"
+      - "scripts/build_macos.sh"
+      - ".github/workflows/build-installers.yml"
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "plugin/**"
+      - "scripts/build_macos.sh"
+      - ".github/workflows/build-installers.yml"
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure CMake (Windows x64)
+        run: cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps"
+
+      - name: Build SerumFinder VST3
+        run: cmake --build plugin/build --config Release --target SerumFinder_VST3 --parallel
+
+      - name: Build SerumFinderSetup.exe
+        run: cmake --build plugin/build --config Release --target SerumFinderSetup --parallel
+
+      - name: Verify Windows installer & embedded payload
+        shell: python
+        run: |
+          from pathlib import Path
+          import zipfile
+
+          exe = Path("SerumFinderSetup.exe")
+          assert exe.is_file(), "SerumFinderSetup.exe was not generated"
+          size_mb = exe.stat().st_size / (1024 * 1024)
+          assert size_mb > 8.0, f"SerumFinderSetup.exe unexpectedly small ({size_mb:.2f} MB)"
+
+          with zipfile.ZipFile("plugin/build/payload.zip", "r") as zf:
+              names = set(zf.namelist())
+          assert "payload_version.txt" in names
+          assert "models/timbre_encoder_v2.onnx" in names
+          assert "server.py" in names
+          assert any(n.startswith("Serum Finder.vst3/") for n in names)
+          print(f"Verified SerumFinderSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerumFinder-Windows
+          path: SerumFinderSetup.exe
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Build Universal macOS VST3, AU, and DMG installer
+        run: bash scripts/build_macos.sh
+
+      - name: Upload macOS DMG & bundles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerumFinder-macOS
+          path: |
+            dist/macos/SerumFinderSetup-macOS.dmg
+            dist/macos/SerumFinderSetup.app
+            dist/macos/Serum Finder.vst3
+            dist/macos/Serum Finder.component
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: |
+          test -f release-assets/SerumFinderSetup.exe
+          test -f release-assets/SerumFinderSetup-macOS.dmg
+          ls -lh release-assets/SerumFinderSetup.exe release-assets/SerumFinderSetup-macOS.dmg
+
+      - name: Publish rolling latest release
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Serum Finder (Latest)
+          make_latest: "true"
+          body: |
+            Automated Windows & macOS installers built from `${{ github.sha }}`:
+
+            - **Windows (x64):** `SerumFinderSetup.exe`
+            - **macOS (Universal `arm64` + `x86_64`):** `SerumFinderSetup-macOS.dmg` (if Gatekeeper warns on first launch, right-click `SerumFinderSetup.app` -> **Open**, or run `xattr -cr /Applications/SerumFinderSetup.app`)
+          files: |
+            release-assets/SerumFinderSetup.exe
+            release-assets/SerumFinderSetup-macOS.dmg
+
+      - name: Attach installers to tagged/published release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/SerumFinderSetup.exe
+            release-assets/SerumFinderSetup-macOS.dmg
