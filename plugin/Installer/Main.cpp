@@ -1441,6 +1441,16 @@ private:
 
 class SetupPage;
 
+// The backend stores source settings separately; the setup list shows one physical folder.
+struct FolderSummary
+{
+    juce::String name;
+    juce::String path;
+    juce::File resolvedPath;
+    juce::String samples;
+    juce::String presets;
+};
+
 class FolderRow : public juce::Component
 {
 public:
@@ -1449,15 +1459,14 @@ public:
     FolderRow()
     {
         styleButton(removeBtn, sf::kLink);
-        removeBtn.setTooltip("Remove this folder from the library");
-        removeBtn.onClick = [this] { if (onRemove) onRemove(); };
+        removeBtn.setTooltip("Remove this folder and both types of results from the library; files stay on disk");
+        removeBtn.onClick = [this] { if (auto remove = onRemove) remove(); };
         addAndMakeVisible(removeBtn);
     }
 
-    void setFolder(const LibraryFolder& f, const juce::File& path)
+    void setFolder(const FolderSummary& summary)
     {
-        folder = f;
-        resolvedPath = path;
+        folder = summary;
         repaint();
     }
 
@@ -1477,30 +1486,32 @@ public:
 
         auto r = getLocalBounds().reduced(12, 4).withTrimmedLeft(40).withTrimmedRight(40);
         auto countArea = r.removeFromRight(200);
-        const bool exists = resolvedPath.isDirectory();
+        const bool exists = folder.resolvedPath.isDirectory();
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        g.drawText(folder.name.isNotEmpty() ? folder.name : resolvedPath.getFileName(),
+        g.drawText(folder.name.isNotEmpty() ? folder.name : folder.resolvedPath.getFileName(),
                    r.removeFromTop(r.getHeight() / 2), juce::Justification::bottomLeft, true);
         g.setColour(exists ? p.muted : p.warning);
         g.setFont(uiFont(12.0f));
         g.drawText(exists ? folder.path : "Folder not found: " + folder.path, r, juce::Justification::topLeft, true);
 
-        const bool sample = folder.source == "sample";
-        juce::String details = sample ? "Sample library" : "Preset library";
-        if (!folder.enabled)
-            details += " (disabled)";
-        else if (folder.fileCount >= 0)
-            details = withThousands(folder.fileCount) + (sample ? " audio files" : " preset files");
-        g.setColour(folder.enabled && folder.fileCount == 0 ? p.warning : p.muted);
-        g.drawText(details, countArea, juce::Justification::centredRight);
+        g.setColour(p.muted);
+        if (folder.samples.isNotEmpty() && folder.presets.isNotEmpty())
+        {
+            g.drawText(folder.samples, countArea.removeFromTop(countArea.getHeight() / 2), juce::Justification::bottomRight);
+            g.drawText(folder.presets, countArea, juce::Justification::topRight);
+        }
+        else
+        {
+            g.drawText(folder.samples.isNotEmpty() ? folder.samples : folder.presets,
+                       countArea, juce::Justification::centredRight);
+        }
     }
 
     void resized() override { removeBtn.setBounds(getLocalBounds().reduced(10, 9).removeFromRight(30)); }
 
 private:
-    LibraryFolder folder;
-    juce::File resolvedPath;
+    FolderSummary folder;
     juce::TextButton removeBtn { u8("\xc3\x97") };
 };
 
@@ -2301,12 +2312,12 @@ public:
     }
 
 private:
-    int getNumRows() override { return env.folders.size(); }
+    int getNumRows() override { return folderSummaries.size(); }
     void paintListBoxItem(int, juce::Graphics&, int, int, bool) override {}
 
     juce::Component* refreshComponentForRow(int row, bool, juce::Component* existing) override
     {
-        if (row < 0 || row >= env.folders.size())
+        if (row < 0 || row >= folderSummaries.size())
         {
             delete existing;
             return nullptr;
@@ -2317,10 +2328,12 @@ private:
             delete existing;
             comp = new FolderRow();
         }
-        const auto& folder = env.folders.getReference(row);
-        comp->setFolder(folder, resolveConfigPath(env.projectRoot, folder.path.trim()));
-        comp->onRemove = [this, row] {
-            env.folders.remove(row);
+        const auto& folder = folderSummaries.getReference(row);
+        comp->setFolder(folder);
+        comp->onRemove = [this, path = folder.resolvedPath] {
+            for (int i = env.folders.size(); --i >= 0;)
+                if (resolveConfigPath(env.projectRoot, env.folders.getReference(i).path.trim()) == path)
+                    env.folders.remove(i);
             recount();
         };
         return comp;
@@ -2367,11 +2380,28 @@ private:
     void recount()
     {
         sampleTotal = presetTotal = 0;
+        folderSummaries.clear();
         for (auto& f : env.folders)
         {
+            const auto path = resolveConfigPath(env.projectRoot, f.path.trim());
+            auto* summary = std::find_if(folderSummaries.begin(), folderSummaries.end(),
+                                         [&path](const FolderSummary& row) { return row.resolvedPath == path; });
+            if (summary == folderSummaries.end())
+            {
+                folderSummaries.add({ f.name, f.path, path, {}, {} });
+                summary = &folderSummaries.getReference(folderSummaries.size() - 1);
+            }
+            const bool sample = f.source == "sample";
+            auto& detail = sample ? summary->samples : summary->presets;
+            if (detail.isNotEmpty())
+                continue;
             if (f.fileCount < 0)
-                countLibraryFiles(f, resolveConfigPath(env.projectRoot, f.path.trim()));
-            (f.source == "sample" ? sampleTotal : presetTotal) += juce::jmax(0, f.fileCount);
+                countLibraryFiles(f, path);
+            (sample ? sampleTotal : presetTotal) += juce::jmax(0, f.fileCount);
+            const juce::String type = sample ? "Samples" : "Presets";
+            detail = !f.enabled ? type + " (disabled)"
+                                : f.fileCount < 0 ? type
+                                : withThousands(f.fileCount) + (sample ? " samples" : " presets");
         }
         folderList.updateContent();
         folderList.repaint();
@@ -2448,6 +2478,7 @@ private:
 
     PathRow s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
+    juce::Array<FolderSummary> folderSummaries;
     juce::ListBox folderList;
     juce::TextButton addFolderBtn { "+ Add folder" };
     juce::TextButton installBtn { "Install" }, uninstallBtn { "Uninstall" };
