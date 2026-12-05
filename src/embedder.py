@@ -119,6 +119,8 @@ def load_and_preprocess_audio(
     max_duration_sec: float = 10.0,
     enforce_max_duration: float | None = None,
     apply_dereverb: bool = True,
+    offset_sec: float = 0.0,
+    duration_sec: float | None = None,
 ) -> np.ndarray:
     """Load audio at 48 kHz, optionally enforce max duration, and extract dry timbre core."""
     if enforce_max_duration is not None:
@@ -130,7 +132,13 @@ def load_and_preprocess_audio(
             )
 
     try:
-        y, _ = librosa.load(str(audio_path), sr=target_sr, mono=not apply_dereverb)
+        y, _ = librosa.load(
+            str(audio_path),
+            sr=target_sr,
+            mono=not apply_dereverb,
+            offset=max(0.0, float(offset_sec)),
+            duration=duration_sec,
+        )
     except Exception as exc:
         raise InvalidAudioError(f"Failed to decode audio file: {exc}") from exc
     y = np.asarray(y, dtype=np.float32)
@@ -231,12 +239,16 @@ class ClapEmbedder:
         audio_path: Path,
         enforce_max_duration: float | None = None,
         apply_dereverb: bool = True,
+        offset_sec: float = 0.0,
+        duration_sec: float | None = None,
     ) -> np.ndarray:
         """Compute L2-normalized 1D CLAP embedding for a single audio file."""
         waveform = load_and_preprocess_audio(
             audio_path,
             enforce_max_duration=enforce_max_duration,
             apply_dereverb=apply_dereverb,
+            offset_sec=offset_sec,
+            duration_sec=duration_sec,
         )
         return self.embed_waveforms([waveform])[0]
 

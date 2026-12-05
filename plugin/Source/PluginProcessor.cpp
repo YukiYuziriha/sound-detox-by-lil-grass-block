@@ -1,16 +1,21 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cmath>
 
 SerumFinderAudioProcessor::SerumFinderAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true))
 {
     formatManager.registerBasicFormats();
+    previewMixBuffer.setSize(2, 1024, false, true, true);
+    smoothedPreviewGain.reset(currentSampleRate, 0.008);
+    smoothedPreviewGain.setCurrentAndTargetValue(previewGain.load(std::memory_order_relaxed));
+    transportSource.prepareToPlay(1024, currentSampleRate);
 }
 
 SerumFinderAudioProcessor::~SerumFinderAudioProcessor()
 {
-    stopPreview();
+    stopPreview(true);
 }
 
 void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
@@ -19,7 +24,7 @@ void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
     const int preparedBlockSize = juce::jmax(1024, samplesPerBlock);
     const juce::ScopedLock sl(previewLock);
     previewMixBuffer.setSize(2, preparedBlockSize, false, true, true);
-    smoothedPreviewGain.reset(currentSampleRate, 0.02);
+    smoothedPreviewGain.reset(currentSampleRate, 0.008);
     smoothedPreviewGain.setCurrentAndTargetValue(previewGain.load(std::memory_order_relaxed));
     transportSource.prepareToPlay(preparedBlockSize, currentSampleRate);
 }
@@ -48,7 +53,7 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     const juce::ScopedTryLock tryLock(previewLock);
     if (tryLock.isLocked())
     {
-        if (transportSource.isPlaying() && numChannels >= 2)
+        if (previewPlayingFlag.load(std::memory_order_acquire) && transportSource.isPlaying() && numChannels >= 2)
         {
             smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
             // Hosts may send blocks larger than announced in prepareToPlay: mix in slices
@@ -65,65 +70,163 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
             }
 
             if (transportSource.hasStreamFinished() || !transportSource.isPlaying())
+            {
                 previewPlayingFlag.store(false, std::memory_order_release);
+                previewPositionSec.store(0.0, std::memory_order_relaxed);
+            }
+            else
+            {
+                previewPositionSec.store(transportSource.getCurrentPosition(), std::memory_order_relaxed);
+            }
         }
         else if (previewPlayingFlag.load(std::memory_order_relaxed))
         {
             previewPlayingFlag.store(false, std::memory_order_release);
+            previewPositionSec.store(0.0, std::memory_order_relaxed);
         }
     }
 }
 
-bool SerumFinderAudioProcessor::playPreviewFile(const juce::File& wavFile)
+bool SerumFinderAudioProcessor::playPreviewFile(const juce::File& wavFile, double startSec, double endSec, double initialPlaySec)
 {
     if (!wavFile.existsAsFile())
         return false;
 
+    const double reqStart = juce::jmax(0.0, startSec);
+    const double reqEnd = (endSec > reqStart) ? endSec : -1.0;
+    const juce::String fullPath = wavFile.getFullPathName();
+
+    {
+        const juce::ScopedLock sl(previewLock);
+        const bool sameEnd = (reqEnd < 0.0 && cachedRangeEndSec < 0.0)
+                             || (reqEnd > 0.0 && cachedRangeEndSec > 0.0 && std::abs(cachedRangeEndSec - reqEnd) < 1e-4);
+        if (readerSource != nullptr
+            && cachedPreviewPath == fullPath
+            && std::abs(cachedRangeStartSec - reqStart) < 1e-4
+            && sameEnd)
+        {
+            const double baseStart = previewRangeStartSec.load(std::memory_order_relaxed);
+            const double clipDur = previewDurationSec.load(std::memory_order_relaxed);
+            const double targetAbs = (initialPlaySec >= 0.0) ? initialPlaySec : baseStart;
+            const double offsetSec = juce::jlimit(0.0, juce::jmax(0.0, clipDur - 0.02), targetAbs - baseStart);
+            transportSource.setPosition(offsetSec);
+            transportSource.start();
+            smoothedPreviewGain.setCurrentAndTargetValue(0.0f);
+            smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
+            previewPositionSec.store(offsetSec, std::memory_order_relaxed);
+            previewPlayingFlag.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+
     std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(wavFile));
-    if (reader == nullptr)
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
         return false;
 
-    // Previews are a few seconds long: decode them fully here so processBlock never touches disk
-    constexpr juce::int64 maxPreviewSamples = 48000 * 60;
-    const int len = (int) juce::jmin(reader->lengthInSamples, maxPreviewSamples);
+    const double sourceRate = reader->sampleRate;
+    const juce::int64 totalSamples = reader->lengthInSamples;
+    const juce::int64 startSample = (reqStart > 0.0)
+                                        ? juce::jlimit<juce::int64>(0, totalSamples - 1, std::llround(reqStart * sourceRate))
+                                        : 0;
+    const juce::int64 endSample = (reqEnd > reqStart)
+                                      ? juce::jlimit<juce::int64>(startSample + 1, totalSamples, std::llround(reqEnd * sourceRate))
+                                      : totalSamples;
+
+    // Previews & selected windows are up to ~20-60s: decode slice into memory so processBlock never touches disk
+    const juce::int64 maxPreviewSamples = juce::jmax<juce::int64>(
+        48000 * 60, static_cast<juce::int64>(std::ceil(sourceRate * 30.0)));
+    const int len = static_cast<int>(juce::jmin(endSample - startSample, maxPreviewSamples));
     if (len <= 0)
         return false;
     juce::AudioBuffer<float> data(2, len);
     data.clear();
-    reader->read(&data, 0, len, 0, true, true);
-    const double sourceRate = reader->sampleRate;
+    reader->read(&data, 0, len, startSample, true, true);
     auto newSource = std::make_unique<juce::MemoryAudioSource>(data, true, false);
+    const double actualStartSec = static_cast<double>(startSample) / sourceRate;
+    const double clipDurSec = static_cast<double>(len) / sourceRate;
+    const double targetAbs = (initialPlaySec >= 0.0) ? initialPlaySec : actualStartSec;
+    const double offsetSec = juce::jlimit(0.0, juce::jmax(0.0, clipDurSec - 0.02), targetAbs - actualStartSec);
 
     std::unique_ptr<juce::PositionableAudioSource> oldSource;
     {
         const juce::ScopedLock sl(previewLock);
-        transportSource.stop();
+        previewPlayingFlag.store(false, std::memory_order_release);
         transportSource.setSource(nullptr);
         oldSource = std::move(readerSource);
         readerSource = std::move(newSource);
         transportSource.setSource(readerSource.get(), 0, nullptr, sourceRate);
-        transportSource.setPosition(0.0);
+        transportSource.setPosition(offsetSec);
         transportSource.start();
+        smoothedPreviewGain.setCurrentAndTargetValue(0.0f);
+        smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
+        cachedPreviewPath = fullPath;
+        cachedRangeStartSec = reqStart;
+        cachedRangeEndSec = reqEnd;
+        previewRangeStartSec.store(actualStartSec, std::memory_order_relaxed);
+        previewDurationSec.store(clipDurSec, std::memory_order_relaxed);
+        previewPositionSec.store(offsetSec, std::memory_order_relaxed);
         previewPlayingFlag.store(true, std::memory_order_release);
     }
     return true;  // oldSource is freed here, outside the lock the audio thread tries to take
 }
 
-void SerumFinderAudioProcessor::stopPreview()
+bool SerumFinderAudioProcessor::seekPreview(double absoluteSec)
+{
+    const juce::ScopedLock sl(previewLock);
+    if (readerSource == nullptr)
+        return false;
+
+    const double baseStart = previewRangeStartSec.load(std::memory_order_relaxed);
+    const double clipDur = previewDurationSec.load(std::memory_order_relaxed);
+    const double offsetSec = juce::jlimit(0.0, juce::jmax(0.0, clipDur - 0.02), absoluteSec - baseStart);
+    transportSource.setPosition(offsetSec);
+    transportSource.start();
+    smoothedPreviewGain.setCurrentAndTargetValue(0.0f);
+    smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
+    previewPositionSec.store(offsetSec, std::memory_order_relaxed);
+    previewPlayingFlag.store(true, std::memory_order_release);
+    return true;
+}
+
+void SerumFinderAudioProcessor::stopPreview(bool releaseSource)
 {
     std::unique_ptr<juce::PositionableAudioSource> oldSource;
     {
         const juce::ScopedLock sl(previewLock);
-        transportSource.stop();
-        transportSource.setSource(nullptr);
-        oldSource = std::move(readerSource);
         previewPlayingFlag.store(false, std::memory_order_release);
+        previewPositionSec.store(0.0, std::memory_order_relaxed);
+        if (releaseSource)
+        {
+            transportSource.setSource(nullptr);
+            oldSource = std::move(readerSource);
+            cachedPreviewPath.clear();
+            cachedRangeStartSec = 0.0;
+            cachedRangeEndSec = -1.0;
+            previewRangeStartSec.store(0.0, std::memory_order_relaxed);
+            previewDurationSec.store(0.0, std::memory_order_relaxed);
+        }
     }
 }
 
 bool SerumFinderAudioProcessor::isPreviewPlaying() const
 {
     return previewPlayingFlag.load(std::memory_order_acquire);
+}
+
+double SerumFinderAudioProcessor::getPreviewPositionSec() const
+{
+    return previewPositionSec.load(std::memory_order_relaxed);
+}
+
+double SerumFinderAudioProcessor::getPreviewAbsolutePositionSec() const
+{
+    return previewRangeStartSec.load(std::memory_order_relaxed)
+           + previewPositionSec.load(std::memory_order_relaxed);
+}
+
+double SerumFinderAudioProcessor::getPreviewDurationSec() const
+{
+    return previewDurationSec.load(std::memory_order_relaxed);
 }
 
 void SerumFinderAudioProcessor::setPreviewGain(float gain)
@@ -153,6 +256,8 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         root->setProperty("excludeArps", uiState->excludeArps);
         root->setProperty("topK", uiState->topK);
         root->setProperty("loadedSamplePath", uiState->loadedSampleFile.getFullPathName());
+        root->setProperty("selectionStartSec", uiState->selectionStartSec);
+        root->setProperty("selectionEndSec", uiState->selectionEndSec);
         root->setProperty("queryInfoText", uiState->queryInfoText);
         root->setProperty("queryInfoTone", static_cast<int>(uiState->queryInfoTone));
 
@@ -220,6 +325,8 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
 
     uiState->loadedWaveformPeaks.clear();
     uiState->loadedSampleDurationSec = 0.0;
+    uiState->selectionStartSec = 0.0;
+    uiState->selectionEndSec = 0.0;
     uiState->loadedSampleError.clear();
     uiState->loadedSamplePlayable = false;
     uiState->loadedSampleValid = false;
@@ -234,6 +341,19 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
             uiState->loadedSampleFile = f;
             uiState->loadedSampleValid = f.getSize() > 0;
         }
+    }
+
+    if (root->hasProperty("selectionStartSec"))
+    {
+        const double s = static_cast<double>(root->getProperty("selectionStartSec"));
+        if (std::isfinite(s) && s >= 0.0)
+            uiState->selectionStartSec = s;
+    }
+    if (root->hasProperty("selectionEndSec"))
+    {
+        const double e = static_cast<double>(root->getProperty("selectionEndSec"));
+        if (std::isfinite(e) && e >= 0.0)
+            uiState->selectionEndSec = e;
     }
 
     uiState->matches.clear();

@@ -187,6 +187,8 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                                     int topK,
                                     const juce::String& synthFilter,
                                     bool excludeArps,
+                                    double startSec,
+                                    double endSec,
                                     juce::Array<SearchMatch>& outMatches,
                                     int& outIndexedTotal,
                                     juce::String& outError) const
@@ -205,6 +207,11 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
     reqObj->setProperty("top_k", topK);
     reqObj->setProperty("synth", synthFilter);
     reqObj->setProperty("exclude_arps", excludeArps);
+    if (endSec > startSec && startSec >= 0.0)
+    {
+        reqObj->setProperty("start_sec", startSec);
+        reqObj->setProperty("end_sec", endSec);
+    }
 
     auto jsonText = juce::JSON::toString(juce::var(reqObj), true);
     juce::URL url = juce::URL(getBaseUrl() + "/search-path").withPOSTData(jsonText);

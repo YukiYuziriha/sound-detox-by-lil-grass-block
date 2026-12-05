@@ -111,6 +111,7 @@ private:
     class LibraryRowComponent;
     class BrandButton;
     class AboutOverlay;
+    class WaveformSelectorComponent;
 
     enum class ActiveTab
     {
@@ -126,14 +127,19 @@ private:
     static juce::Colour colourForTone(SerumFinderAudioProcessor::UiState::InfoTone tone);
     void setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone);
     void setStatusInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone);
-    void analyzeLoadedSampleFile(const juce::File& file);
+    void analyzeLoadedSampleFile(const juce::File& file, bool resetSelection = true);
     void syncSearchControlsFromState();
+    bool shouldShowLongAudioHint() const;
+    int getDropZoneHeight() const;
+    juce::Rectangle<int> getDropZoneTitleBounds() const;
+    void onSelectionChanged(bool isFinal);
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
     void updateBackendHealthAsync(bool autoStartIfDown);
     void loadSampleFile(const juce::File& file, bool autoSearch);
     void clearLoadedSample();
-    void togglePlayFile(const juce::File& file, const juce::String& displayLabel);
+    void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
+    void seekAndPlayLoadedSample(double seekSec);
     void updatePlaybackIcons();
     void runSearchForFile(const juce::File& file);
     void populateLocalDefaults();
@@ -181,6 +187,8 @@ private:
 
     // Search view controls
     PlayPauseButton inputPlayPauseBtn;
+    std::unique_ptr<WaveformSelectorComponent> waveformSelector;
+    juce::Label longAudioHintLabel;
     juce::TextButton browseAudioBtn { "Browse / Replace..." };
     juce::TextButton clearInputBtn { "Clear" };
     juce::Label volumeLabel { {}, "Vol:" };

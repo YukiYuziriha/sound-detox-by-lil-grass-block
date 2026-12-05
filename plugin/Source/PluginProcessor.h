@@ -22,6 +22,8 @@ public:
 
         juce::File loadedSampleFile;
         double loadedSampleDurationSec { 0.0 };
+        double selectionStartSec { 0.0 };
+        double selectionEndSec { 0.0 };
         bool loadedSampleValid { false };
         bool loadedSamplePlayable { false };
         juce::String loadedSampleError;
@@ -30,7 +32,7 @@ public:
         juce::Array<SearchMatch> matches;
         bool isSearching { false };
         juce::uint64 searchGeneration { 0 };
-        juce::String queryInfoText { "Drop any sample (<= 20s) from Explorer or your DAW browser." };
+        juce::String queryInfoText { "Drop any sample from Explorer or your DAW browser." };
         InfoTone queryInfoTone { InfoTone::Muted };
 
         juce::String currentlyPlayingPath;
@@ -65,9 +67,13 @@ public:
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     // Direct preview playback inside DAW
-    bool playPreviewFile(const juce::File& wavFile);
-    void stopPreview();
+    bool playPreviewFile(const juce::File& wavFile, double startSec = 0.0, double endSec = -1.0, double initialPlaySec = -1.0);
+    bool seekPreview(double absoluteSec);
+    void stopPreview(bool releaseSource = false);
     bool isPreviewPlaying() const;
+    double getPreviewPositionSec() const;
+    double getPreviewAbsolutePositionSec() const;
+    double getPreviewDurationSec() const;
     void setPreviewGain(float gain);
     float getPreviewGain() const;
 
@@ -84,7 +90,13 @@ private:
     std::unique_ptr<juce::PositionableAudioSource> readerSource;
     juce::AudioTransportSource transportSource;
     juce::AudioBuffer<float> previewMixBuffer;
+    juce::String cachedPreviewPath;
+    double cachedRangeStartSec { 0.0 };
+    double cachedRangeEndSec { -1.0 };
     std::atomic<bool> previewPlayingFlag { false };
+    std::atomic<double> previewRangeStartSec { 0.0 };
+    std::atomic<double> previewPositionSec { 0.0 };
+    std::atomic<double> previewDurationSec { 0.0 };
     std::atomic<float> previewGain { 0.80f };
     juce::SmoothedValue<float> smoothedPreviewGain;
     std::shared_ptr<UiState> uiState { std::make_shared<UiState>() };

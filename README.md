@@ -17,31 +17,46 @@ matching runs in a local Python service (FastAPI) that the plugin starts on its 
 
 1. **Indexing.** Every preset is rendered through your own Serum, with its FX as shipped, at 10 notes
    (C1..F#5, every 6 semitones). The patch is reloaded before each note. Each render becomes both a
-   semitone-spaced CQT fingerprint and a 192-dim learned ONNX timbre embedding (`models/timbre_encoder_v1.onnx`).
-   A C4 preview is also embedded with CLAP (`laion/clap-htsat-unfused`).
-2. **Search.** The dropped sample is scored across the learned ONNX timbre encoder (`1.0`),
-   pitch-shift-tolerant CQT fingerprint (`0.25`), and register-aware CLAP similarity (`0.08..0.30`).
-   A warm search takes ~0.4 s.
+   semitone-spaced CQT spectrogram fingerprint and a 256-dim embedding from a custom **1.7M-parameter**
+   (`1,743,123` params) 2D ResNet ONNX timbre encoder (`models/timbre_encoder_v2.onnx`, `6.67 MB`) trained
+   from scratch on 96-bin CQT spectrograms. A C4 preview is also embedded with pretrained CLAP
+   (`laion/clap-htsat-unfused`).
+2. **Search.** The dropped sample is scored across the custom 1.7M-param ONNX timbre encoder (`1.0`),
+   pitch-shift-tolerant CQT spectrogram fingerprint (`0.25`), and register-aware pretrained CLAP
+   similarity (`0.08..0.30`). A warm search takes ~0.3–0.4 s.
 3. **Duplicates.** Identical presets (same file, same Serum 1 chunk or Serum 2 parameter tree, or
    near-identical fingerprints) are collapsed into one result, shown as "also in: ...".
 
-Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `4`); the indexer
+Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `5`); the indexer
 then re-renders the library automatically.
+
+### Training data & coverage
+
+- **Dataset (`dataset_v2`):** The `1.7M`-parameter timbre encoder (`models/timbre_encoder_v2.onnx`) was
+  trained from scratch on **138,446 rendered audio samples** (10 anchor views per patch) from **13,883
+  Serum 1 & Serum 2 presets**: `6,946` unique real presets, `5,988` parameter-mutated presets (`3,000`
+  Serum 1 + `2,988` Serum 2), and `949` randomized Serum 1 presets (`114,467` train views across `11,460`
+  presets under a zero-leakage pack/vendor split, with harmonic chord, drum-mix, reverb, and cut-tail
+  augmentations).
+- **Genre coverage & limitations:** Training data mainly covers popular mainstream preset packs, EDM,
+  and some pop, because the dataset was limited to the author's and iBenji's preset libraries. It was
+  **not** trained on phonk synths/presets (for out-of-domain sounds, the CQT spectrogram fingerprints and
+  pretrained CLAP still contribute to matching).
 
 ### Accuracy
 
-Benchmarks (`FEATURE_VERSION = 4`, 3,749 non-arp presets across 3,988 indexed patches, `10` anchors):
+Benchmarks (`timbre_encoder_v2.onnx`, `10` anchors, `1.0 / 0.25 / 0.08..0.30` blend):
 
 | Searched against | #1 | Top 5 | Top 7 |
 | --- | --- | --- | --- |
-| Full library (`seed=1234`, `n=199`) | **98.0%** | **98.5%** | **98.5%** |
+| Full library (`seed=1234`, `n=198`, pool `3,749`) | **97.0%** | **98.5%** | **99.0%** |
 | 200-preset subset (`seed=1234`) | **99.0%** | **100.0%** | **100.0%** |
-| Bass presets played low (A0..D#2, `n=200`) | **96.0%** | **99.5%** | **99.5%** |
-| Real-world contexts (`melody / chord / drums / cut tail`, `n=120`) | **79.2%** | **90.8%** | **94.2%** |
-| User real samples (`n=22`) | **95.5%** | **95.5%** | **95.5%** |
+| Bass presets played low (A0..D#2, `n=200`, pool `3,749`) | **96.0%** | **99.5%** | **99.5%** |
+| Real-world contexts (`melody / chord / drums / cut tail`, `n=119`, pool `3,749`) | **84.9%** | **96.6%** | **98.3%** |
+| Held-out complex Serum 2 packs (`combined_full`, `n=200`, pool `3,949`) | **94.0%** | **99.0%** | **99.5%** |
+| User real samples (`n=22`, pool `3,749`) | **95.5%** | **100.0%** | **100.0%** |
 
-Progress, ablations, and training notes are logged in [docs/ALGO_PROGRESS.md](docs/ALGO_PROGRESS.md) and
-[docs/MODEL_TRAINING.md](docs/MODEL_TRAINING.md).
+All benchmarks use zero-leakage pack/vendor splits; single-query ONNX inference takes ~11 ms on CPU (8 threads).
 
 ## Install (Windows)
 

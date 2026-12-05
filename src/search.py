@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import librosa
 import numpy as np
 
 from config import AppConfig, load_config
@@ -323,9 +324,52 @@ class PresetSearchEngine:
         """Attenuate CLAP weight when the query lands in the low bass register far from C4."""
         return self._effective_clap_weight(fp_scores, best_slot, self._max_anchors)
 
-    def _score_all_for_snapshot(self, query_audio: Path, snap: _IndexSnapshot) -> np.ndarray:
+    def _resolve_query_window(
+        self,
+        query_audio: Path,
+        start_sec: float | None,
+        end_sec: float | None,
+    ) -> tuple[float, float | None]:
+        """Validate optional query slice [start_sec, end_sec] and return (offset_sec, duration_sec)."""
+        file_dur = get_audio_duration(query_audio)
+        limit = self.config.max_query_duration_sec
+
+        if start_sec is not None or end_sec is not None:
+            s = max(0.0, float(start_sec) if start_sec is not None else 0.0)
+            e = float(end_sec) if end_sec is not None else file_dur
+            if file_dur > 0.0:
+                s = min(s, file_dur)
+                e = min(e, file_dur)
+            if e <= s:
+                raise InvalidAudioError("Selected audio region is empty.")
+            sel_dur = e - s
+            if limit and sel_dur > limit + 0.05:
+                raise AudioTooLongError(
+                    f"Selected region ({sel_dur:.1f}s) exceeds the {limit:.0f}s window limit."
+                )
+            return s, sel_dur
+
+        return 0.0, (float(limit) if (limit and file_dur > limit) else None)
+
+    def _score_all_for_snapshot(
+        self,
+        query_audio: Path,
+        snap: _IndexSnapshot,
+        offset_sec: float = 0.0,
+        duration_sec: float | None = None,
+    ) -> np.ndarray:
         try:
-            y = F.load_mono(query_audio)
+            if offset_sec > 0.0 or duration_sec is not None:
+                y_raw, _ = librosa.load(
+                    str(query_audio),
+                    sr=F.FEATURE_SR,
+                    mono=True,
+                    offset=max(0.0, float(offset_sec)),
+                    duration=duration_sec,
+                )
+                y = np.asarray(y_raw, dtype=np.float32)
+            else:
+                y = F.load_mono(query_audio)
         except Exception as exc:
             raise InvalidAudioError(f"Failed to decode audio file: {exc}") from exc
         if y.size > 0 and not np.isfinite(y).all():
@@ -340,18 +384,31 @@ class PresetSearchEngine:
         anchor_scores = (snap.fingerprints @ q.T).max(axis=1)
         fp_scores, best_slot = self._aggregate_anchor_scores(anchor_scores, snap)
 
-        clap_q = self.embedder.embed_file(query_audio, apply_dereverb=False)
+        clap_q = self.embedder.embed_file(
+            query_audio,
+            apply_dereverb=False,
+            offset_sec=offset_sec,
+            duration_sec=duration_sec,
+        )
         clap_scores = snap.clap @ clap_q
         cw = self._effective_clap_weight(fp_scores, best_slot, snap.max_anchors)
         denom = self.TIMBRE_WEIGHT + self.FP_WEIGHT + cw
         return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom
 
-    def score_all(self, query_audio: Path) -> np.ndarray:
+    def score_all(
+        self,
+        query_audio: Path,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> np.ndarray:
         """Blended similarity (roughly 0..1) of the query against every indexed preset."""
+        offset_sec, duration_sec = self._resolve_query_window(query_audio, start_sec, end_sec)
         snap = self._ensure_snapshot()
         if snap is None:
             raise IndexBusyError("The preset index is not loaded yet.")
-        return self._score_all_for_snapshot(query_audio, snap)
+        return self._score_all_for_snapshot(
+            query_audio, snap, offset_sec=offset_sec, duration_sec=duration_sec
+        )
 
     def _format_also_in(
         self,
@@ -401,16 +458,11 @@ class PresetSearchEngine:
         top_k: int | None = None,
         synth_filter: str = "all",
         exclude_arps: bool = True,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
     ) -> list[dict[str, Any]]:
         """Find Top-K Serum presets that best match a reference audio file."""
-        limit = self.config.max_query_duration_sec
-        if limit:
-            dur = get_audio_duration(query_audio)
-            if dur > limit:
-                raise AudioTooLongError(
-                    f"Sample duration ({dur:.1f}s) exceeds the {limit:.0f}s limit. "
-                    f"Please trim the sample to <= {limit:.0f}s."
-                )
+        offset_sec, duration_sec = self._resolve_query_window(query_audio, start_sec, end_sec)
 
         snap = self._ensure_snapshot()
         if snap is None or len(snap.presets) == 0:
@@ -430,7 +482,9 @@ class PresetSearchEngine:
         if valid.size == 0:
             return []
 
-        scores = self._score_all_for_snapshot(query_audio, snap)
+        scores = self._score_all_for_snapshot(
+            query_audio, snap, offset_sec=offset_sec, duration_sec=duration_sec
+        )
         valid_list = valid.tolist()
         valid_set = set(valid_list)
 

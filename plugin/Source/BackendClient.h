@@ -45,6 +45,8 @@ public:
                          int topK,
                          const juce::String& synthFilter,
                          bool excludeArps,
+                         double startSec,
+                         double endSec,
                          juce::Array<SearchMatch>& outMatches,
                          int& outIndexedTotal,
                          juce::String& outError) const;

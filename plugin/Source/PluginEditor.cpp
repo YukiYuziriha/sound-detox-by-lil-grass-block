@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "SFLogo.h"
+#include <cmath>
 
 namespace
 {
@@ -27,10 +28,37 @@ juce::Array<SerumFinderAudioProcessorEditor*>& liveEditors()
 #define kTextMain    (gPal.text)
 #define kTextMuted   (gPal.muted)
 
+constexpr double kDefaultSelectionSec = 2.0;
+constexpr double kMinSelectionSec = 0.5;
+constexpr double kMaxSelectionSec = 20.0;
+constexpr double kLongAudioHintThresholdSec = 60.0;
+
 bool isSupportedAudioFile(const juce::File& f)
 {
     auto ext = f.getFileExtension().toLowerCase();
     return ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".aif" || ext == ".aiff" || ext == ".ogg";
+}
+
+juce::String formatTimeSec(double sec, bool useMinutes)
+{
+    const double clamped = juce::jmax(0.0, sec);
+    if (!useMinutes)
+        return juce::String(clamped, 2) + "s";
+
+    const int totalTenths = juce::roundToInt(clamped * 10.0);
+    const int mins = totalTenths / 600;
+    const int remTenths = totalTenths % 600;
+    const int secs = remTenths / 10;
+    const int tenths = remTenths % 10;
+    return juce::String(mins) + ":" + juce::String(secs).paddedLeft('0', 2) + "." + juce::String(tenths);
+}
+
+juce::String formatTimeRange(double startSec, double endSec, double totalSec)
+{
+    const bool useMin = totalSec >= 60.0;
+    const double len = juce::jmax(0.0, endSec - startSec);
+    return formatTimeSec(startSec, useMin) + " - " + formatTimeSec(endSec, useMin)
+           + " (" + juce::String(len, 2) + "s)";
 }
 } // namespace
 
@@ -449,6 +477,517 @@ private:
     bool porterHover { false };
 };
 
+class SerumFinderAudioProcessorEditor::WaveformSelectorComponent : public juce::Component,
+                                                                   public juce::SettableTooltipClient
+{
+public:
+    explicit WaveformSelectorComponent(SerumFinderAudioProcessorEditor& ownerRef)
+        : owner(ownerRef)
+    {
+        setOpaque(true);
+        setTooltip("Click/drag inside selection to seek & listen. Drag top slider to move frame, side handles to resize (0.5s - 20s), or right-drag anywhere to select a new region.");
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(owner.isDragOver ? kRowSelected : kPanelBg);
+        const auto waveBox = waveBoxBounds();
+        g.setColour(gPal.surfaceAlt);
+        g.fillRoundedRectangle(waveBox, 6.0f);
+        g.setColour(gPal.border);
+        g.drawRoundedRectangle(waveBox.reduced(0.5f), 6.0f, 1.0f);
+
+        auto state = owner.uiState;
+        if (state == nullptr || state->loadedSampleDurationSec <= 0.0)
+            return;
+
+        const double dur = state->loadedSampleDurationSec;
+        const auto track = trackBounds();
+        if (track.getWidth() <= 4.0f)
+            return;
+
+        const double selStart = juce::jlimit(0.0, dur, state->selectionStartSec);
+        const double selEnd = juce::jlimit(selStart, dur, state->selectionEndSec);
+        const float selX1 = xForTime(selStart, dur, track);
+        const float selX2 = juce::jmax(selX1 + 2.0f, xForTime(selEnd, dur, track));
+
+        // Selected region background highlight
+        auto selRect = juce::Rectangle<float>(selX1, track.getY(), selX2 - selX1, track.getHeight());
+        g.setColour(gPal.accent.withAlpha(0.16f));
+        g.fillRoundedRectangle(selRect, 3.0f);
+
+        // Waveform bars batched into two RectangleLists (brighter inside selected fragment)
+        const auto& peaks = state->loadedWaveformPeaks;
+        if (!peaks.empty())
+        {
+            const int nBars = static_cast<int>(peaks.size());
+            const float barW = track.getWidth() / static_cast<float>(nBars);
+            const float rectW = juce::jmax(1.2f, barW - 1.2f);
+            const float midY = track.getCentreY();
+            const float halfH = juce::jmax(4.0f, track.getHeight() * 0.43f);
+
+            juce::RectangleList<float> mutedBars;
+            juce::RectangleList<float> selectedBars;
+            for (int i = 0; i < nBars; ++i)
+            {
+                const float x = track.getX() + static_cast<float>(i) * barW;
+                const float barMid = x + barW * 0.5f;
+                const bool inSel = (barMid >= selX1 && barMid <= selX2);
+                const float h = juce::jmax(2.0f, peaks[static_cast<size_t>(i)] * halfH * 2.0f);
+                const juce::Rectangle<float> r(x, midY - h * 0.5f, rectW, h);
+                if (inSel)
+                    selectedBars.addWithoutMerging(r);
+                else
+                    mutedBars.addWithoutMerging(r);
+            }
+
+            if (!mutedBars.isEmpty())
+            {
+                g.setColour(gPal.muted.withAlpha(0.32f));
+                g.fillRectList(mutedBars);
+            }
+            if (!selectedBars.isEmpty())
+            {
+                g.setColour(gPal.accent);
+                g.fillRectList(selectedBars);
+            }
+        }
+
+        // Selection frame + external grip handles (outer tabs stay distinct even on narrow fragments)
+        const bool isSelectingNew = ((dragMode == DragMode::RightSelect || dragMode == DragMode::ClickOrSelect) && dragMovedEnough);
+        const float lineAlpha = (dragMode == DragMode::ScrubPlayhead
+                                 || dragMode == DragMode::MoveWindow
+                                 || isSelectingNew
+                                 || hoverZone == HitZone::Body
+                                 || hoverZone == HitZone::TopHandle)
+                                    ? 0.95f
+                                    : 0.78f;
+        g.setColour(gPal.accent.withAlpha(lineAlpha));
+        g.drawRect(selRect, 1.4f);
+
+        constexpr float handleW = 7.0f;
+        auto leftHandle = juce::Rectangle<float>(selX1 - handleW, track.getY(), handleW, track.getHeight());
+        auto rightHandle = juce::Rectangle<float>(selX2, track.getY(), handleW, track.getHeight());
+
+        auto drawHandle = [&](juce::Rectangle<float> hr, bool active, bool leftSide) {
+            g.setColour(active ? gPal.accent.brighter(0.18f) : gPal.accent);
+            g.fillRoundedRectangle(hr, 2.5f);
+            g.setColour(gPal.accentText);
+            const float gx = hr.getCentreX() + (leftSide ? -0.3f : 0.3f);
+            g.fillRect(gx - 0.6f, hr.getCentreY() - 6.0f, 1.2f, 12.0f);
+        };
+
+        drawHandle(leftHandle, dragMode == DragMode::ResizeLeft || hoverZone == HitZone::LeftHandle, true);
+        drawHandle(rightHandle, dragMode == DragMode::ResizeRight || hoverZone == HitZone::RightHandle, false);
+
+        // Top centered move handle (slides the whole window without resizing)
+        const auto topHandle = topHandleBounds(selX1, selX2, track);
+        const float railCy = topHandle.getCentreY();
+        g.setColour(gPal.border.withAlpha(0.45f));
+        g.fillRoundedRectangle(track.getX(), railCy - 1.5f, track.getWidth(), 3.0f, 1.5f);
+        const bool topActive = (dragMode == DragMode::MoveWindow || hoverZone == HitZone::TopHandle);
+        const float stemX = juce::jlimit(selX1, selX2, topHandle.getCentreX());
+        g.setColour(gPal.accent.withAlpha(0.85f));
+        g.fillRect(stemX - 1.0f, topHandle.getBottom(), 2.0f, juce::jmax(0.0f, track.getY() - topHandle.getBottom()));
+
+        g.setColour(topActive ? gPal.accent.brighter(0.18f) : gPal.accent);
+        g.fillRoundedRectangle(topHandle, 4.0f);
+
+        g.setColour(gPal.accentText);
+        const float thCx = topHandle.getCentreX();
+        const float thCy = topHandle.getCentreY();
+        for (int dx : { -3, 0, 3 })
+            g.fillRect(thCx + static_cast<float>(dx) - 0.5f, thCy - 2.5f, 1.0f, 5.0f);
+        if (topHandle.getWidth() >= 30.0f)
+        {
+            const float axL = topHandle.getX() + 5.5f;
+            const float axR = topHandle.getRight() - 5.5f;
+            juce::Path arrows;
+            arrows.startNewSubPath(axL + 2.5f, thCy - 2.2f);
+            arrows.lineTo(axL, thCy);
+            arrows.lineTo(axL + 2.5f, thCy + 2.2f);
+            arrows.startNewSubPath(axR - 2.5f, thCy - 2.2f);
+            arrows.lineTo(axR, thCy);
+            arrows.lineTo(axR - 2.5f, thCy + 2.2f);
+            g.strokePath(arrows, juce::PathStrokeType(1.3f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+        }
+
+        // Subtle seek guide while hovering inside the selected fragment
+        if (dragMode == DragMode::None && hoverZone == HitZone::Body
+            && hoverX > selX1 + 1.0f && hoverX < selX2 - 1.0f)
+        {
+            g.setColour(gPal.text.withAlpha(0.28f));
+            g.fillRect(hoverX - 0.5f, track.getY(), 1.0f, track.getHeight());
+        }
+
+        // Playhead inside selected fragment while auditioning or scrubbing
+        const bool isPlayingLoaded = owner.isPathCurrentlyPlaying(state->loadedSampleFile.getFullPathName());
+        if (dragMode == DragMode::ScrubPlayhead || isPlayingLoaded)
+        {
+            const double playTime = (dragMode == DragMode::ScrubPlayhead)
+                                        ? juce::jlimit(selStart, selEnd, scrubTimeSec)
+                                        : juce::jlimit(selStart, selEnd, owner.audioProcessor.getPreviewAbsolutePositionSec());
+            const float px = xForTime(playTime, dur, track);
+            g.setColour(gPal.success);
+            g.fillRect(px - 1.0f, track.getY(), 2.0f, track.getHeight());
+            juce::Path cap;
+            cap.addTriangle(px - 4.0f, track.getY(), px + 4.0f, track.getY(), px, track.getY() + 5.0f);
+            g.fillPath(cap);
+        }
+
+        // Live timestamp pill while dragging or scrubbing
+        const bool showDragPill = (dragMode != DragMode::None)
+                                  && ((dragMode != DragMode::RightSelect && dragMode != DragMode::ClickOrSelect)
+                                      || dragMovedEnough);
+        if (showDragPill)
+        {
+            const bool isScrub = (dragMode == DragMode::ScrubPlayhead);
+            const juce::String badge = isScrub
+                                           ? formatTimeSec(scrubTimeSec, dur >= 60.0)
+                                           : formatTimeRange(selStart, selEnd, dur);
+            const auto font = juce::Font(juce::FontOptions(11.0f, juce::Font::bold));
+            const float tw = juce::GlyphArrangement::getStringWidth(font, badge) + 12.0f;
+            const float targetCx = isScrub ? xForTime(scrubTimeSec, dur, track) : (selX1 + selX2) * 0.5f;
+            const float cx = juce::jlimit(track.getX() + tw * 0.5f, track.getRight() - tw * 0.5f, targetCx);
+            auto pill = juce::Rectangle<float>(cx - tw * 0.5f, track.getY() + 2.0f, tw, 17.0f);
+            g.setColour(gPal.bg.withAlpha(0.88f));
+            g.fillRoundedRectangle(pill, 4.0f);
+            g.setColour(gPal.border);
+            g.drawRoundedRectangle(pill, 4.0f, 1.0f);
+            g.setColour(gPal.text);
+            g.setFont(font);
+            g.drawText(badge, pill.toNearestInt(), juce::Justification::centred);
+        }
+    }
+
+    void mouseMove(const juce::MouseEvent& e) override
+    {
+        const auto next = hitTestZone(e.position);
+        const bool zoneChanged = (next != hoverZone);
+        const bool xMovedInBody = (next == HitZone::Body && std::abs(e.position.x - hoverX) >= 1.0f);
+        hoverZone = next;
+        hoverX = e.position.x;
+        if (zoneChanged)
+            updateCursorForZone(hoverZone);
+        if (zoneChanged || xMovedInBody)
+            repaint();
+    }
+
+    void mouseExit(const juce::MouseEvent&) override
+    {
+        hoverX = -1.0f;
+        if (dragMode == DragMode::None && hoverZone != HitZone::None)
+        {
+            hoverZone = HitZone::None;
+            setMouseCursor(juce::MouseCursor::NormalCursor);
+            repaint();
+        }
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        auto state = owner.uiState;
+        if (state == nullptr || state->loadedSampleDurationSec <= 0.0 || dragMode != DragMode::None)
+            return;
+
+        const bool isLeft = e.mods.isLeftButtonDown();
+        const bool isRight = e.mods.isRightButtonDown();
+        if (!isLeft && !isRight)
+            return;
+
+        const double dur = state->loadedSampleDurationSec;
+        const auto track = trackBounds();
+        dragOrigStart = juce::jlimit(0.0, dur, state->selectionStartSec);
+        dragOrigEnd = juce::jlimit(dragOrigStart, dur, state->selectionEndSec);
+        dragAnchorX = e.position.x;
+        dragAnchorTime = timeForX(e.position.x, dur, track);
+        dragMovedEnough = false;
+        hoverX = e.position.x;
+
+        if (isRight)
+        {
+            dragMode = DragMode::RightSelect;
+            setMouseCursor(juce::MouseCursor::CrosshairCursor);
+            repaint();
+            return;
+        }
+
+        switch (hitTestZone(e.position))
+        {
+            case HitZone::TopHandle:   dragMode = DragMode::MoveWindow; break;
+            case HitZone::LeftHandle:  dragMode = DragMode::ResizeLeft; break;
+            case HitZone::RightHandle: dragMode = DragMode::ResizeRight; break;
+            case HitZone::Body:
+                dragMode = DragMode::ScrubPlayhead;
+                scrubTimeSec = juce::jlimit(dragOrigStart, dragOrigEnd, dragAnchorTime);
+                lastScrubSeekMs = juce::Time::getMillisecondCounter();
+                owner.seekAndPlayLoadedSample(scrubTimeSec);
+                repaint();
+                return;
+            default:
+                dragMode = DragMode::ClickOrSelect;
+                break;
+        }
+
+        if (owner.isPathCurrentlyPlaying(state->loadedSampleFile.getFullPathName()))
+        {
+            owner.audioProcessor.stopPreview(false);
+            state->currentlyPlayingPath.clear();
+            owner.updatePlaybackIcons();
+        }
+        repaint();
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        auto state = owner.uiState;
+        if (state == nullptr || state->loadedSampleDurationSec <= 0.0 || dragMode == DragMode::None)
+            return;
+
+        const double dur = state->loadedSampleDurationSec;
+        const auto track = trackBounds();
+        const double t = timeForX(e.position.x, dur, track);
+
+        if (dragMode == DragMode::ScrubPlayhead)
+        {
+            scrubTimeSec = juce::jlimit(dragOrigStart, dragOrigEnd, t);
+            const juce::uint32 nowMs = juce::Time::getMillisecondCounter();
+            if (nowMs - lastScrubSeekMs >= 70)
+            {
+                lastScrubSeekMs = nowMs;
+                owner.seekAndPlayLoadedSample(scrubTimeSec);
+            }
+            repaint();
+            return;
+        }
+
+        const double minLen = juce::jmin(dur, kMinSelectionSec);
+        const double maxLen = juce::jmin(dur, kMaxSelectionSec);
+
+        double newStart = state->selectionStartSec;
+        double newEnd = state->selectionEndSec;
+
+        if (dragMode == DragMode::MoveWindow)
+        {
+            const double winLen = juce::jlimit(minLen, maxLen, dragOrigEnd - dragOrigStart);
+            const double dt = (track.getWidth() > 0.0f)
+                                  ? (static_cast<double>(e.position.x - dragAnchorX) / static_cast<double>(track.getWidth())) * dur
+                                  : 0.0;
+            newStart = juce::jlimit(0.0, juce::jmax(0.0, dur - winLen), dragOrigStart + dt);
+            newEnd = newStart + winLen;
+        }
+        else if (dragMode == DragMode::ResizeLeft)
+        {
+            newEnd = dragOrigEnd;
+            const double lo = juce::jmax(0.0, dragOrigEnd - maxLen);
+            const double hi = juce::jmax(0.0, dragOrigEnd - minLen);
+            newStart = juce::jlimit(lo, hi, t);
+        }
+        else if (dragMode == DragMode::ResizeRight)
+        {
+            newStart = dragOrigStart;
+            const double lo = juce::jmin(dur, dragOrigStart + minLen);
+            const double hi = juce::jmin(dur, dragOrigStart + maxLen);
+            newEnd = juce::jlimit(lo, hi, t);
+        }
+        else if (dragMode == DragMode::ClickOrSelect || dragMode == DragMode::RightSelect)
+        {
+            const int minDragPx = (dragMode == DragMode::RightSelect) ? 3 : 4;
+            if (!dragMovedEnough && e.getDistanceFromDragStart() >= minDragPx)
+            {
+                dragMovedEnough = true;
+                if (dragMode == DragMode::RightSelect
+                    && owner.isPathCurrentlyPlaying(state->loadedSampleFile.getFullPathName()))
+                {
+                    owner.audioProcessor.stopPreview(false);
+                    state->currentlyPlayingPath.clear();
+                    owner.updatePlaybackIcons();
+                }
+            }
+            if (!dragMovedEnough)
+                return;
+
+            if (t >= dragAnchorTime)
+            {
+                newStart = dragAnchorTime;
+                newEnd = juce::jlimit(juce::jmin(dur, newStart + minLen),
+                                      juce::jmin(dur, newStart + maxLen),
+                                      t);
+                if (newEnd - newStart < minLen)
+                    newStart = juce::jmax(0.0, newEnd - minLen);
+            }
+            else
+            {
+                newEnd = dragAnchorTime;
+                newStart = juce::jlimit(juce::jmax(0.0, newEnd - maxLen),
+                                      juce::jmax(0.0, newEnd - minLen),
+                                      t);
+                if (newEnd - newStart < minLen)
+                    newEnd = juce::jmin(dur, newStart + minLen);
+            }
+        }
+
+        state->selectionStartSec = newStart;
+        state->selectionEndSec = newEnd;
+        repaint();
+        owner.onSelectionChanged(false);
+    }
+
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        if (dragMode == DragMode::None)
+            return;
+
+        auto state = owner.uiState;
+        if (dragMode == DragMode::ScrubPlayhead)
+        {
+            if (state != nullptr && state->loadedSampleDurationSec > 0.0 && e.getDistanceFromDragStart() >= 3)
+            {
+                const double dur = state->loadedSampleDurationSec;
+                const double t = timeForX(e.position.x, dur, trackBounds());
+                scrubTimeSec = juce::jlimit(dragOrigStart, dragOrigEnd, t);
+                owner.seekAndPlayLoadedSample(scrubTimeSec);
+            }
+            dragMode = DragMode::None;
+            dragMovedEnough = false;
+            hoverX = e.position.x;
+            hoverZone = hitTestZone(e.position);
+            updateCursorForZone(hoverZone);
+            repaint();
+            return;
+        }
+
+        if (state != nullptr && state->loadedSampleDurationSec > 0.0
+            && dragMode == DragMode::ClickOrSelect && !dragMovedEnough)
+        {
+            const double dur = state->loadedSampleDurationSec;
+            const double minLen = juce::jmin(dur, kMinSelectionSec);
+            const double maxLen = juce::jmin(dur, kMaxSelectionSec);
+            const double winLen = juce::jlimit(minLen, maxLen,
+                                               (dragOrigEnd > dragOrigStart) ? (dragOrigEnd - dragOrigStart)
+                                                                             : juce::jmin(dur, kDefaultSelectionSec));
+            const double newStart = juce::jlimit(0.0, juce::jmax(0.0, dur - winLen), dragAnchorTime - winLen * 0.5);
+            state->selectionStartSec = newStart;
+            state->selectionEndSec = newStart + winLen;
+        }
+
+        const bool changed = state != nullptr
+                             && (std::abs(state->selectionStartSec - dragOrigStart) > 1e-4
+                                 || std::abs(state->selectionEndSec - dragOrigEnd) > 1e-4);
+        dragMode = DragMode::None;
+        dragMovedEnough = false;
+        hoverX = e.position.x;
+        hoverZone = hitTestZone(e.position);
+        updateCursorForZone(hoverZone);
+        repaint();
+        if (changed)
+            owner.onSelectionChanged(true);
+    }
+
+private:
+    static constexpr float kTopRailH = 13.0f;
+
+    enum class HitZone { None, TopHandle, LeftHandle, RightHandle, Body, Track };
+    enum class DragMode { None, MoveWindow, ResizeLeft, ResizeRight, ScrubPlayhead, ClickOrSelect, RightSelect };
+
+    juce::Rectangle<float> waveBoxBounds() const
+    {
+        return getLocalBounds().toFloat().withTrimmedTop(kTopRailH);
+    }
+
+    juce::Rectangle<float> trackBounds() const
+    {
+        return waveBoxBounds().reduced(9.0f, 3.0f);
+    }
+
+    static juce::Rectangle<float> topHandleBounds(float selX1, float selX2, const juce::Rectangle<float>& track)
+    {
+        const float maxW = juce::jmax(16.0f, track.getWidth());
+        const float w = juce::jmin(maxW, juce::jlimit(34.0f, 54.0f, (selX2 - selX1) * 0.48f));
+        const float cx = (selX1 + selX2) * 0.5f;
+        const float x = juce::jlimit(track.getX(), juce::jmax(track.getX(), track.getRight() - w), cx - w * 0.5f);
+        return { x, 1.0f, w, kTopRailH - 1.0f };
+    }
+
+    static float xForTime(double t, double dur, const juce::Rectangle<float>& track)
+    {
+        if (dur <= 0.0)
+            return track.getX();
+        return track.getX() + static_cast<float>(juce::jlimit(0.0, 1.0, t / dur)) * track.getWidth();
+    }
+
+    static double timeForX(float x, double dur, const juce::Rectangle<float>& track)
+    {
+        if (track.getWidth() <= 0.0f || dur <= 0.0)
+            return 0.0;
+        return juce::jlimit(0.0, dur, static_cast<double>((x - track.getX()) / track.getWidth()) * dur);
+    }
+
+    HitZone hitTestZone(juce::Point<float> pos) const
+    {
+        auto state = owner.uiState;
+        if (state == nullptr || state->loadedSampleDurationSec <= 0.0)
+            return HitZone::None;
+
+        const double dur = state->loadedSampleDurationSec;
+        const auto waveBox = waveBoxBounds();
+        const auto track = trackBounds();
+        const float x1 = xForTime(state->selectionStartSec, dur, track);
+        const float x2 = xForTime(state->selectionEndSec, dur, track);
+
+        if (topHandleBounds(x1, x2, track).expanded(4.0f, 2.0f).contains(pos))
+            return HitZone::TopHandle;
+
+        if (pos.y < waveBox.getY())
+            return HitZone::None;
+
+        const float x = pos.x;
+        const float span = x2 - x1;
+
+        if (span >= 16.0f)
+        {
+            if (x >= x1 - 11.0f && x <= x1 + 2.0f) return HitZone::LeftHandle;
+            if (x >= x2 - 2.0f && x <= x2 + 11.0f)  return HitZone::RightHandle;
+            if (x > x1 + 2.0f && x < x2 - 2.0f)     return HitZone::Body;
+        }
+        else
+        {
+            if (x >= x1 - 11.0f && x <= x1)         return HitZone::LeftHandle;
+            if (x >= x2 && x <= x2 + 11.0f)         return HitZone::RightHandle;
+            if (span >= 4.0f && x > x1 && x < x2)   return HitZone::Body;
+        }
+
+        if (waveBox.contains(pos))
+            return HitZone::Track;
+        return HitZone::None;
+    }
+
+    void updateCursorForZone(HitZone z)
+    {
+        switch (z)
+        {
+            case HitZone::TopHandle:   setMouseCursor(juce::MouseCursor::DraggingHandCursor); break;
+            case HitZone::LeftHandle:
+            case HitZone::RightHandle: setMouseCursor(juce::MouseCursor::LeftRightResizeCursor); break;
+            case HitZone::Body:        setMouseCursor(juce::MouseCursor::PointingHandCursor); break;
+            case HitZone::Track:       setMouseCursor(juce::MouseCursor::CrosshairCursor); break;
+            default:                   setMouseCursor(juce::MouseCursor::NormalCursor); break;
+        }
+    }
+
+    SerumFinderAudioProcessorEditor& owner;
+    HitZone hoverZone { HitZone::None };
+    DragMode dragMode { DragMode::None };
+    float hoverX { -1.0f };
+    double dragOrigStart { 0.0 };
+    double dragOrigEnd { 0.0 };
+    float dragAnchorX { 0.0f };
+    double dragAnchorTime { 0.0 };
+    double scrubTimeSec { 0.0 };
+    juce::uint32 lastScrubSeekMs { 0 };
+    bool dragMovedEnough { false };
+};
+
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p), uiState(p.getUiState())
 {
@@ -468,9 +1007,9 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     brandButton = std::make_unique<BrandButton>();
     brandButton->onClick = [this] { showAbout(true); };
     addAndMakeVisible(*brandButton);
-    setSize(juce::jlimit(680, 1400, uiState->editorWidth), juce::jlimit(480, 1000, uiState->editorHeight));
+    setSize(juce::jlimit(680, 2200, uiState->editorWidth), juce::jlimit(480, 1200, uiState->editorHeight));
     setResizable(true, true);
-    setResizeLimits(680, 480, 1400, 1000);
+    setResizeLimits(680, 480, 2200, 1200);
 
     // Header
 
@@ -501,10 +1040,28 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
     inputPlayPauseBtn.onClick = [this] {
         if (uiState->loadedSampleFile.existsAsFile())
-            togglePlayFile(uiState->loadedSampleFile, "loaded sample: " + uiState->loadedSampleFile.getFileName());
+        {
+            const double startSec = uiState->loadedSampleDurationSec > 0.0 ? uiState->selectionStartSec : 0.0;
+            const double endSec = uiState->loadedSampleDurationSec > 0.0 ? uiState->selectionEndSec : -1.0;
+            juce::String label = uiState->loadedSampleFile.getFileName();
+            if (endSec > startSec && uiState->loadedSampleDurationSec > 0.0)
+                label += " [" + formatTimeRange(startSec, endSec, uiState->loadedSampleDurationSec) + "]";
+            togglePlayFile(uiState->loadedSampleFile, label, startSec, endSec);
+        }
     };
     inputPlayPauseBtn.setEnabled(false);
     addChildComponent(inputPlayPauseBtn);
+
+    waveformSelector = std::make_unique<WaveformSelectorComponent>(*this);
+    addChildComponent(*waveformSelector);
+
+    longAudioHintLabel.setText(
+        "Tip: Audio is over 1 min - stretch the plugin window wider to select your fragment more easily.",
+        juce::dontSendNotification);
+    longAudioHintLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+    longAudioHintLabel.setJustificationType(juce::Justification::centredLeft);
+    longAudioHintLabel.setMinimumHorizontalScale(0.75f);
+    addChildComponent(longAudioHintLabel);
 
     clearInputBtn.onClick = [this] { clearLoadedSample(); };
     clearInputBtn.setEnabled(false);
@@ -621,13 +1178,13 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         && uiState->loadedWaveformPeaks.empty()
         && uiState->loadedSampleError.isEmpty())
     {
-        analyzeLoadedSampleFile(uiState->loadedSampleFile);
+        analyzeLoadedSampleFile(uiState->loadedSampleFile, false);
     }
     syncSearchControlsFromState();
     switchTab(uiState->activeTab == 1 ? ActiveTab::Settings : ActiveTab::Search);
     updateBackendHealthAsync(true);
     loadConfigAsync();
-    startTimerHz(5);
+    startTimerHz(30);
 }
 
 SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
@@ -703,6 +1260,41 @@ void SerumFinderAudioProcessorEditor::applyThemeColours(const sf::Palette& oldPa
     }
     for (auto* l : { &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
         l->setColour(juce::Label::textColourId, kTextMain);
+    longAudioHintLabel.setColour(juce::Label::textColourId, gPal.accent);
+}
+
+bool SerumFinderAudioProcessorEditor::shouldShowLongAudioHint() const
+{
+    return uiState != nullptr
+           && uiState->activeTab == 0
+           && uiState->loadedSampleFile.existsAsFile()
+           && uiState->loadedSampleValid
+           && uiState->loadedSampleDurationSec > kLongAudioHintThresholdSec;
+}
+
+int SerumFinderAudioProcessorEditor::getDropZoneHeight() const
+{
+    return shouldShowLongAudioHint() ? 162 : 142;
+}
+
+juce::Rectangle<int> SerumFinderAudioProcessorEditor::getDropZoneTitleBounds() const
+{
+    return juce::Rectangle<int>(26, 64, juce::jmax(0, getWidth() - 52), 26);
+}
+
+void SerumFinderAudioProcessorEditor::onSelectionChanged(bool isFinal)
+{
+    if (uiState == nullptr)
+        return;
+
+    if (isFinal && uiState->loadedSampleDurationSec > 0.0 && !uiState->isSearching)
+    {
+        setQueryInfo("Selected "
+                         + formatTimeRange(uiState->selectionStartSec, uiState->selectionEndSec, uiState->loadedSampleDurationSec)
+                         + " - click Search to match this fragment",
+                     SerumFinderAudioProcessor::UiState::InfoTone::Muted);
+    }
+    repaint(getDropZoneTitleBounds());
 }
 
 void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
@@ -717,7 +1309,8 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
 
     if (uiState != nullptr && uiState->activeTab == 0)
     {
-        auto dropZone = juce::Rectangle<float>(14.0f, 58.0f, static_cast<float>(getWidth() - 28), 104.0f);
+        auto dropZone = juce::Rectangle<float>(14.0f, 58.0f, static_cast<float>(getWidth() - 28),
+                                               static_cast<float>(getDropZoneHeight()));
         g.setColour(isDragOver ? kRowSelected : kPanelBg);
         g.fillRoundedRectangle(dropZone, 8.0f);
 
@@ -725,7 +1318,6 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         const bool sampleValid = uiState->loadedSampleValid;
         const double sampleDur = uiState->loadedSampleDurationSec;
         const auto& sampleErr = uiState->loadedSampleError;
-        const auto& peaks = uiState->loadedWaveformPeaks;
 
         juce::Colour borderCol = gPal.border;
         if (isDragOver)
@@ -736,47 +1328,33 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         g.setColour(borderCol);
         g.drawRoundedRectangle(dropZone, 8.0f, (isDragOver || sampleFile.existsAsFile()) ? 1.8f : 1.0f);
 
-        auto topInfo = dropZone.reduced(14.0f, 8.0f).withTrimmedBottom(40.0f);
+        auto topInfo = dropZone.reduced(14.0f, 8.0f);
         if (sampleFile.existsAsFile())
         {
-            topInfo.removeFromLeft(46.0f); // space for inputPlayPauseBtn left of waveform
-            auto titleRect = topInfo.removeFromTop(20.0f).toNearestInt();
+            auto titleRect = topInfo.removeFromTop(22.0f).toNearestInt();
             g.setColour(sampleValid ? kAccentGreen : gPal.warning);
             g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
             juce::String durText = sampleDur > 0.0
-                                       ? (" (" + juce::String(sampleDur, 2) + "s)")
+                                       ? (" (" + formatTimeSec(sampleDur, sampleDur >= 60.0) + ")")
                                        : "";
+            juce::String selInfo = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
+                                       ? ("  |  Fragment: " + formatTimeRange(uiState->selectionStartSec,
+                                                                              uiState->selectionEndSec,
+                                                                              sampleDur))
+                                       : "  |  Drop another file to replace";
             juce::String headerLine = sampleValid
-                                          ? ("Loaded: " + sampleFile.getFileName() + durText + "  |  Drop another file to replace")
+                                          ? ("Loaded: " + sampleFile.getFileName() + durText + selInfo)
                                           : (sampleErr.isNotEmpty()
                                                  ? sampleErr
-                                                 : ("Too long: " + sampleFile.getFileName() + durText + " > 20s max - trim & replace"));
+                                                 : ("Unreadable audio: " + sampleFile.getFileName()));
             g.drawText(headerLine, titleRect, juce::Justification::centredLeft, true);
-
-            if (!peaks.empty() && topInfo.getHeight() >= 10.0f)
-            {
-                const int nBars = static_cast<int>(peaks.size());
-                const float barW = topInfo.getWidth() / static_cast<float>(nBars);
-                const float midY = topInfo.getCentreY();
-                const float halfH = juce::jmax(4.0f, topInfo.getHeight() * 0.45f);
-                g.setColour(sampleValid ? kAccent.withAlpha(0.75f) : gPal.warning.withAlpha(0.6f));
-                for (int i = 0; i < nBars; ++i)
-                {
-                    const float h = juce::jmax(2.0f, peaks[static_cast<size_t>(i)] * halfH * 2.0f);
-                    g.fillRoundedRectangle(topInfo.getX() + static_cast<float>(i) * barW,
-                                           midY - h * 0.5f,
-                                           juce::jmax(1.5f, barW - 1.5f),
-                                           h,
-                                           1.0f);
-                }
-            }
         }
         else
         {
             g.setColour(kTextMain);
             g.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
-            g.drawText("Drop Audio Sample Here (.wav / .mp3 / .flac, <= 20s)",
-                       topInfo.toNearestInt(), juce::Justification::centred);
+            g.drawText("Drop Audio Sample Here (.wav / .mp3 / .flac)",
+                       topInfo.withTrimmedBottom(34.0f).toNearestInt(), juce::Justification::centred);
         }
     }
 }
@@ -805,11 +1383,24 @@ void SerumFinderAudioProcessorEditor::resized()
 
     if (uiState == nullptr || uiState->activeTab == 0)
     {
-        auto dropBox = content.removeFromTop(104);
-        auto dropTop = dropBox.reduced(14, 8).withTrimmedBottom(40);
-        inputPlayPauseBtn.setBounds(dropTop.removeFromLeft(38).withSizeKeepingCentre(36, 36));
+        auto dropBox = content.removeFromTop(getDropZoneHeight());
+        auto inner = dropBox.reduced(14, 8);
+        inner.removeFromTop(22);  // title painted in paint()
+        auto waveRow = inner.removeFromTop(64);
+        auto playCol = waveRow.removeFromLeft(38);
+        playCol.removeFromTop(13);
+        inputPlayPauseBtn.setBounds(playCol.withSizeKeepingCentre(36, 36));
+        waveRow.removeFromLeft(8);
+        if (waveformSelector != nullptr)
+            waveformSelector->setBounds(waveRow);
 
-        auto dropButtons = dropBox.removeFromBottom(38).reduced(14, 4);
+        if (shouldShowLongAudioHint())
+        {
+            inner.removeFromTop(2);
+            longAudioHintLabel.setBounds(inner.removeFromTop(18));
+        }
+
+        auto dropButtons = dropBox.removeFromBottom(36).reduced(14, 4);
         browseAudioBtn.setBounds(dropButtons.removeFromLeft(140).reduced(2, 0));
         clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
         volumeSlider.setBounds(dropButtons.removeFromRight(165).reduced(2, 0));
@@ -879,6 +1470,10 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     for (auto* c : searchComps)
         c->setVisible(isSearch);
     inputPlayPauseBtn.setVisible(isSearch && uiState->loadedSampleFile.existsAsFile());
+    if (waveformSelector != nullptr)
+        waveformSelector->setVisible(isSearch && uiState->loadedSampleFile.existsAsFile()
+                                     && uiState->loadedSampleDurationSec > 0.0);
+    longAudioHintLabel.setVisible(shouldShowLongAudioHint());
 
     juce::Component* settingsComps[] = {
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,
@@ -979,7 +1574,8 @@ void SerumFinderAudioProcessorEditor::updatePlaybackIcons()
     resultsListBox.repaint();
 }
 
-void SerumFinderAudioProcessorEditor::togglePlayFile(const juce::File& file, const juce::String& displayLabel)
+void SerumFinderAudioProcessorEditor::togglePlayFile(
+    const juce::File& file, const juce::String& displayLabel, double startSec, double endSec)
 {
     auto full = file.getFullPathName();
     if (isPathCurrentlyPlaying(full))
@@ -991,7 +1587,7 @@ void SerumFinderAudioProcessorEditor::togglePlayFile(const juce::File& file, con
         return;
     }
 
-    if (!audioProcessor.playPreviewFile(file))
+    if (!audioProcessor.playPreviewFile(file, startSec, endSec))
     {
         uiState->currentlyPlayingPath.clear();
         setQueryInfo("Audio file missing or unreadable: " + full, SerumFinderAudioProcessor::UiState::InfoTone::Warning);
@@ -1002,6 +1598,42 @@ void SerumFinderAudioProcessorEditor::togglePlayFile(const juce::File& file, con
     uiState->currentlyPlayingPath = full;
     setQueryInfo("Playing " + displayLabel, SerumFinderAudioProcessor::UiState::InfoTone::Muted);
     updatePlaybackIcons();
+}
+
+void SerumFinderAudioProcessorEditor::seekAndPlayLoadedSample(double seekSec)
+{
+    if (uiState == nullptr || !uiState->loadedSampleFile.existsAsFile()
+        || !uiState->loadedSamplePlayable || uiState->loadedSampleDurationSec <= 0.0)
+        return;
+
+    const double dur = uiState->loadedSampleDurationSec;
+    const double selStart = (uiState->selectionEndSec > uiState->selectionStartSec)
+                                ? juce::jlimit(0.0, dur, uiState->selectionStartSec)
+                                : 0.0;
+    const double selEnd = (uiState->selectionEndSec > uiState->selectionStartSec)
+                              ? juce::jlimit(selStart, dur, uiState->selectionEndSec)
+                              : dur;
+    const double clampedSeek = juce::jlimit(selStart, selEnd, seekSec);
+    const juce::String full = uiState->loadedSampleFile.getFullPathName();
+    const bool wasPlayingLoaded = isPathCurrentlyPlaying(full);
+
+    if (!audioProcessor.playPreviewFile(uiState->loadedSampleFile, selStart, selEnd, clampedSeek))
+    {
+        uiState->currentlyPlayingPath.clear();
+        setQueryInfo("Audio file missing or unreadable: " + full, SerumFinderAudioProcessor::UiState::InfoTone::Warning);
+        updatePlaybackIcons();
+        return;
+    }
+
+    uiState->currentlyPlayingPath = full;
+    if (!wasPlayingLoaded)
+    {
+        juce::String label = uiState->loadedSampleFile.getFileName();
+        if (selEnd > selStart)
+            label += " [" + formatTimeRange(selStart, selEnd, dur) + "]";
+        setQueryInfo("Playing " + label, SerumFinderAudioProcessor::UiState::InfoTone::Muted);
+        updatePlaybackIcons();
+    }
 }
 
 void SerumFinderAudioProcessorEditor::playMatchAtRow(int row)
@@ -1048,15 +1680,23 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 {
     tickCounter++;
 
-    if (uiState->currentlyPlayingPath.isNotEmpty() && !audioProcessor.isPreviewPlaying())
+    if (uiState->currentlyPlayingPath.isNotEmpty())
     {
-        uiState->currentlyPlayingPath.clear();
-        updatePlaybackIcons();
+        const bool wasPlayingLoaded = (uiState->currentlyPlayingPath == uiState->loadedSampleFile.getFullPathName());
+        bool stoppedNow = false;
+        if (!audioProcessor.isPreviewPlaying())
+        {
+            uiState->currentlyPlayingPath.clear();
+            updatePlaybackIcons();
+            stoppedNow = true;
+        }
+        if ((wasPlayingLoaded || stoppedNow) && waveformSelector != nullptr && waveformSelector->isVisible())
+            waveformSelector->repaint();
     }
 
-    if (isIndexing && (tickCounter % 3 == 0))
+    if (isIndexing && (tickCounter % 18 == 0))
         pollIndexStatusAsync();
-    else if (tickCounter % 25 == 0)
+    else if (tickCounter % 150 == 0)
         updateBackendHealthAsync(false);
 }
 
@@ -1137,38 +1777,53 @@ void SerumFinderAudioProcessorEditor::setStatusInfo(const juce::String& text, Se
 void SerumFinderAudioProcessorEditor::syncSearchControlsFromState()
 {
     const bool hasFile = uiState->loadedSampleFile.existsAsFile();
+    const bool hasDuration = hasFile && uiState->loadedSampleDurationSec > 0.0;
+    const bool showHint = shouldShowLongAudioHint();
+    const bool hintVisibilityChanged = (longAudioHintLabel.isVisible() != showHint);
+
     clearInputBtn.setEnabled(hasFile);
     inputPlayPauseBtn.setEnabled(hasFile && uiState->loadedSamplePlayable);
     inputPlayPauseBtn.setVisible(uiState->activeTab == 0 && hasFile);
     inputPlayPauseBtn.setPlaying(hasFile && isPathCurrentlyPlaying(uiState->loadedSampleFile.getFullPathName()));
+    if (waveformSelector != nullptr)
+    {
+        waveformSelector->setVisible(uiState->activeTab == 0 && hasDuration);
+        waveformSelector->repaint();
+    }
+    longAudioHintLabel.setVisible(showHint);
+
     searchNowBtn.setButtonText(uiState->isSearching ? "Searching..." : "Search");
     searchNowBtn.setEnabled(hasFile && uiState->loadedSampleValid && !uiState->isSearching);
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
     queryInfoLabel.setText(uiState->queryInfoText, juce::dontSendNotification);
     resultsListBox.updateContent();
     resultsListBox.repaint();
+    if (hintVisibilityChanged)
+        resized();
     repaint();
 }
 
 void SerumFinderAudioProcessorEditor::clearLoadedSample()
 {
-    audioProcessor.stopPreview();
+    audioProcessor.stopPreview(true);
     uiState->currentlyPlayingPath.clear();
     uiState->searchGeneration++;
     uiState->isSearching = false;
     uiState->loadedSampleFile = juce::File();
     uiState->loadedSampleDurationSec = 0.0;
+    uiState->selectionStartSec = 0.0;
+    uiState->selectionEndSec = 0.0;
     uiState->loadedSampleValid = false;
     uiState->loadedSamplePlayable = false;
     uiState->loadedSampleError.clear();
     uiState->loadedWaveformPeaks.clear();
     uiState->matches.clear();
-    uiState->queryInfoText = "Drop any sample (<= 20s) from Explorer or your DAW browser.";
+    uiState->queryInfoText = "Drop any sample from Explorer or your DAW browser.";
     uiState->queryInfoTone = SerumFinderAudioProcessor::UiState::InfoTone::Muted;
     syncSearchControlsFromState();
 }
 
-void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& file)
+void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& file, bool resetSelection)
 {
     uiState->loadedSampleFile = file;
     uiState->loadedSampleDurationSec = 0.0;
@@ -1181,6 +1836,8 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
     {
         uiState->loadedSampleValid = false;
         uiState->loadedSampleError = "Empty file: " + file.getFileName() + " (0 bytes)";
+        uiState->selectionStartSec = 0.0;
+        uiState->selectionEndSec = 0.0;
         return;
     }
 
@@ -1188,15 +1845,31 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
     {
         if (reader->sampleRate > 0.0 && reader->lengthInSamples > 0)
         {
+            const double dur = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
             uiState->loadedSamplePlayable = true;
-            uiState->loadedSampleDurationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
-            if (uiState->loadedSampleDurationSec > 20.0)
-                uiState->loadedSampleValid = false;
+            uiState->loadedSampleDurationSec = dur;
 
-            const int numBars = 96;
+            const double minLen = juce::jmin(dur, kMinSelectionSec);
+            const double maxLen = juce::jmin(dur, kMaxSelectionSec);
+            if (resetSelection || uiState->selectionEndSec <= uiState->selectionStartSec)
+            {
+                uiState->selectionStartSec = 0.0;
+                uiState->selectionEndSec = juce::jmin(dur, kDefaultSelectionSec);
+            }
+            else
+            {
+                double s = juce::jlimit(0.0, juce::jmax(0.0, dur - minLen), uiState->selectionStartSec);
+                double e = juce::jlimit(juce::jmin(dur, s + minLen), juce::jmin(dur, s + maxLen), uiState->selectionEndSec);
+                if (e - s < minLen)
+                    s = juce::jmax(0.0, e - minLen);
+                uiState->selectionStartSec = s;
+                uiState->selectionEndSec = e;
+            }
+
+            const int numBars = 192;
             const juce::int64 totalSamples = reader->lengthInSamples;
             const juce::int64 step = juce::jmax<juce::int64>(1, totalSamples / numBars);
-            const int chunkSize = static_cast<int>(juce::jmin<juce::int64>(step, 2048));
+            const int chunkSize = static_cast<int>(juce::jmin<juce::int64>(step, 1024));
             juce::AudioBuffer<float> tmpBuf(1, chunkSize);
             uiState->loadedWaveformPeaks.reserve(numBars);
             for (int b = 0; b < numBars; ++b)
@@ -1214,7 +1887,14 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
         {
             uiState->loadedSampleValid = false;
             uiState->loadedSampleError = "Unreadable audio: " + file.getFileName() + " (0 samples)";
+            uiState->selectionStartSec = 0.0;
+            uiState->selectionEndSec = 0.0;
         }
+    }
+    else
+    {
+        uiState->selectionStartSec = 0.0;
+        uiState->selectionEndSec = 0.0;
     }
 }
 
@@ -1223,7 +1903,9 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     if (!file.existsAsFile())
         return;
 
-    analyzeLoadedSampleFile(file);
+    audioProcessor.stopPreview(true);
+    uiState->currentlyPlayingPath.clear();
+    analyzeLoadedSampleFile(file, true);
 
     if (!uiState->loadedSampleValid)
     {
@@ -1233,10 +1915,8 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
         }
         else
         {
-            setQueryInfo(
-                "Sample is too long (" + juce::String(uiState->loadedSampleDurationSec, 1)
-                    + "s). Max allowed is 20s - please trim it to avoid bugs.",
-                SerumFinderAudioProcessor::UiState::InfoTone::Warning);
+            setQueryInfo("Unreadable audio: " + file.getFileName(),
+                         SerumFinderAudioProcessor::UiState::InfoTone::Warning);
         }
         syncSearchControlsFromState();
         return;
@@ -1264,24 +1944,36 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     const juce::String synthFilter = (filterId == 2) ? "serum1" : (filterId == 3 ? "serum2" : "all");
     const bool excludeArps = excludeArpsToggle.getToggleState();
 
+    const double sampleDur = uiState->loadedSampleDurationSec;
+    const double startSec = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
+                                ? uiState->selectionStartSec
+                                : -1.0;
+    const double endSec = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
+                              ? uiState->selectionEndSec
+                              : -1.0;
+    const juce::String rangeLabel = (endSec > startSec)
+                                        ? (" [" + formatTimeRange(startSec, endSec, sampleDur) + "]")
+                                        : "";
+
     uiState->synthFilterId = filterId;
     uiState->excludeArps = excludeArps;
     uiState->topK = topK;
     uiState->isSearching = true;
     const juce::uint64 gen = ++uiState->searchGeneration;
-    setQueryInfo("Analyzing timbre & searching: " + file.getFileName() + "...", SerumFinderAudioProcessor::UiState::InfoTone::Muted);
+    setQueryInfo("Analyzing timbre & searching: " + file.getFileName() + rangeLabel + "...",
+                 SerumFinderAudioProcessor::UiState::InfoTone::Muted);
     syncSearchControlsFromState();
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, gen] {
+    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, startSec, endSec, rangeLabel, gen] {
         // Keep running even if the DAW closes/hides the editor while the user opens Serum.
         client->ensureBackendStarted();
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
         juce::String err;
-        bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, results, indexedTotal, err);
+        bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, startSec, endSec, results, indexedTotal, err);
 
-        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, gen] {
+        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, rangeLabel, gen] {
             if (state->searchGeneration != gen)
                 return;
             state->isSearching = false;
@@ -1300,7 +1992,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                                            + "). Index libraries in the second tab first.";
                 else
                     state->queryInfoText = "Top " + juce::String(results.size())
-                                           + " timbre matches for " + file.getFileName()
+                                           + " timbre matches for " + file.getFileName() + rangeLabel
                                            + " (drag :: Drag into Serum)";
             }
             if (safeThis != nullptr)
