@@ -1,0 +1,65 @@
+#!/bin/sh
+# Serum Finder pre-push guard (enable once per clone: git config core.hooksPath .githooks)
+#  1. Refuses to push if build outputs (installers, plugin bundles) are tracked by git.
+#  2. On Windows, refuses to push installer-affecting changes while the local
+#     SerumFinderSetup.exe is older than those sources (rebuild with scripts/build_windows.ps1).
+# macOS builds cannot be made locally here: GitHub Actions rebuilds them on push; check the run.
+
+ZERO=0000000000000000000000000000000000000000
+PAYLOAD_PATHS="plugin src models config.py server.py index_library.py requirements.txt"
+fail=0
+
+tracked=$(git ls-files | grep -iE '(^|/)(SerumFinderSetup[^/]*\.exe|[^/]*\.(dmg|pkg|msi))$|\.(vst3|component|app)/|(^|/)(dist|release-assets)/|(^|/)payload\.(zip|rc)$')
+if [ -n "$tracked" ]; then
+    echo "pre-push: build outputs are tracked by git and must not be pushed:" >&2
+    echo "$tracked" | sed 's/^/    /' >&2
+    echo "  Fix: git rm -r --cached <path> && git commit" >&2
+    fail=1
+fi
+
+touches_payload=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$ZERO" ] && continue
+    if [ "$remote_sha" = "$ZERO" ]; then
+        range="$local_sha --not --remotes"
+    else
+        range="$remote_sha..$local_sha"
+    fi
+    # shellcheck disable=SC2086
+    if [ -n "$(git log --format=%H $range -- $PAYLOAD_PATHS 2>/dev/null | head -1)" ]; then
+        touches_payload=1
+    fi
+done
+
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) on_windows=1 ;;
+    *) on_windows=0 ;;
+esac
+
+if [ "$touches_payload" = 1 ] && [ "$on_windows" = 1 ]; then
+    # shellcheck disable=SC2086
+    if [ -n "$(git status --porcelain -- $PAYLOAD_PATHS)" ]; then
+        echo "pre-push: uncommitted changes in installer sources; commit or stash them, then rebuild." >&2
+        fail=1
+    elif [ ! -f SerumFinderSetup.exe ]; then
+        echo "pre-push: SerumFinderSetup.exe not found; build it first:" >&2
+        echo "    powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1" >&2
+        fail=1
+    else
+        # shellcheck disable=SC2086
+        newer=$(git ls-files -z -- $PAYLOAD_PATHS | xargs -0 -I{} find {} -prune -newer SerumFinderSetup.exe 2>/dev/null | head -5)
+        if [ -n "$newer" ]; then
+            echo "pre-push: SerumFinderSetup.exe is older than installer sources, e.g.:" >&2
+            echo "$newer" | sed 's/^/    /' >&2
+            echo "  Rebuild and re-test: powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1" >&2
+            fail=1
+        fi
+    fi
+fi
+
+if [ "$touches_payload" = 1 ]; then
+    echo "pre-push: installer sources changed; after pushing, confirm the 'Build Installers (Windows & macOS)'" >&2
+    echo "  GitHub Actions run succeeds (macOS can only be built there)." >&2
+fi
+
+exit $fail

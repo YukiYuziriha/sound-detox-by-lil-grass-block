@@ -20,6 +20,12 @@ on:
   pull_request:
     paths:
       - "plugin/**"
+      - "src/**"
+      - "models/**"
+      - "config.py"
+      - "server.py"
+      - "index_library.py"
+      - "requirements.txt"
       - "scripts/build_macos.sh"
       - ".github/workflows/build-installers.yml"
   release:
@@ -65,7 +71,9 @@ jobs:
           assert "payload_version.txt" in names
           assert "models/timbre_encoder_v2.onnx" in names
           assert "server.py" in names
-          assert any(n.startswith("Serum Finder.vst3/") for n in names)
+          assert any(n.startswith("Serum Finder.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
+          mac = [n for n in names if n.startswith("Serum Finder.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
+          assert not mac, f"macOS artifacts leaked into Windows payload.zip: {mac[:10]}"
           print(f"Verified SerumFinderSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
 
       - name: Upload Windows installer artifact

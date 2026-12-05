@@ -106,8 +106,18 @@ cmake -S plugin -B plugin/build -G "Visual Studio 18 2026" -A x64 -DFETCHCONTENT
 cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup --parallel
 ```
 
-The build copies `SerumFinderSetup.exe` and `Serum Finder.vst3` into the project root. Logo PNG/ICO
+Or do both steps and verify the embedded payload in one go:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+```
+
+The build copies `SerumFinderSetup.exe` and `Serum Finder.vst3` into the project root for local
+testing; both are git-ignored (released installers come from GitHub Actions). Logo PNG/ICO
 files are generated from the mark geometry by `plugin/Resources/make_icons.py` (needs Pillow).
+
+Contributors: enable the pre-push guard once per clone with `git config core.hooksPath .githooks`
+(see [AGENTS.md](AGENTS.md)).
 
 ## Install (macOS)
 
