@@ -23,9 +23,12 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: write
+
 jobs:
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,7 +54,19 @@ jobs:
             dist/macos/Serum Finder.vst3
             dist/macos/Serum Finder.component
 
-      - name: Attach DMG to GitHub Release
+      - name: Publish rolling macOS DMG release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: macos-latest
+          name: macOS Installer (Latest)
+          body: |
+            Universal (`arm64` + `x86_64`) macOS installer (`SerumFinderSetup-macOS.dmg`) built from `${{ github.sha }}`.
+
+            First launch note: because this build is ad-hoc signed, right-click `SerumFinderSetup.app` -> **Open** (or run `xattr -cr /Applications/SerumFinderSetup.app`).
+          files: dist/macos/SerumFinderSetup-macOS.dmg
+
+      - name: Attach DMG to tagged/published GitHub Release
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
