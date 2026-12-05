@@ -273,12 +273,28 @@ def _run_baseline(args: argparse.Namespace) -> int:
     for it in items:
         qpath = args.samples_dir / it["file"]
         if args.truncate_sec:
-            y_full = F.load_mono(qpath, sr=engine.cfg.sample_rate)
-            y_short = _truncate_active_audio(y_full, engine.cfg.sample_rate, float(args.truncate_sec))
-            scores = engine.score_all(y_short, sr=engine.cfg.sample_rate)
+            import tempfile
+            import soundfile as sf
+
+            y_full = F.load_mono(qpath, sr=F.FEATURE_SR)
+            y_short = _truncate_active_audio(y_full, F.FEATURE_SR, float(args.truncate_sec))
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            try:
+                sf.write(str(tmp_path), y_short, F.FEATURE_SR)
+                scores = engine.score_all(tmp_path)
+                scores_target_path = tmp_path
+                scores_pool = scores[valid]
+                cq_path = tmp_path
+                if args.cache_clap:
+                    cq = engine.embedder.embed_file(cq_path, apply_dereverb=False).astype(np.float32)
+            finally:
+                tmp_path.unlink(missing_ok=True)
         else:
             scores = engine.score_all(qpath)
-        scores_pool = scores[valid]
+            scores_pool = scores[valid]
+            if args.cache_clap:
+                cq = engine.embedder.embed_file(qpath, apply_dereverb=False).astype(np.float32)
         rank, best_loc, own_sc = _group_rank(scores_pool, pool_gids, it["group_id"])
         best_item = presets[int(valid[best_loc])]
         row = {
@@ -295,7 +311,6 @@ def _run_baseline(args: argparse.Namespace) -> int:
         )
 
         if args.cache_clap:
-            cq = engine.embedder.embed_file(qpath, apply_dereverb=False).astype(np.float32)
             clap_vecs.append(cq)
             clap_files.append(it["file"])
 

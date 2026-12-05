@@ -23,7 +23,7 @@ matching runs in a local Python service (FastAPI) that the plugin starts on its 
    (`laion/clap-htsat-unfused`).
 2. **Search.** The dropped sample is scored across the custom 1.7M-param ONNX timbre encoder (`1.0`),
    pitch-shift-tolerant CQT spectrogram fingerprint (`0.25`), and register-aware pretrained CLAP
-   similarity (`0.08..0.30`). A warm search takes ~0.3–0.4 s.
+   similarity (`0.08..0.30`). A warm search takes ~0.49 s across ~7.6k presets (~0.3 s on 4k presets).
 3. **Duplicates.** Identical presets (same file, same Serum 1 chunk or Serum 2 parameter tree, or
    near-identical fingerprints) are collapsed into one result, shown as "also in: ...".
 
@@ -54,9 +54,13 @@ Benchmarks (`timbre_encoder_v2.onnx`, `10` anchors, `1.0 / 0.25 / 0.08..0.30` bl
 | Bass presets played low (A0..D#2, `n=200`, pool `3,749`) | **96.0%** | **99.5%** | **99.5%** |
 | Real-world contexts (`melody / chord / drums / cut tail`, `n=119`, pool `3,749`) | **84.9%** | **96.6%** | **98.3%** |
 | Held-out complex Serum 2 packs (`combined_full`, `n=200`, pool `3,949`) | **94.0%** | **99.0%** | **99.5%** |
-| User real samples (`n=22`, pool `3,749`) | **95.5%** | **100.0%** | **100.0%** |
+| Live full library (`FEATURE_VERSION=5`, `n=200`, pool `7,248`) | **94.0%** | **97.0%** | **97.5%** |
+| Live bass-low (`FEATURE_VERSION=5`, `n=200`, pool `7,248`) | **96.0%** | **99.5%** | **99.5%** |
+| User real samples (`n=22`, pool `3,749` Blend) | **95.5%** | **100.0%** | **100.0%** |
+| User real samples (`n=45`, live `FEATURE_VERSION=5`, pool `7,260`) | **97.8%** | **97.8%** | **97.8%** |
+| User real samples, short `0.35 s` (`n=45`, live pool `7,260`) | **95.6%** | **97.8%** | **97.8%** |
 
-All benchmarks use zero-leakage pack/vendor splits; single-query ONNX inference takes ~11 ms on CPU (8 threads).
+All benchmarks use zero-leakage pack/vendor splits; single-query ONNX inference takes ~11.4 ms on CPU (8 threads). Full training and evaluation logs are in [docs/MODEL_TRAINING_V2.md](docs/MODEL_TRAINING_V2.md) (and v1 history in [docs/MODEL_TRAINING.md](docs/MODEL_TRAINING.md)).
 
 ## Install (Windows)
 
