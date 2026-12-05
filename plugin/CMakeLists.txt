@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
-project(SerumFinder VERSION 1.0.0 LANGUAGES CXX)
+if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment version")
+endif()
+project(SerumFinder VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,9 +41,16 @@ juce_add_binary_data(SerumFinderAssets
 )
 set_target_properties(SerumFinderAssets PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# 1. Synth / Instrument VST3 (loads in FL Studio Channel Rack alongside Serum / Serum 2)
+if(APPLE)
+    set(SF_PLUGIN_FORMATS AU VST3 Standalone)
+else()
+    set(SF_PLUGIN_FORMATS VST3 Standalone)
+endif()
+
+# 1. Synth / Instrument plugin (loads in DAW Channel Rack / Instrument track alongside Serum / Serum 2)
 juce_add_plugin(SerumFinder
     COMPANY_NAME "SerumFinder"
+    BUNDLE_ID "com.serumfinder.plugin"
     IS_SYNTH TRUE
     NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT FALSE
@@ -50,9 +60,9 @@ juce_add_plugin(SerumFinder
     PLUGIN_MANUFACTURER_CODE Srfm
     PLUGIN_CODE Srf1
     VST3_CATEGORIES Instrument Synth Tools
-    FORMATS VST3 Standalone  # Standalone is for UI checks only; the installer ships the VST3
+    FORMATS ${SF_PLUGIN_FORMATS}  # Standalone is for UI checks only; the installer ships VST3 (and AU on macOS)
     PRODUCT_NAME "Serum Finder"
-    ICON_BIG "${SERUM_FINDER_ICON}"     # also becomes Plugin.ico + desktop.ini in the .vst3 bundle
+    ICON_BIG "${SERUM_FINDER_ICON}"     # also becomes Plugin.ico + desktop.ini in the .vst3 bundle / .icns on macOS
     ICON_SMALL "${SERUM_FINDER_ICON}"
 )
 
@@ -78,11 +88,12 @@ target_link_libraries(SerumFinder
         juce::juce_recommended_warning_flags
 )
 
-# 2. Minimalist Native Windows GUI Installer (SerumFinderSetup.exe)
+# 2. Minimalist Native GUI Installer (SerumFinderSetup.exe on Windows, SerumFinderSetup.app on macOS)
 juce_add_gui_app(SerumFinderSetup
     COMPANY_NAME "SerumFinder"
+    BUNDLE_ID "com.serumfinder.setup"
     PRODUCT_NAME "SerumFinderSetup"
-    ICON_BIG "${SERUM_FINDER_ICON}"     # exe icon (Explorer, taskbar, title bar)
+    ICON_BIG "${SERUM_FINDER_ICON}"     # exe / app bundle icon
     ICON_SMALL "${SERUM_FINDER_ICON}"
 )
 
@@ -163,20 +174,61 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/SerumFinderSetup_artefacts/JuceLibraryCode/SerumFinderSetup_resources.rc"
         PROPERTIES OBJECT_DEPENDS "${SF_PAYLOAD_ZIP};${SF_PAYLOAD_RC}"
     )
+
+    add_custom_command(TARGET SerumFinderSetup POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:SerumFinderSetup>
+            "${CMAKE_CURRENT_SOURCE_DIR}/../SerumFinderSetup.exe"
+        COMMENT "Copying SerumFinderSetup.exe to project root"
+    )
+
+    # The installer falls back to "Serum Finder.vst3" next to itself when plugin/build is absent
+    # (fresh clone), so keep a copy of the built bundle in the project root as well.
+    add_custom_command(TARGET SerumFinder_VST3 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Serum Finder.vst3"
+        COMMENT "Copying Serum Finder.vst3 to project root"
+    )
+elseif(APPLE)
+    set(SF_LOCAL_VENV_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/bin/python3")
+    if(EXISTS "${SF_LOCAL_VENV_PYTHON}")
+        set(SF_PYTHON_EXECUTABLE "${SF_LOCAL_VENV_PYTHON}")
+    else()
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(SF_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}")
+    endif()
+
+    set(SF_PAYLOAD_ZIP "${CMAKE_CURRENT_BINARY_DIR}/payload.zip")
+    file(GLOB SF_PY_SRC_INPUTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../src/*.py")
+    add_custom_target(SerumFinderPayload
+        COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            --vst3-dir "$<TARGET_BUNDLE_DIR:SerumFinder_VST3>"
+            --au-dir "$<TARGET_BUNDLE_DIR:SerumFinder_AU>"
+            --out-zip "${SF_PAYLOAD_ZIP}"
+        DEPENDS
+            SerumFinder_VST3
+            SerumFinder_AU
+            "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../requirements.txt"
+            ${SF_PY_SRC_INPUTS}
+        BYPRODUCTS "${SF_PAYLOAD_ZIP}"
+        COMMENT "Packing standalone payload.zip for SerumFinderSetup.app"
+        VERBATIM
+    )
+
+    add_dependencies(SerumFinderSetup SerumFinderPayload)
+    add_custom_command(TARGET SerumFinderSetup POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "$<TARGET_BUNDLE_CONTENT_DIR:SerumFinderSetup>/Resources"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${SF_PAYLOAD_ZIP}"
+            "$<TARGET_BUNDLE_CONTENT_DIR:SerumFinderSetup>/Resources/payload.zip"
+        COMMENT "Embedding payload.zip into SerumFinderSetup.app/Contents/Resources"
+    )
 endif()
-
-add_custom_command(TARGET SerumFinderSetup POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_FILE:SerumFinderSetup>
-        "${CMAKE_CURRENT_SOURCE_DIR}/../SerumFinderSetup.exe"
-    COMMENT "Copying SerumFinderSetup.exe to project root"
-)
-
-# The installer falls back to "Serum Finder.vst3" next to itself when plugin/build is absent
-# (fresh clone), so keep a copy of the built bundle in the project root as well.
-add_custom_command(TARGET SerumFinder_VST3 POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
-        "${CMAKE_CURRENT_SOURCE_DIR}/../Serum Finder.vst3"
-    COMMENT "Copying Serum Finder.vst3 to project root"
-)

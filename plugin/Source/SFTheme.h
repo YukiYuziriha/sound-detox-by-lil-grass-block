@@ -72,11 +72,18 @@ const juce::Colour subtitleOnLight { 0xff4a4d57 };
 const juce::Colour subtitleOnDark { 0xffa0a3ad };
 } // namespace brand
 
+inline juce::File appDataDir()
+{
+    auto base = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+#if JUCE_MAC
+    base = base.getChildFile("Application Support");
+#endif
+    return base.getChildFile("SerumFinder");
+}
+
 inline juce::File uiSettingsFile()
 {
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("SerumFinder")
-        .getChildFile("ui.json");
+    return appDataDir().getChildFile("ui.json");
 }
 
 inline bool loadDarkPreference()

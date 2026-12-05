@@ -12,6 +12,8 @@ test_init.wav
 *.wav
 !assets/*.wav
 plugin/build/
+plugin/build-macos/
 plugin/_deps/
 plugin/CMakeUserPresets.json
+dist/
 docs/

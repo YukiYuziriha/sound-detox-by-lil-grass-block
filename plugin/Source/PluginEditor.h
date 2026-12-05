@@ -203,7 +203,11 @@ private:
     juce::ListBox resultsListBox;
 
     // Settings & Indexer view controls
+#if JUCE_MAC
+    juce::Label s1PluginLbl { {}, "Serum 1 Plugin (.vst/.vst3):" };
+#else
     juce::Label s1PluginLbl { {}, "Serum 1 Plugin (.dll/.vst3):" };
+#endif
     juce::TextEditor s1PluginEdit;
     juce::TextButton s1PluginBrowse { "..." };
 

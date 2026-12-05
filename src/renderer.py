@@ -52,11 +52,8 @@ def resolve_vst3_path(plugin_path: Path) -> Path:
                 if matches:
                     return matches[0]
         elif sys.platform == "darwin":
-            macos_dir = plugin_path / "Contents" / "MacOS"
-            if macos_dir.is_dir():
-                files = [p for p in sorted(macos_dir.iterdir()) if p.is_file()]
-                if files:
-                    return files[0]
+            # macOS .vst3 / .vst packages are bundles; pedalboard & dawdreamer load the bundle path directly
+            return plugin_path
         else:
             linux_dir = plugin_path / "Contents" / "x86_64-linux"
             if linux_dir.is_dir():
@@ -224,7 +221,7 @@ class BatchHostSession:
             self._engine = dd.RenderEngine(self.sample_rate, 512)
             self._synth = self._engine.make_plugin_processor("serum2", str(self.plugin_path))
             self._engine.load_graph([(self._synth, [])])
-        elif ext == ".dll":
+        elif ext in (".dll", ".vst"):
             import dawdreamer as dd
 
             self._mode = "dawdreamer_vst2"

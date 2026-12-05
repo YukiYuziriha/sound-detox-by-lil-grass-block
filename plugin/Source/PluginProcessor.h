@@ -32,7 +32,11 @@ public:
         juce::Array<SearchMatch> matches;
         bool isSearching { false };
         juce::uint64 searchGeneration { 0 };
+#if JUCE_MAC
+        juce::String queryInfoText { "Drop any sample from Finder or your DAW browser." };
+#else
         juce::String queryInfoText { "Drop any sample from Explorer or your DAW browser." };
+#endif
         InfoTone queryInfoTone { InfoTone::Muted };
 
         juce::String currentlyPlayingPath;

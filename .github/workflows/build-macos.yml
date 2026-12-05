@@ -1,0 +1,58 @@
+name: Build macOS Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugin/**"
+      - "src/**"
+      - "models/**"
+      - "config.py"
+      - "server.py"
+      - "index_library.py"
+      - "requirements.txt"
+      - "scripts/build_macos.sh"
+      - ".github/workflows/build-macos.yml"
+  pull_request:
+    paths:
+      - "plugin/**"
+      - "scripts/build_macos.sh"
+      - ".github/workflows/build-macos.yml"
+  release:
+    types: [published]
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Build Universal macOS VST3, AU, and DMG installer
+        run: bash scripts/build_macos.sh
+
+      - name: Upload macOS DMG & bundles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerumFinder-macOS
+          path: |
+            dist/macos/SerumFinderSetup-macOS.dmg
+            dist/macos/SerumFinderSetup.app
+            dist/macos/Serum Finder.vst3
+            dist/macos/Serum Finder.component
+
+      - name: Attach DMG to GitHub Release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/macos/SerumFinderSetup-macOS.dmg

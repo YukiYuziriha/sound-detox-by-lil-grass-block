@@ -948,6 +948,101 @@ class TestBugFixes(unittest.TestCase):
                 srv.sys.stderr = orig_err
                 srv._MAX_SERVER_LOG_BYTES = orig_max
 
+    def test_macos_resolve_vst3_path_and_detect_default_paths(self) -> None:
+        from src import renderer as rnd_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vst3_bundle = root / "Library" / "Audio" / "Plug-Ins" / "VST3" / "Serum.vst3"
+            (vst3_bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (vst3_bundle / "Contents" / "MacOS" / "Serum").write_bytes(b"macho")
+            vst_bundle = root / "Library" / "Audio" / "Plug-Ins" / "VST" / "Serum.vst"
+            (vst_bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (vst_bundle / "Contents" / "MacOS" / "Serum").write_bytes(b"macho")
+
+            with mock.patch.object(rnd_mod.sys, "platform", "darwin"):
+                self.assertEqual(rnd_mod.resolve_vst3_path(vst3_bundle), vst3_bundle)
+                self.assertEqual(rnd_mod.resolve_vst3_path(vst_bundle), vst_bundle)
+
+            s2_bundle = root / "Library" / "Audio" / "Plug-Ins" / "VST3" / "Serum2.vst3"
+            (s2_bundle / "Contents" / "MacOS").mkdir(parents=True)
+            s1_presets = root / "Library" / "Audio" / "Presets" / "Xfer Records" / "Serum Presets" / "Presets"
+            s2_presets = root / "Library" / "Audio" / "Presets" / "Xfer Records" / "Serum 2 Presets" / "Presets"
+            s1_presets.mkdir(parents=True)
+            s2_presets.mkdir(parents=True)
+
+            orig_path = cfg_mod.Path
+
+            def _mapped_path(p: str) -> Path:
+                if p.startswith("/Library/"):
+                    return root / p.lstrip("/")
+                return orig_path(p)
+
+            _mapped_path.home = lambda: root / "Users" / "tester"  # type: ignore[attr-defined]
+
+            with (
+                mock.patch.object(cfg_mod.sys, "platform", "darwin"),
+                mock.patch.object(cfg_mod, "Path", _mapped_path),
+            ):
+                detected = cfg_mod.detect_default_paths()
+
+            self.assertEqual(Path(detected["serum1_plugin_path"]), vst_bundle)
+            self.assertEqual(Path(detected["serum2_plugin_path"]), s2_bundle)
+            libs = {item["synth"]: Path(item["path"]) for item in detected["preset_libraries"]}
+            self.assertEqual(libs["serum1"], s1_presets)
+            self.assertEqual(libs["serum2"], s2_presets)
+
+    def test_pack_payload_macos_au_and_vst3_without_rc(self) -> None:
+        import importlib.util
+        import subprocess
+        import zipfile
+
+        repo_root = Path(__file__).resolve().parent.parent
+        pack_script = repo_root / "plugin" / "Installer" / "pack_payload.py"
+        spec = importlib.util.spec_from_file_location("pack_payload", pack_script)
+        assert spec is not None and spec.loader is not None
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vst3 = tmp / "Serum Finder.vst3"
+            au = tmp / "Serum Finder.component"
+            (vst3 / "Contents" / "MacOS").mkdir(parents=True)
+            (au / "Contents" / "MacOS").mkdir(parents=True)
+            (vst3 / "Contents" / "MacOS" / "Serum Finder").write_bytes(b"vst3bin")
+            (vst3 / "Contents" / ".DS_Store").write_bytes(b"junk")
+            (au / "Contents" / "MacOS" / "Serum Finder").write_bytes(b"aubin")
+            out_zip = tmp / "payload.zip"
+
+            cmd = [
+                srv.sys.executable,
+                str(pack_script),
+                "--repo-root",
+                str(repo_root),
+                "--vst3-dir",
+                str(vst3),
+                "--au-dir",
+                str(au),
+                "--out-zip",
+                str(out_zip),
+            ]
+            res1 = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            self.assertIn("Packed standalone payload:", res1.stdout)
+            self.assertTrue(out_zip.is_file())
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("Serum Finder.vst3/Contents/MacOS/Serum Finder", names)
+                self.assertIn("Serum Finder.component/Contents/MacOS/Serum Finder", names)
+                self.assertIn("payload_version.txt", names)
+                self.assertIn("models/timbre_encoder_v2.onnx", names)
+                self.assertNotIn("Serum Finder.vst3/Contents/.DS_Store", names)
+                zi = zf.getinfo("Serum Finder.vst3/Contents/MacOS/Serum Finder")
+                self.assertNotEqual((zi.external_attr >> 16) & 0o777, 0)
+
+            # Second run with unchanged inputs must hit the incremental up-to-date fast path
+            res2 = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            self.assertIn("Standalone payload up to date:", res2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

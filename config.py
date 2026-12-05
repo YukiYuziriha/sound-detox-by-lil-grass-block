@@ -65,6 +65,8 @@ class AppConfig:
             return self.serum1_plugin_path
         if self.serum2_plugin_path is not None:
             return self.serum2_plugin_path
+        if sys.platform == "darwin":
+            return Path("/Library/Audio/Plug-Ins/VST3/Serum.vst3")
         return Path("C:/Program Files/Common Files/VST3/Xfer/Serum.vst3")
 
     def effective_render_workers(self) -> int:
@@ -217,13 +219,21 @@ def detect_default_paths() -> dict[str, Any]:
             common_vst3 / "Xfer" / "Serum2.vst3",
         ]
     elif sys.platform == "darwin":
-        audio_plugs = Path("/Library/Audio/Plug-Ins")
+        audio_plugs_sys = Path("/Library/Audio/Plug-Ins")
+        audio_plugs_usr = Path.home() / "Library" / "Audio" / "Plug-Ins"
         serum1_candidates = [
-            audio_plugs / "VST3" / "Serum.vst3",
-            audio_plugs / "VST" / "Serum.vst",
+            audio_plugs_sys / "VST" / "Serum.vst",
+            audio_plugs_sys / "VST3" / "Serum.vst3",
+            audio_plugs_sys / "VST3" / "Xfer" / "Serum.vst3",
+            audio_plugs_usr / "VST" / "Serum.vst",
+            audio_plugs_usr / "VST3" / "Serum.vst3",
+            audio_plugs_usr / "VST3" / "Xfer" / "Serum.vst3",
         ]
         serum2_candidates = [
-            audio_plugs / "VST3" / "Serum2.vst3",
+            audio_plugs_sys / "VST3" / "Serum2.vst3",
+            audio_plugs_sys / "VST3" / "Xfer" / "Serum2.vst3",
+            audio_plugs_usr / "VST3" / "Serum2.vst3",
+            audio_plugs_usr / "VST3" / "Xfer" / "Serum2.vst3",
         ]
     else:
         serum1_candidates = [Path.home() / ".vst3" / "Serum.vst3", Path("/usr/lib/vst3/Serum.vst3")]
@@ -233,7 +243,34 @@ def detect_default_paths() -> dict[str, Any]:
     serum2_plugin = next((p for p in serum2_candidates if p.exists()), None)
 
     libraries: list[dict[str, Any]] = []
-    s1_presets = _find_docs_subdir("Xfer", "Serum Presets", "Presets")
+    if sys.platform == "darwin":
+        s1_presets = next(
+            (
+                p
+                for p in (
+                    Path("/Library/Audio/Presets/Xfer Records/Serum Presets/Presets"),
+                    Path.home() / "Library" / "Audio" / "Presets" / "Xfer Records" / "Serum Presets" / "Presets",
+                    _find_docs_subdir("Xfer", "Serum Presets", "Presets"),
+                )
+                if p is not None and p.is_dir()
+            ),
+            None,
+        )
+        s2_presets = next(
+            (
+                p
+                for p in (
+                    Path("/Library/Audio/Presets/Xfer Records/Serum 2 Presets/Presets"),
+                    Path.home() / "Library" / "Audio" / "Presets" / "Xfer Records" / "Serum 2 Presets" / "Presets",
+                    _find_docs_subdir("Xfer", "Serum 2 Presets", "Presets"),
+                )
+                if p is not None and p.is_dir()
+            ),
+            None,
+        )
+    else:
+        s1_presets = _find_docs_subdir("Xfer", "Serum Presets", "Presets")
+        s2_presets = _find_docs_subdir("Xfer", "Serum 2 Presets", "Presets")
     if s1_presets is not None:
         libraries.append(
             {
@@ -243,7 +280,6 @@ def detect_default_paths() -> dict[str, Any]:
                 "enabled": True,
             }
         )
-    s2_presets = _find_docs_subdir("Xfer", "Serum 2 Presets", "Presets")
     if s2_presets is not None:
         libraries.append(
             {

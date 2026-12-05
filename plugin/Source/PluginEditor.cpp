@@ -1279,8 +1279,13 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         addChildComponent(*ed);
     }
 
+#if JUCE_MAC
+    s1PluginBrowse.onClick = [this] { browseForFile(s1PluginEdit, "Select Serum 1 Plugin", "*.vst;*.vst3"); };
+    s2PluginBrowse.onClick = [this] { browseForFile(s2PluginEdit, "Select Serum2.vst3 Bundle", "*.vst3"); };
+#else
     s1PluginBrowse.onClick = [this] { browseForFile(s1PluginEdit, "Select Serum 1 Plugin", "*.dll;*.vst3"); };
     s2PluginBrowse.onClick = [this] { browseForFolder(s2PluginEdit, "Select Serum2.vst3 Bundle"); };
+#endif
     addChildComponent(s1PluginBrowse);
     addChildComponent(s2PluginBrowse);
 
@@ -2003,7 +2008,11 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     uiState->loadedSampleError.clear();
     uiState->loadedWaveformPeaks.clear();
     uiState->matches.clear();
+#if JUCE_MAC
+    uiState->queryInfoText = "Drop any sample from Finder or your DAW browser.";
+#else
     uiState->queryInfoText = "Drop any sample from Explorer or your DAW browser.";
+#endif
     uiState->queryInfoTone = SerumFinderAudioProcessor::UiState::InfoTone::Muted;
     syncSearchControlsFromState();
 }
@@ -2188,6 +2197,73 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
 
 void SerumFinderAudioProcessorEditor::populateLocalDefaults()
 {
+#if JUCE_MAC
+    const juce::File sysPlugs("/Library/Audio/Plug-Ins");
+    const juce::File usrPlugs = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                                    .getChildFile("Library/Audio/Plug-Ins");
+
+    if (s1PluginEdit.isEmpty())
+    {
+        const juce::Array<juce::File> s1Candidates {
+            sysPlugs.getChildFile("VST/Serum.vst"),
+            sysPlugs.getChildFile("VST3/Serum.vst3"),
+            sysPlugs.getChildFile("VST3/Xfer/Serum.vst3"),
+            usrPlugs.getChildFile("VST/Serum.vst"),
+            usrPlugs.getChildFile("VST3/Serum.vst3"),
+            usrPlugs.getChildFile("VST3/Xfer/Serum.vst3")
+        };
+        for (const auto& c : s1Candidates)
+        {
+            if (c.exists())
+            {
+                s1PluginEdit.setText(c.getFullPathName(), false);
+                break;
+            }
+        }
+    }
+
+    if (s2PluginEdit.isEmpty())
+    {
+        const juce::Array<juce::File> s2Candidates {
+            sysPlugs.getChildFile("VST3/Serum2.vst3"),
+            sysPlugs.getChildFile("VST3/Xfer/Serum2.vst3"),
+            usrPlugs.getChildFile("VST3/Serum2.vst3"),
+            usrPlugs.getChildFile("VST3/Xfer/Serum2.vst3")
+        };
+        for (const auto& c : s2Candidates)
+        {
+            if (c.exists())
+            {
+                s2PluginEdit.setText(c.getFullPathName(), false);
+                break;
+            }
+        }
+    }
+
+    const juce::File sysPresets("/Library/Audio/Presets/Xfer Records");
+    const juce::File usrPresets = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                                      .getChildFile("Library/Audio/Presets/Xfer Records");
+    const juce::File docs = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+
+    auto checkMacLib = [&](const juce::String& name, const juce::String& synth, const juce::String& sub) {
+        const juce::Array<juce::File> dirs {
+            sysPresets.getChildFile(sub).getChildFile("Presets"),
+            usrPresets.getChildFile(sub).getChildFile("Presets"),
+            docs.getChildFile("Xfer").getChildFile(sub).getChildFile("Presets")
+        };
+        for (const auto& d : dirs)
+        {
+            if (d.isDirectory())
+            {
+                addOrUpdateLibrary(name, synth, d.getFullPathName(), true);
+                return;
+            }
+        }
+    };
+
+    checkMacLib("Serum 1 Presets", "serum1", "Serum Presets");
+    checkMacLib("Serum 2 Presets", "serum2", "Serum 2 Presets");
+#else
     auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
     auto commonVst3 = progFiles.getChildFile("Common Files").getChildFile("VST3");
 
@@ -2245,6 +2321,7 @@ void SerumFinderAudioProcessorEditor::populateLocalDefaults()
 
     checkDocsLib("Serum 1 Presets", "serum1", "Serum Presets");
     checkDocsLib("Serum 2 Presets", "serum2", "Serum 2 Presets");
+#endif
 }
 
 void SerumFinderAudioProcessorEditor::addOrUpdateLibrary(

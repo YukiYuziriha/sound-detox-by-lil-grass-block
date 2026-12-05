@@ -109,6 +109,23 @@ cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinde
 The build copies `SerumFinderSetup.exe` and `Serum Finder.vst3` into the project root. Logo PNG/ICO
 files are generated from the mark geometry by `plugin/Resources/make_icons.py` (needs Pillow).
 
+## Install (macOS)
+
+Download **`SerumFinderSetup-macOS.dmg`** from the latest GitHub Actions build artifact (or GitHub Release), open it, and launch **`SerumFinderSetup.app`**. It bundles the Universal (`arm64` + `x86_64`) **VST3** and **Audio Unit (AU)** plugins, the ONNX timbre model, and the Python backend into `~/Library/Application Support/SerumFinder`.
+
+- Because open-source CI builds are ad-hoc signed, if macOS Gatekeeper blocks the first launch, **right-click → Open** on `SerumFinderSetup.app` (or run `xattr -cr SerumFinderSetup.app`).
+- The setup wizard detects Python 3.10+ (or installs Python 3.12 via Homebrew / links to python.org), installs `requirements.txt` into `.venv`, detects Serum 1 / Serum 2 and your preset folders, installs `Serum Finder.vst3` and `Serum Finder.component`, and indexes your presets.
+
+## Build from source (macOS)
+
+Needs Xcode Command Line Tools, CMake (3.22+), Python 3.10+, and optionally `ninja` (`brew install ninja`); JUCE is fetched on the first configure.
+
+```bash
+./scripts/build_macos.sh
+```
+
+This builds a Universal (`arm64;x86_64`) `Serum Finder.vst3`, `Serum Finder.component` (AU), and `dist/macos/SerumFinderSetup-macOS.dmg` (embedding `payload.zip` inside `SerumFinderSetup.app/Contents/Resources/`). Pushing changes on `main` also builds the `.dmg` automatically via [`.github/workflows/build-macos.yml`](.github/workflows/build-macos.yml).
+
 ## Command line (optional)
 
 Index the libraries from `config.json` (resumable, crash-isolated, parallel; search works while it

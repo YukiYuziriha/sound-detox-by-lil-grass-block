@@ -38,6 +38,9 @@ BackendDiscovery BackendClient::loadDiscovery() const
 {
     BackendDiscovery info;
     auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+#if JUCE_MAC
+    appData = appData.getChildFile("Application Support");
+#endif
     auto discoveryFile = appData.getChildFile("SerumFinder").getChildFile("backend.json");
 
     if (discoveryFile.existsAsFile())
