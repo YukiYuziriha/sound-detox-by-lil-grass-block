@@ -1,13 +1,45 @@
 # Sound Detox by Lil Grass Block
 
-Research for a Windows-first, fully local browser that finds audio samples and Serum presets by how they actually sound. The goal is to spend less time browsing packs in Bitwig Studio and more time making music.
+Windows x64 VST3 for finding local audio samples and Serum presets by sound. Drop one audio reference into the plugin in Bitwig and audition **one ranked list**. **Samples** and **Serum Presets** are independent filters, both on by default. Search and rendering run on your machine, not on a server you need to sign up for.
 
-**Status: research and planning only.** No app, plugin binaries, pretrained weights, or proprietary sounds are included. Windows rendering reliability and electronic-timbre retrieval quality are not yet established.
+This is a fork of [Serum Finder at `9d0233f`](https://github.com/eternalyouthy/serum-finder/tree/9d0233f087005e533ce257967b263a5545d7f341), replacing the earlier Sound Detox prototype. The fork retains the JUCE plugin, Windows installer, local Python backend, and upstream matching models. Its first build targets the audio-reference workflow; it does not include text search or the prototype's CLAP2/XPU path.
 
-- [Research](RESEARCH.md) — upstream code, model cards, capabilities, and evidence gaps.
-- [Architecture](ARCHITECTURE.md) — proposed desktop, worker, storage, and search design.
-- [Experiments](EXPERIMENTS.md) — repeatable Windows feasibility and listening tests.
-- [Implementation plan](IMPLEMENTATION_PLAN.md) — milestones, dependencies, and go/no-go gates.
-- [Risks](RISKS.md) — unresolved questions, mitigations, and fallback paths.
+## Run the Windows build
 
-Start with experiments A (Serum rendering) and C (retrieval quality), with B providing the inference baseline. Build the production browser only after those gates have useful results.
+Build from PowerShell in the repository root with Visual Studio C++ desktop tools, CMake, and Python available:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+```
+
+Close the DAW before installing. Run `./SerumFinderSetup.exe`, then load **Serum Finder** as a VST3 instrument in Bitwig. The installer and plugin UI say **Sound Detox**; the old DAW name, plugin identifier, and install files are retained for compatibility. If original Serum Finder is installed, this is a replacement, not a side-by-side install.
+
+1. In Sound Detox settings, add **Samples** and **Serum Presets** folders. To index presets, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
+2. Start indexing. The status shows scan and indexing progress while you use the plugin. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
+3. Drop an audio reference. A sample result auditions and drags out its original audio; a preset result previews its cached render and can be dragged to Serum. Bitwig drag handoff still needs a live smoke test.
+
+The installer may download Python dependencies, and the backend may download the supporting `laion/clap-htsat-unfused` checkpoint on first use if it is not already cached. Inference is local. For offline use, prepare those dependencies and cache the checkpoint while online; `HF_HUB_OFFLINE=1` disables Hugging Face network access. The ONNX timbre encoder is already in the build. Current performance and ranking on large mixed libraries have not been benchmarked.
+
+## Enable legacy `.fxp` rendering
+
+Native `.SerumPreset` files go directly to Serum 2. Legacy `.fxp` files are opt-in: the backend uses [flp-extract-fxp at `4398d17`](https://github.com/pycabbage/flp-extract-fxp/tree/4398d17ee578ec488a808e83b90e61cf1c719f4d) to create a disposable native preset, then renders it with the same Serum 2 VST3. Originals are not modified. Conversion or render failures are reported per file; they do not stop the queue.
+
+Build the pinned converter in a separate checkout with `cargo build --locked --release`. For development, place the executable at `tools/flp-extract-fxp.exe`. For an installed copy, place it in `%LOCALAPPDATA%\SerumFinder\tools\flp-extract-fxp.exe`, or set `SOUND_DETOX_FXP_CONVERTER` to the executable's absolute path in the environment inherited by the backend. Restart the backend before reindexing after changing the converter. The installer does not bundle it.
+
+On Windows with Serum 2.1.5, five real FXPs from three packs rendered without opening a plugin editor, and the input hashes were unchanged. A corrupt FXP was skipped and the queue continued. The converter reported a routing assumption on the tested FXPs; no matching Xfer importer references were available to verify exact fidelity. Broader external-asset support and legacy preset handoff into Serum 2 remain unverified.
+
+## How matching works
+
+The index uses Serum Finder's pretrained timbre ONNX encoder, pitch-shift-aware CQT fingerprints, and supporting CLAP embeddings. Presets retain multiple MIDI pitch anchors; samples are analyzed from their original audio. Candidates from both sources are scored before truncating to the requested result count. The two checkboxes filter the active search without rebuilding the library, and identical copies of the reference are excluded. The tests verify that either source can rank first on controlled inputs; they do not establish ranking quality on a representative production library.
+
+See the [fork plan](SERUM_FINDER_FORK_PLAN.md) for milestones and release gates. The Windows build and payload verifier are in `scripts/build_windows.ps1`. Backend tests:
+
+```powershell
+uv run --no-project --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests -v
+```
+
+## License and attribution
+
+Sound Detox is based on [Serum Finder](https://github.com/eternalyouthy/serum-finder) and distributed under the [GNU AGPL v3](LICENSE). The Unbounded typeface is © The Unbounded Project Authors, under the [SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt). The separate `flp-extract-fxp` project declares an MIT license. Keep its notice if redistributing the converter. Verify bundled model and asset redistribution terms before publishing installers.
+
+Serum is a product of Xfer Records. Sound Detox is not affiliated with Xfer and uses your licensed copy.

@@ -1,0 +1,36 @@
+.venv/
+.venv-train/
+__pycache__/
+*.py[cod]
+*$py.class
+config.json
+.env
+cache/
+data/
+/target/
+/tools/flp-extract-fxp.exe
+test_out.wav
+test_init.wav
+*.wav
+!assets/*.wav
+plugin/build/
+plugin/build-macos/
+plugin/build-*/
+plugin/_deps/
+plugin/CMakeUserPresets.json
+
+# Build outputs: installers are built by GitHub Actions and published to Releases.
+# Local builds (SerumFinderSetup.exe, Serum Finder.vst3) stay on disk for testing only.
+SerumFinderSetup.exe
+SerumFinderSetup*.exe
+*.dmg
+*.pkg
+*.msi
+*.app/
+*.vst3/
+*.component/
+payload.zip
+payload.rc
+dist/
+release-assets/
+docs/

@@ -1,0 +1,19 @@
+# Core & Audio / VST Hosting
+pedalboard>=0.9.20
+dawdreamer>=0.8.0
+serum2-preset-loader>=0.7.0
+numpy>=1.26.0
+soundfile>=0.12.1
+librosa>=0.10.2
+python-dotenv>=1.0.0
+tqdm>=4.66.0
+
+# Audio Embeddings
+torch>=2.2.0
+transformers>=4.40.0
+onnxruntime>=1.18.0
+
+# Local Backend API (for VST3 Plugin)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
