@@ -12,7 +12,7 @@
 - [done] **Stage 2: Pipeline scaling & targeted complex-sound improvements** — Added `domain` tracking in `ShardAudioIndex`, domain-stratified validation (`val_core` / `val_complex`, clean `val_random n=0` handling), `--no-preload-ram`, early/frequent online hard-negative mining (`start=3, interval=5`), and `--chord-aug-mode harmonic` (`p=0.25`, 1–3 octave-band voices + optional micro-strum).
 - [done] **Stage 3: Pilot ablations & full training from scratch** — Completed ONNX CPU sizing, 4 pilot ablations (`--max-shards 35`, `30` epochs), and full `50`-epoch from-scratch training of `v2_full_all_b40_e256_harm` (`1,743,123` params, `3.60 h` on RTX 2060, `best_epoch=48`: `val_real=90.0%/97.7%`, `val_core=93.7%/97.9%`, `val_complex=86.6%/98.1%`, `val_bass_low=96.3%/99.8%`).
 - [done] **Stage 4: Full evaluation (v2 vs v1)** — Exported FP32 ONNX (`models/timbre_encoder_v2.onnx`, `6.67 MB`, `max_diff=1.79e-7`, `11.41 ms` 8t CPU / `15.82 ms` end-to-end vs v1 `15.81 ms`), verified `(1.0, 0.25, 1.0)` blend (#1 across 6 suites, Macro `93.60% / 98.71% / 99.39%`), and beat v1 across every suite (`queries-realistic`: `84.9% / 96.6% / 98.3%` vs `79.2%`; `combined_full` complex: `94.0% / 99.0% / 99.5%` vs `90.5%`, chords `63.2% -> 78.9%` T1 / `100%` T7; `real45` model-only `100.0%` T7 & `0.35s` held-out `+8.7 pp` T1; `real22` Blend `95.5% / 100.0% / 100.0%`).
-- [pending] **Stage 5: Integration** — Integrate `models/timbre_encoder_v2.onnx`, bump `FEATURE_VERSION` `4 -> 5`, update `src/timbre.py` / `src/search.py` / `plugin/Installer/Main.cpp`, and verify scratch index + warm API search latency.
+- [done] **Stage 5: Integration** — Integrated `models/timbre_encoder_v2.onnx` (`TIMBRE_DIM = 256`), bumped `FEATURE_VERSION` `4 -> 5`, updated `src/features.py`, `src/timbre.py` (including batched spectrogram extraction in `embed_waveforms`), `plugin/Installer/{Main.cpp,pack_payload.py}`, `plugin/CMakeLists.txt`, and `train/eval_complex.py`, removed `models/timbre_encoder_v1.onnx`, verified PyTorch-vs-runtime parity (`max_abs_diff = 1.56e-7`), and verified `12/12` scratch v5 index (`PRAGMA integrity_check = ok`) with `10/10` Rank #1 & `291.5 ms` median warm search.
 - [pending] **Stage 6: Ship** — User-approved full library re-index, `PRAGMA integrity_check = ok`, live benchmarks, update docs & `README.md`, rebuild `SerumFinderSetup.exe`, commit, and push.
 
 ---
@@ -125,7 +125,22 @@
 4. **Slow-evolving `>1.0 s` hypothesis disproven as primary cause:** On `combined_full`, `late_rms_ratio` (`[1..2s] / [0..1s]`) was *lower* on misses (`0.651` Blend / `0.593` Model) than on hits (`0.786` / `0.794`), and `late_spec_drift` was identical (`0.260` vs `0.261`). Keeping the `1.0 s` analysis window as baseline (while optionally testing `1.5 s` only if cheap in Stage 3 pilot) is well supported.
 
 ### Next
-- **Stage 5:** Integrate `models/timbre_encoder_v2.onnx` (`TIMBRE_DIM = 256`, `FEATURE_VERSION = 5`) across runtime & installer files, verify frontend-vs-ONNX parity (`< 1e-5`), verify scratch v5 indexing + warm search `< 0.5 s`.
+- **Stage 6:** Full live re-index into `data/index/` (`FEATURE_VERSION = 5`), verify `PRAGMA integrity_check = ok`, run live benchmarks (`subset200`, `full`, `bass-low`, `real22`, `real45`, `real45 @ 0.35s`, `complex-heldout-200`, warm search latency), rebuild `SerumFinderSetup.exe`, update `docs/MODEL_TRAINING_V2.md` and `README.md`, commit, and push.
+
+---
+
+## Stage 5 — Production Integration & Scratch v5 Verification
+
+- **Updated runtime & installer references:**
+  - `src/features.py`: `FEATURE_VERSION = 5` (`4 -> 5`), `TIMBRE_DIM = 256` (`192 -> 256`).
+  - `src/timbre.py`: `TIMBRE_DIM = 256`, `DEFAULT_ONNX_PATH -> models/timbre_encoder_v2.onnx`, and batched `extract_spectrograms` inside `embed_waveforms` (prevents oversized STFT allocations on large gallery batches).
+  - `src/search.py`: kept production blend constants unchanged (`1.0 / 0.25 / 0.08..0.30`, `ANCHOR_SOFTMAX_TAU = 0.05`) per Stage 4 6-suite + `combined_full` sweeps.
+  - `plugin/Installer/Main.cpp`, `plugin/Installer/pack_payload.py`, `plugin/CMakeLists.txt`, and `train/eval_complex.py`: updated from `timbre_encoder_v1.onnx` to `timbre_encoder_v2.onnx`; removed deprecated `models/timbre_encoder_v1.onnx`.
+- **Frontend & ONNX Parity Check (16 real `dataset_v2` clips):**
+  - Output shape `(16, 256)`, L2 norms `1.0 .. 1.0`, `max_abs_diff = 1.5646e-07` (`< 1e-5`).
+- **Scratch v5 End-to-End Verification (12 presets: 6 Serum 1 + 6 Serum 2 incl. `S2/iBenji`, `SERUM_INDEX_DIR` / `SERUM_CACHE_DIR` scratch):**
+  - Indexed `12 / 12` (`failed = 0`), `metadata.json` (`feature_version = 5`, `timbre_dim = 256`), `timbre.npy` shape `(120, 256)`, `anchor_to_preset = 120`, `PRAGMA integrity_check = ok`.
+  - Warm `PresetSearchEngine` retrieval over 10 real WAV queries (1 warmup): **`10 / 10` Rank #1**, median latency **`291.5 ms`** (`263.8–338.4 ms`, `< 0.5 s`).
 
 ---
 

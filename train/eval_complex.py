@@ -23,7 +23,7 @@ from src.search import is_arp_preset
 from src.timbre import TIMBRE_SR, TimbreEmbedder
 
 DEFAULT_EVAL_DIR = PROJECT_ROOT / "data" / "eval" / "complex-heldout-200"
-DEFAULT_ONNX = PROJECT_ROOT / "models" / "timbre_encoder_v1.onnx"
+DEFAULT_ONNX = PROJECT_ROOT / "models" / "timbre_encoder_v2.onnx"
 
 
 def _resolve_index_dir() -> Path:

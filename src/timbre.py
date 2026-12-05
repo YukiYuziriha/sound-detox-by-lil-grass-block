@@ -17,9 +17,9 @@ TIMBRE_N_FRAMES = 88
 TIMBRE_N_BINS = 96
 TIMBRE_MIDI_LO = 21  # A0 .. G#7
 TIMBRE_DB_RANGE = 70.0
-TIMBRE_DIM = 192
+TIMBRE_DIM = 256
 
-DEFAULT_ONNX_PATH = Path(__file__).resolve().parent.parent / "models" / "timbre_encoder_v1.onnx"
+DEFAULT_ONNX_PATH = Path(__file__).resolve().parent.parent / "models" / "timbre_encoder_v2.onnx"
 
 
 def align_and_pad_clip(y: np.ndarray, target_samples: int = TIMBRE_CLIP_SAMPLES) -> np.ndarray:
@@ -63,7 +63,7 @@ def _build_semitone_filterbank(
 
 
 class TimbreEmbedder:
-    """Extracts 96-bin CQT spectrograms and runs `models/timbre_encoder_v1.onnx` on CPU."""
+    """Extracts 96-bin CQT spectrograms and runs `models/timbre_encoder_v2.onnx` on CPU."""
 
     def __init__(self, model_path: Path | None = None, threads: int | None = None) -> None:
         self.model_path = Path(model_path) if model_path is not None else DEFAULT_ONNX_PATH
@@ -165,7 +165,7 @@ class TimbreEmbedder:
             return spec.unsqueeze(1).numpy().astype(np.float32)
 
     def embed_waveforms(self, clips_22k: Sequence[np.ndarray], batch_size: int = 64) -> np.ndarray:
-        """Compute L2-normalized [N, 192] float32 timbre embeddings for mono 22,050 Hz clips."""
+        """Compute L2-normalized [N, 256] float32 timbre embeddings for mono 22,050 Hz clips."""
         n = len(clips_22k)
         if n == 0:
             return np.zeros((0, TIMBRE_DIM), dtype=np.float32)
@@ -179,11 +179,12 @@ class TimbreEmbedder:
             ],
             dtype=bool,
         )
-        specs = self.extract_spectrograms(clips_22k)
         sess = self._get_session()
         outs: list[np.ndarray] = []
-        for start in range(0, n, batch_size):
-            emb = sess.run(["emb"], {"spec": specs[start : start + batch_size]})[0]
+        step = max(1, int(batch_size))
+        for start in range(0, n, step):
+            specs = self.extract_spectrograms(clips_22k[start : start + step])
+            emb = sess.run(["emb"], {"spec": specs})[0]
             outs.append(np.asarray(emb, dtype=np.float32))
         embs = np.vstack(outs).astype(np.float32)
         if np.any(silent):
@@ -191,5 +192,5 @@ class TimbreEmbedder:
         return embs
 
     def embed_waveform(self, y_22k: np.ndarray) -> np.ndarray:
-        """Compute [192] float32 timbre embedding for a single mono 22,050 Hz waveform."""
+        """Compute [256] float32 timbre embedding for a single mono 22,050 Hz waveform."""
         return self.embed_waveforms([y_22k], batch_size=1)[0]

@@ -142,7 +142,7 @@ if(WIN32)
         DEPENDS
             SerumFinder_VST3
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v1.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"

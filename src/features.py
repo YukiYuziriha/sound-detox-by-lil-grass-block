@@ -25,7 +25,7 @@ from pathlib import Path
 import librosa
 import numpy as np
 
-FEATURE_VERSION = 4
+FEATURE_VERSION = 5
 
 FEATURE_SR = 22050
 HOP = 256
@@ -36,7 +36,7 @@ N_SEGMENTS = 12
 DB_RANGE = 60.0
 MAX_SHIFT = 4
 FEATURE_DIM = N_BINS * N_SEGMENTS
-TIMBRE_DIM = 192
+TIMBRE_DIM = 256
 
 ANCHOR_NOTES = [24, 30, 36, 42, 48, 54, 60, 66, 72, 78]
 ANCHOR_NOTE_SEC = 0.95  # gives full 1.0 s clip for learned encoder while keeping 0.6 s fp unchanged

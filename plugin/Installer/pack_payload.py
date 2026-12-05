@@ -32,10 +32,10 @@ def main() -> int:
         rel = Path("Serum Finder.vst3") / f.relative_to(vst3)
         entries.append((rel.as_posix(), f.read_bytes()))
 
-    onnx_path = repo / "models" / "timbre_encoder_v1.onnx"
+    onnx_path = repo / "models" / "timbre_encoder_v2.onnx"
     if not onnx_path.is_file():
         raise FileNotFoundError(f"Missing ONNX model: {onnx_path}")
-    entries.append(("models/timbre_encoder_v1.onnx", onnx_path.read_bytes()))
+    entries.append(("models/timbre_encoder_v2.onnx", onnx_path.read_bytes()))
 
     for name in ("config.py", "server.py", "index_library.py", "requirements.txt"):
         p = repo / name
