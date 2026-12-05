@@ -175,6 +175,7 @@ private:
     bool isIndexing { false };
     bool isDraggingOut { false };
     bool configLoaded { false };
+    bool indexStatusLoaded { false };
     int tickCounter { 0 };
     juce::AudioFormatManager queryFormatManager;
 
@@ -221,6 +222,7 @@ private:
 
     juce::TextButton startIndexBtn { "Start / Resume Indexing" };
     juce::TextButton stopIndexBtn { "Stop" };
+    juce::ToggleButton retryFailedToggle { "Retry Failed" };
 
     double indexProgressValue { 0.0 };
     juce::ProgressBar indexProgressBar { indexProgressValue };

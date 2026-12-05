@@ -427,10 +427,11 @@ public:
         g.setFont(juce::Font(juce::FontOptions(13.0f)));
         g.drawFittedText("Works fully offline on your computer - it never goes online "
                          "and doesn't update itself. New versions are posted on GitHub.\n\n"
-                         "New preset folders or a new version? Just run the setup again (download it "
-                         "from GitHub if you lost it) - only new presets get indexed.\n\n"
+                         "Added new presets or folders? Open the Libraries & Indexer tab to add folders "
+                         "and index new presets right inside the plugin. For a new version, download and run "
+                         "the setup from GitHub - your existing index is kept.\n\n"
                          "Found a bug or know a fix? Open an issue or a pull request there.",
-                         r.toNearestInt(), juce::Justification::topLeft, 9, 1.0f);
+                         r.toNearestInt(), juce::Justification::topLeft, 10, 1.0f);
     }
 
     void mouseMove(const juce::MouseEvent& e) override
@@ -488,6 +489,21 @@ public:
         setTooltip("Click/drag inside selection to seek & listen. Drag top slider to move frame, side handles to resize (0.5s - 20s), or right-drag anywhere to select a new region.");
     }
 
+    bool isDrawingNewSelection(double& outStart, double& outEnd, bool& outHasSpan, bool& outValid) const
+    {
+        if (dragMode != DragMode::RightSelect)
+            return false;
+        auto state = owner.uiState;
+        const double dur = (state != nullptr) ? state->loadedSampleDurationSec : 0.0;
+        const double minLen = juce::jmin(dur, kMinSelectionSec);
+        const double len = juce::jmax(0.0, draftEndSec - draftStartSec);
+        outStart = draftStartSec;
+        outEnd = draftEndSec;
+        outHasSpan = dragMovedEnough && (len > 1e-4);
+        outValid = outHasSpan && (len >= minLen - 1e-4);
+        return true;
+    }
+
     void paint(juce::Graphics& g) override
     {
         g.fillAll(owner.isDragOver ? kRowSelected : kPanelBg);
@@ -506,20 +522,16 @@ public:
         if (track.getWidth() <= 4.0f)
             return;
 
-        const double selStart = juce::jlimit(0.0, dur, state->selectionStartSec);
-        const double selEnd = juce::jlimit(selStart, dur, state->selectionEndSec);
-        const float selX1 = xForTime(selStart, dur, track);
-        const float selX2 = juce::jmax(selX1 + 2.0f, xForTime(selEnd, dur, track));
+        // Top rail background bar (always visible even while drawing a new selection)
+        const float railCy = 1.0f + (kTopRailH - 1.0f) * 0.5f;
+        g.setColour(gPal.border.withAlpha(0.45f));
+        g.fillRoundedRectangle(track.getX(), railCy - 1.5f, track.getWidth(), 3.0f, 1.5f);
 
-        // Selected region background highlight
-        auto selRect = juce::Rectangle<float>(selX1, track.getY(), selX2 - selX1, track.getHeight());
-        g.setColour(gPal.accent.withAlpha(0.16f));
-        g.fillRoundedRectangle(selRect, 3.0f);
+        auto drawWaveformBars = [&](float hlX1, float hlX2, bool highlightRange, juce::Colour hlColour) {
+            const auto& peaks = state->loadedWaveformPeaks;
+            if (peaks.empty())
+                return;
 
-        // Waveform bars batched into two RectangleLists (brighter inside selected fragment)
-        const auto& peaks = state->loadedWaveformPeaks;
-        if (!peaks.empty())
-        {
             const int nBars = static_cast<int>(peaks.size());
             const float barW = track.getWidth() / static_cast<float>(nBars);
             const float rectW = juce::jmax(1.2f, barW - 1.2f);
@@ -532,7 +544,7 @@ public:
             {
                 const float x = track.getX() + static_cast<float>(i) * barW;
                 const float barMid = x + barW * 0.5f;
-                const bool inSel = (barMid >= selX1 && barMid <= selX2);
+                const bool inSel = highlightRange && (barMid >= hlX1 && barMid <= hlX2);
                 const float h = juce::jmax(2.0f, peaks[static_cast<size_t>(i)] * halfH * 2.0f);
                 const juce::Rectangle<float> r(x, midY - h * 0.5f, rectW, h);
                 if (inSel)
@@ -548,13 +560,77 @@ public:
             }
             if (!selectedBars.isEmpty())
             {
-                g.setColour(gPal.accent);
+                g.setColour(hlColour);
                 g.fillRectList(selectedBars);
             }
+        };
+
+        const bool isRightSelecting = (dragMode == DragMode::RightSelect);
+        if (isRightSelecting)
+        {
+            const double minLen = juce::jmin(dur, kMinSelectionSec);
+            const double draftLen = juce::jmax(0.0, draftEndSec - draftStartSec);
+            const bool hasDraftSpan = dragMovedEnough && (draftLen > 1e-4);
+            const bool draftValid = hasDraftSpan && (draftLen >= minLen - 1e-4);
+            const float draftX1 = xForTime(draftStartSec, dur, track);
+            const float draftX2 = xForTime(draftEndSec, dur, track);
+            const juce::Colour draftCol = draftValid ? gPal.accent : gPal.warning;
+            const auto draftRect = juce::Rectangle<float>(draftX1, track.getY(),
+                                                          juce::jmax(1.5f, draftX2 - draftX1), track.getHeight());
+
+            if (hasDraftSpan)
+            {
+                g.setColour(draftCol.withAlpha(0.18f));
+                g.fillRoundedRectangle(draftRect, 3.0f);
+            }
+
+            drawWaveformBars(draftX1, draftX2, hasDraftSpan, draftCol);
+
+            if (hasDraftSpan)
+            {
+                g.setColour(draftCol.withAlpha(0.95f));
+                g.drawRect(draftRect, 1.5f);
+
+                const juce::String badge = draftValid
+                    ? formatTimeRange(draftStartSec, draftEndSec, dur)
+                    : (formatTimeRange(draftStartSec, draftEndSec, dur) + "  (min " + juce::String(minLen, 1) + "s)");
+                const auto font = juce::Font(juce::FontOptions(11.0f, juce::Font::bold));
+                const float tw = juce::GlyphArrangement::getStringWidth(font, badge) + 12.0f;
+                const float targetCx = (draftX1 + draftX2) * 0.5f;
+                const float cx = juce::jlimit(track.getX() + tw * 0.5f, track.getRight() - tw * 0.5f, targetCx);
+                auto pill = juce::Rectangle<float>(cx - tw * 0.5f, track.getY() + 2.0f, tw, 17.0f);
+                g.setColour(gPal.bg.withAlpha(0.88f));
+                g.fillRoundedRectangle(pill, 4.0f);
+                g.setColour(draftValid ? gPal.border : gPal.warning.withAlpha(0.8f));
+                g.drawRoundedRectangle(pill, 4.0f, 1.0f);
+                g.setColour(gPal.text);
+                g.setFont(font);
+                g.drawText(badge, pill.toNearestInt(), juce::Justification::centred);
+            }
+            else
+            {
+                const float ax = xForTime(dragAnchorTime, dur, track);
+                g.setColour(gPal.accent.withAlpha(0.9f));
+                g.fillRect(ax - 0.75f, track.getY(), 1.5f, track.getHeight());
+            }
+            return;
         }
 
+        const double selStart = juce::jlimit(0.0, dur, state->selectionStartSec);
+        const double selEnd = juce::jlimit(selStart, dur, state->selectionEndSec);
+        const float selX1 = xForTime(selStart, dur, track);
+        const float selX2 = juce::jmax(selX1 + 2.0f, xForTime(selEnd, dur, track));
+
+        // Selected region background highlight
+        auto selRect = juce::Rectangle<float>(selX1, track.getY(), selX2 - selX1, track.getHeight());
+        g.setColour(gPal.accent.withAlpha(0.16f));
+        g.fillRoundedRectangle(selRect, 3.0f);
+
+        // Waveform bars batched into two RectangleLists (brighter inside selected fragment)
+        drawWaveformBars(selX1, selX2, true, gPal.accent);
+
         // Selection frame + external grip handles (outer tabs stay distinct even on narrow fragments)
-        const bool isSelectingNew = ((dragMode == DragMode::RightSelect || dragMode == DragMode::ClickOrSelect) && dragMovedEnough);
+        const bool isSelectingNew = (dragMode == DragMode::ClickOrSelect && dragMovedEnough);
         const float lineAlpha = (dragMode == DragMode::ScrubPlayhead
                                  || dragMode == DragMode::MoveWindow
                                  || isSelectingNew
@@ -582,9 +658,6 @@ public:
 
         // Top centered move handle (slides the whole window without resizing)
         const auto topHandle = topHandleBounds(selX1, selX2, track);
-        const float railCy = topHandle.getCentreY();
-        g.setColour(gPal.border.withAlpha(0.45f));
-        g.fillRoundedRectangle(track.getX(), railCy - 1.5f, track.getWidth(), 3.0f, 1.5f);
         const bool topActive = (dragMode == DragMode::MoveWindow || hoverZone == HitZone::TopHandle);
         const float stemX = juce::jlimit(selX1, selX2, topHandle.getCentreX());
         g.setColour(gPal.accent.withAlpha(0.85f));
@@ -637,8 +710,7 @@ public:
 
         // Live timestamp pill while dragging or scrubbing
         const bool showDragPill = (dragMode != DragMode::None)
-                                  && ((dragMode != DragMode::RightSelect && dragMode != DragMode::ClickOrSelect)
-                                      || dragMovedEnough);
+                                  && (dragMode != DragMode::ClickOrSelect || dragMovedEnough);
         if (showDragPill)
         {
             const bool isScrub = (dragMode == DragMode::ScrubPlayhead);
@@ -707,8 +779,11 @@ public:
         if (isRight)
         {
             dragMode = DragMode::RightSelect;
+            draftStartSec = dragAnchorTime;
+            draftEndSec = dragAnchorTime;
             setMouseCursor(juce::MouseCursor::CrosshairCursor);
             repaint();
+            owner.repaint(owner.getDropZoneTitleBounds());
             return;
         }
 
@@ -761,6 +836,25 @@ public:
             return;
         }
 
+        if (dragMode == DragMode::RightSelect)
+        {
+            if (!dragMovedEnough && (e.getDistanceFromDragStart() >= 2 || std::abs(e.position.x - dragAnchorX) >= 2.0f))
+            {
+                dragMovedEnough = true;
+                if (owner.isPathCurrentlyPlaying(state->loadedSampleFile.getFullPathName()))
+                {
+                    owner.audioProcessor.stopPreview(false);
+                    state->currentlyPlayingPath.clear();
+                    owner.updatePlaybackIcons();
+                }
+            }
+            if (dragMovedEnough)
+                updateRightSelectDraft(e.position.x, dur, track);
+            repaint();
+            owner.repaint(owner.getDropZoneTitleBounds());
+            return;
+        }
+
         const double minLen = juce::jmin(dur, kMinSelectionSec);
         const double maxLen = juce::jmin(dur, kMaxSelectionSec);
 
@@ -790,20 +884,10 @@ public:
             const double hi = juce::jmin(dur, dragOrigStart + maxLen);
             newEnd = juce::jlimit(lo, hi, t);
         }
-        else if (dragMode == DragMode::ClickOrSelect || dragMode == DragMode::RightSelect)
+        else if (dragMode == DragMode::ClickOrSelect)
         {
-            const int minDragPx = (dragMode == DragMode::RightSelect) ? 3 : 4;
-            if (!dragMovedEnough && e.getDistanceFromDragStart() >= minDragPx)
-            {
+            if (!dragMovedEnough && e.getDistanceFromDragStart() >= 4)
                 dragMovedEnough = true;
-                if (dragMode == DragMode::RightSelect
-                    && owner.isPathCurrentlyPlaying(state->loadedSampleFile.getFullPathName()))
-                {
-                    owner.audioProcessor.stopPreview(false);
-                    state->currentlyPlayingPath.clear();
-                    owner.updatePlaybackIcons();
-                }
-            }
             if (!dragMovedEnough)
                 return;
 
@@ -839,6 +923,48 @@ public:
             return;
 
         auto state = owner.uiState;
+        if (dragMode == DragMode::RightSelect)
+        {
+            bool committed = false;
+            if (state != nullptr && state->loadedSampleDurationSec > 0.0)
+            {
+                const double dur = state->loadedSampleDurationSec;
+                const auto track = trackBounds();
+                if (!dragMovedEnough && (e.getDistanceFromDragStart() >= 2 || std::abs(e.position.x - dragAnchorX) >= 2.0f))
+                    dragMovedEnough = true;
+                if (dragMovedEnough)
+                    updateRightSelectDraft(e.position.x, dur, track);
+
+                const double minLen = juce::jmin(dur, kMinSelectionSec);
+                const double draftLen = juce::jmax(0.0, draftEndSec - draftStartSec);
+                if (dragMovedEnough && draftLen >= (minLen - 1e-4))
+                {
+                    state->selectionStartSec = draftStartSec;
+                    state->selectionEndSec = draftEndSec;
+                    committed = (std::abs(state->selectionStartSec - dragOrigStart) > 1e-4
+                                 || std::abs(state->selectionEndSec - dragOrigEnd) > 1e-4);
+                }
+                else
+                {
+                    // Accidental right-click or drag shorter than minLen -> restore previous selection
+                    state->selectionStartSec = dragOrigStart;
+                    state->selectionEndSec = dragOrigEnd;
+                }
+            }
+
+            dragMode = DragMode::None;
+            dragMovedEnough = false;
+            hoverX = e.position.x;
+            hoverZone = hitTestZone(e.position);
+            updateCursorForZone(hoverZone);
+            repaint();
+            if (committed)
+                owner.onSelectionChanged(true);
+            else
+                owner.repaint(owner.getDropZoneTitleBounds());
+            return;
+        }
+
         if (dragMode == DragMode::ScrubPlayhead)
         {
             if (state != nullptr && state->loadedSampleDurationSec > 0.0 && e.getDistanceFromDragStart() >= 3)
@@ -975,12 +1101,30 @@ private:
         }
     }
 
+    void updateRightSelectDraft(float x, double dur, const juce::Rectangle<float>& track)
+    {
+        const double t = timeForX(x, dur, track);
+        const double maxLen = juce::jmin(dur, kMaxSelectionSec);
+        if (t >= dragAnchorTime)
+        {
+            draftStartSec = dragAnchorTime;
+            draftEndSec = juce::jmin(dur, juce::jmin(dragAnchorTime + maxLen, t));
+        }
+        else
+        {
+            draftEndSec = dragAnchorTime;
+            draftStartSec = juce::jmax(0.0, juce::jmax(dragAnchorTime - maxLen, t));
+        }
+    }
+
     SerumFinderAudioProcessorEditor& owner;
     HitZone hoverZone { HitZone::None };
     DragMode dragMode { DragMode::None };
     float hoverX { -1.0f };
     double dragOrigStart { 0.0 };
     double dragOrigEnd { 0.0 };
+    double draftStartSec { 0.0 };
+    double draftEndSec { 0.0 };
     float dragAnchorX { 0.0f };
     double dragAnchorTime { 0.0 };
     double scrubTimeSec { 0.0 };
@@ -1149,6 +1293,8 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
     for (auto* btn : { &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn })
         addChildComponent(*btn);
+    retryFailedToggle.setTooltip("Re-render presets that failed during previous indexing runs.");
+    addChildComponent(retryFailedToggle);
 
     librariesModel = std::make_unique<LibrariesListModel>(*this);
     librariesListBox.setModel(librariesModel.get());
@@ -1337,11 +1483,33 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
             juce::String durText = sampleDur > 0.0
                                        ? (" (" + formatTimeSec(sampleDur, sampleDur >= 60.0) + ")")
                                        : "";
-            juce::String selInfo = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
-                                       ? ("  |  Fragment: " + formatTimeRange(uiState->selectionStartSec,
-                                                                              uiState->selectionEndSec,
-                                                                              sampleDur))
-                                       : "  |  Drop another file to replace";
+            double dStart = 0.0;
+            double dEnd = 0.0;
+            bool dHasSpan = false;
+            bool dValid = false;
+            juce::String selInfo;
+            if (sampleDur > 0.0 && waveformSelector != nullptr
+                && waveformSelector->isDrawingNewSelection(dStart, dEnd, dHasSpan, dValid))
+            {
+                if (dHasSpan)
+                {
+                    selInfo = "  |  New fragment: " + formatTimeRange(dStart, dEnd, sampleDur);
+                    if (!dValid)
+                        selInfo += " (min " + juce::String(juce::jmin(sampleDur, kMinSelectionSec), 1) + "s)";
+                }
+                else
+                {
+                    selInfo = "  |  Drag to select new fragment...";
+                }
+            }
+            else
+            {
+                selInfo = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
+                              ? ("  |  Fragment: " + formatTimeRange(uiState->selectionStartSec,
+                                                                     uiState->selectionEndSec,
+                                                                     sampleDur))
+                              : "  |  Drop another file to replace";
+            }
             juce::String headerLine = sampleValid
                                           ? ("Loaded: " + sampleFile.getFileName() + durText + selInfo)
                                           : (sampleErr.isNotEmpty()
@@ -1448,6 +1616,8 @@ void SerumFinderAudioProcessorEditor::resized()
         auto actionRow = content.removeFromTop(28);
         startIndexBtn.setBounds(actionRow.removeFromLeft(185).reduced(2, 0));
         stopIndexBtn.setBounds(actionRow.removeFromLeft(76).reduced(2, 0));
+        actionRow.removeFromLeft(10);
+        retryFailedToggle.setBounds(actionRow.removeFromLeft(130));
 
         content.removeFromTop(8);
         indexProgressBar.setBounds(content.removeFromTop(18));
@@ -1479,14 +1649,18 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,
         &s2PluginLbl, &s2PluginEdit, &s2PluginBrowse,
         &libsHeaderLbl, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &librariesListBox,
-        &startIndexBtn, &stopIndexBtn,
+        &startIndexBtn, &stopIndexBtn, &retryFailedToggle,
         &indexProgressBar, &indexStatsLabel, &indexLogBox
     };
     for (auto* c : settingsComps)
         c->setVisible(!isSearch);
 
-    if (!isSearch && !configLoaded)
-        loadConfigAsync();
+    if (!isSearch)
+    {
+        if (!configLoaded)
+            loadConfigAsync();
+        pollIndexStatusAsync();
+    }
 
     searchTabBtn.setToggleState(isSearch, juce::dontSendNotification);
     settingsTabBtn.setToggleState(!isSearch, juce::dontSendNotification);
@@ -1736,9 +1910,12 @@ void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfD
                     safeThis->isIndexing = indexing;
                     safeThis->startIndexBtn.setEnabled(!indexing);
                     safeThis->stopIndexBtn.setEnabled(indexing);
+                    safeThis->retryFailedToggle.setEnabled(!indexing);
                     safeThis->setStatusInfo(state->statusText, state->statusTone);
                     if (!safeThis->configLoaded)
                         safeThis->loadConfigAsync();
+                    if (safeThis->uiState != nullptr && safeThis->uiState->activeTab == 1 && !safeThis->indexStatusLoaded)
+                        safeThis->pollIndexStatusAsync();
                 }
             }
         });
@@ -2337,16 +2514,19 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
     root->setProperty("preset_libraries", libs);
     juce::var payload(root);
 
+    const bool retryFailed = retryFailedToggle.getToggleState();
+
     isIndexing = true;
     startIndexBtn.setEnabled(false);
     stopIndexBtn.setEnabled(true);
+    retryFailedToggle.setEnabled(false);
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload] {
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload, retryFailed] {
         if (!aliveFlag->load(std::memory_order_acquire))
             return;
         client->ensureBackendStarted();
         juce::String err;
-        const bool ok = client->saveConfig(payload, err) && client->startIndexing(false, err);
+        const bool ok = client->saveConfig(payload, err) && client->startIndexing(retryFailed, err);
         juce::MessageManager::callAsync([safeThis, ok, err] {
             if (safeThis == nullptr)
                 return;
@@ -2355,6 +2535,7 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
                 safeThis->isIndexing = false;
                 safeThis->startIndexBtn.setEnabled(true);
                 safeThis->stopIndexBtn.setEnabled(false);
+                safeThis->retryFailedToggle.setEnabled(true);
                 safeThis->indexStatsLabel.setText("Could not start indexing: " + err, juce::dontSendNotification);
                 return;
             }
@@ -2390,36 +2571,64 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                 return;
             if (auto* obj = status.getDynamicObject())
             {
+                safeThis->indexStatusLoaded = true;
+                const bool wasIndexing = safeThis->isIndexing;
                 bool running = static_cast<bool>(obj->getProperty("running"));
                 int total = static_cast<int>(obj->getProperty("total"));
                 int indexed = static_cast<int>(obj->getProperty("indexed"));
                 int rendered = static_cast<int>(obj->getProperty("rendered"));
                 int failed = static_cast<int>(obj->getProperty("failed"));
+                int pending = static_cast<int>(obj->getProperty("pending"));
                 auto cur = obj->getProperty("current_preset").toString();
 
                 safeThis->isIndexing = running;
                 safeThis->startIndexBtn.setEnabled(!running);
                 safeThis->stopIndexBtn.setEnabled(running);
-                safeThis->indexProgressValue = total > 0 ? static_cast<double>(indexed + failed) / static_cast<double>(total) : 0.0;
+                safeThis->retryFailedToggle.setEnabled(!running);
+                safeThis->indexProgressValue = total > 0
+                    ? juce::jlimit(0.0, 1.0, static_cast<double>(indexed + failed) / static_cast<double>(total))
+                    : 0.0;
 
-                safeThis->indexStatsLabel.setText(
-                    (running ? "Indexing: " + cur + "  |  " : "Idle  |  ")
-                        + "Indexed: " + juce::String(indexed)
-                        + " / " + juce::String(total)
-                        + "  (Rendered: " + juce::String(rendered)
-                        + ", Failed: " + juce::String(failed) + ")",
-                    juce::dontSendNotification);
+                if (running)
+                {
+                    safeThis->indexStatsLabel.setText(
+                        "Indexing: " + cur + "  |  Indexed: " + juce::String(indexed)
+                            + " / " + juce::String(total)
+                            + "  (Pending: " + juce::String(pending)
+                            + ", Rendered: " + juce::String(rendered)
+                            + ", Failed: " + juce::String(failed) + ")",
+                        juce::dontSendNotification);
+                }
+                else if (total > 0)
+                {
+                    juce::String details = "Pending: " + juce::String(pending);
+                    if (rendered > 0)
+                        details += ", Rendered: " + juce::String(rendered);
+                    details += ", Failed: " + juce::String(failed);
+                    safeThis->indexStatsLabel.setText(
+                        "Idle  |  Indexed: " + juce::String(indexed)
+                            + " / " + juce::String(total)
+                            + "  (" + details + ")",
+                        juce::dontSendNotification);
+                }
+                else
+                {
+                    safeThis->indexStatsLabel.setText("Idle  |  No presets indexed yet.", juce::dontSendNotification);
+                }
 
                 if (auto* logs = obj->getProperty("logs").getArray())
                 {
                     juce::String joined;
                     for (const auto& l : *logs)
                         joined += l.toString() + "\n";
-                    safeThis->indexLogBox.setText(joined, false);
-                    safeThis->indexLogBox.moveCaretToEnd();
+                    if (joined != safeThis->indexLogBox.getText())
+                    {
+                        safeThis->indexLogBox.setText(joined, false);
+                        safeThis->indexLogBox.moveCaretToEnd();
+                    }
                 }
 
-                if (!running)
+                if (wasIndexing && !running)
                     safeThis->updateBackendHealthAsync(false);
             }
         });
