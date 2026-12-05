@@ -58,7 +58,7 @@ struct DetectedEnv
     juce::File synthVst3;
     juce::File synthAu;
 #if JUCE_MAC
-    juce::String defaultVst3Dir { "~/Library/Audio/Plug-Ins/VST3" };
+    juce::String defaultVst3Dir { "/Library/Audio/Plug-Ins/VST3" };
 #else
     juce::String defaultVst3Dir { "C:\\Program Files\\Common Files\\VST3" };
 #endif
@@ -358,11 +358,7 @@ DetectedEnv detectEnvironment()
     const juce::File sysPlugs("/Library/Audio/Plug-Ins");
     const juce::File usrPlugs = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
                                     .getChildFile("Library/Audio/Plug-Ins");
-    const auto usrVst3 = usrPlugs.getChildFile("VST3");
-    const auto sysVst3 = sysPlugs.getChildFile("VST3");
-    env.defaultVst3Dir = sysVst3.getChildFile("Serum Finder.vst3").exists()
-                             ? sysVst3.getFullPathName()
-                             : usrVst3.getFullPathName();
+    env.defaultVst3Dir = sysPlugs.getChildFile("VST3").getFullPathName();
 
     for (const auto& c : { sysPlugs.getChildFile("VST/Serum.vst"),
                            sysPlugs.getChildFile("VST3/Serum.vst3"),
