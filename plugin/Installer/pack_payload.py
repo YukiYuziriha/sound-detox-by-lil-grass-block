@@ -45,6 +45,8 @@ def main() -> int:
 
     src_dir = repo / "src"
     for p in sorted(src_dir.glob("*.py")):
+        if p.name == "preprocess.py":
+            continue  # opt-in research/eval module, unused by runtime backend
         entries.append((f"src/{p.name}", p.read_bytes()))
 
     hasher = hashlib.sha256()

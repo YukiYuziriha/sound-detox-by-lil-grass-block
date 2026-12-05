@@ -79,6 +79,11 @@ class TimbreEmbedder:
     def is_loaded(self) -> bool:
         return self._session is not None
 
+    def load(self) -> None:
+        """Eagerly initialize the spectrogram frontend and ONNX Runtime session."""
+        self._ensure_frontend()
+        self._get_session()
+
     def _ensure_frontend(self) -> None:
         if self._w_hi is not None:
             return

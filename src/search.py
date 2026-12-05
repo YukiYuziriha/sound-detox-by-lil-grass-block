@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import librosa
 import numpy as np
@@ -17,6 +19,9 @@ from config import AppConfig, load_config
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError, get_audio_duration
 from src import features as F
 from src.timbre import TimbreEmbedder
+
+MAX_TOP_K = 100
+VALID_SYNTH_FILTERS = frozenset({"all", "serum1", "serum2"})
 
 _ARP_PATTERN = re.compile(
     r"(?:^|[\s_\-/\\(\[])(arp|arps|arpeggio|arpeggiator|seq|sequence|sequences)(?:$|[\s_\-/\\)\].])",
@@ -32,15 +37,57 @@ class IndexBusyError(RuntimeError):
     """Index files on disk are mid-update and do not belong together yet."""
 
 
-def is_arp_preset(item: dict[str, Any]) -> bool:
+def _relative_preset_parts(
+    path_str: str,
+    rel_path: str = "",
+    library_roots: Sequence[Path] | None = None,
+) -> tuple[str, ...]:
+    """Return path segments inside the preset library, excluding parent/OS/user directories."""
+    if rel_path:
+        return Path(rel_path).parts
+    if not path_str:
+        return ()
+
+    p = Path(path_str)
+    if library_roots:
+        norm_p = os.path.normcase(os.path.normpath(path_str))
+        best_rel: str | None = None
+        best_len = -1
+        for root in library_roots:
+            try:
+                root_str = str(root.resolve())
+            except OSError:
+                root_str = str(root)
+            norm_r = os.path.normcase(os.path.normpath(root_str))
+            if not norm_r.endswith(os.sep):
+                norm_r += os.sep
+            if norm_p.startswith(norm_r) and len(norm_r) > best_len:
+                best_len = len(norm_r)
+                best_rel = norm_p[len(norm_r) :]
+        if best_rel is not None:
+            return Path(best_rel).parts
+
+    parts = p.parts
+    for idx in range(len(parts) - 2, -1, -1):
+        if parts[idx].lower() == "presets":
+            return parts[idx + 1 :]
+    if p.is_absolute() and len(parts) > 2:
+        if parts[1].lower() in ("users", "home") and len(parts) > 3:
+            return parts[3:]
+        return parts[1:]
+    return parts
+
+
+def is_arp_preset(item: dict[str, Any], library_roots: Sequence[Path] | None = None) -> bool:
     """Return True if a preset appears to be an arpeggiator/sequencer patch."""
     if item.get("is_arp"):
         return True
     name = str(item.get("preset_name", ""))
-    path_str = str(item.get("preset_path", ""))
     if _ARP_PATTERN.search(name):
         return True
-    for part in Path(path_str).parts:
+    rel_path = str(item.get("rel_path", ""))
+    path_str = str(item.get("preset_path", ""))
+    for part in _relative_preset_parts(path_str, rel_path=rel_path, library_roots=library_roots):
         if _ARP_PATTERN.search(part):
             return True
     return False
@@ -56,20 +103,26 @@ class _IndexSnapshot:
     presets: list[dict[str, Any]]
     anchor_to_preset: np.ndarray
     anchor_slots: np.ndarray
+    slot_known: np.ndarray
     max_anchors: int
     group_ids: np.ndarray
     group_members: dict[int, list[int]]
     mtime: float
+    file_sig: tuple[tuple[int, int], ...]
 
 
 def _snapshot_consistent(snap: _IndexSnapshot) -> bool:
     n = len(snap.presets)
     a2p = snap.anchor_to_preset
+    slots = snap.anchor_slots
     return (
         snap.clap.shape[0] == n
+        and snap.slot_known.size == n
         and a2p.size == snap.fingerprints.shape[0]
         and a2p.size == snap.timbre.shape[0]
+        and slots.size == a2p.size
         and (a2p.size == 0 or (int(a2p.min()) >= 0 and int(a2p.max()) < n))
+        and (slots.size == 0 or (int(slots.min()) >= 0 and int(slots.max()) < snap.max_anchors))
     )
 
 
@@ -169,7 +222,9 @@ class PresetSearchEngine:
         self._snapshot = None
         self._index_busy = False
 
-    def _read_snapshot(self, mtime: float) -> tuple[str, _IndexSnapshot | None]:
+    def _read_snapshot(
+        self, mtime: float, file_sig: tuple[tuple[int, int], ...]
+    ) -> tuple[str, _IndexSnapshot | None]:
         """Read all index files into a candidate snapshot -> ('ok' | 'invalid_version' | 'inconsistent', snap)."""
         try:
             raw_meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
@@ -189,13 +244,35 @@ class PresetSearchEngine:
         presets = list(raw_meta.get("presets", []))
         anchor_to_preset = np.asarray(raw_meta.get("anchor_to_preset", []), dtype=np.int64)
         n_presets = len(presets)
+        n_grid = len(F.ANCHOR_NOTES)
         slots = np.zeros(anchor_to_preset.size, dtype=np.int64)
-        seen = np.zeros(n_presets, dtype=np.int64)
+        slot_known = np.zeros(n_presets, dtype=bool)
+        raw_slots = raw_meta.get("anchor_slots")
+
+        by_preset: list[list[int]] = [[] for _ in range(n_presets)]
         for idx, pidx in enumerate(anchor_to_preset.tolist()):
             if 0 <= pidx < n_presets:
-                slots[idx] = seen[pidx]
-                seen[pidx] += 1
-        max_anchors = int(seen.max()) if seen.size else 0
+                by_preset[pidx].append(idx)
+
+        has_raw_slots = isinstance(raw_slots, list) and len(raw_slots) == anchor_to_preset.size
+        for pidx, idxs in enumerate(by_preset):
+            if not idxs:
+                continue
+            assigned_known = False
+            if has_raw_slots:
+                cand_slots = [int(raw_slots[i]) for i in idxs]
+                if all(0 <= s < n_grid for s in cand_slots) and len(set(cand_slots)) == len(cand_slots):
+                    for i, s in zip(idxs, cand_slots):
+                        slots[i] = s
+                    assigned_known = True
+            if not assigned_known:
+                for seq_s, i in enumerate(idxs):
+                    slots[i] = seq_s
+                # Without stored anchor_slots, only full-grid presets are pitch-aligned to ANCHOR_NOTES
+                assigned_known = not has_raw_slots and len(idxs) == n_grid
+            slot_known[pidx] = assigned_known
+
+        max_anchors = int(slots.max()) + 1 if slots.size else 0
         group_ids_list = [int(p.get("group_id", i)) for i, p in enumerate(presets)]
         group_ids = np.asarray(group_ids_list, dtype=np.int64)
         members: dict[int, list[int]] = {}
@@ -209,10 +286,12 @@ class PresetSearchEngine:
             presets=presets,
             anchor_to_preset=anchor_to_preset,
             anchor_slots=slots,
+            slot_known=slot_known,
             max_anchors=max_anchors,
             group_ids=group_ids,
             group_members=members,
             mtime=mtime,
+            file_sig=file_sig,
         )
         if not _snapshot_consistent(snap):
             return "inconsistent", None
@@ -227,15 +306,17 @@ class PresetSearchEngine:
                 return
 
             try:
-                mtime = max(p.stat().st_mtime for p in paths)
+                stats = [p.stat() for p in paths]
+                mtime = max(st.st_mtime for st in stats)
+                file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats)
             except OSError:
                 return
 
-            if self._snapshot is not None and mtime <= self._snapshot.mtime:
+            if self._snapshot is not None and file_sig == self._snapshot.file_sig:
                 return
 
             for attempt in range(2):
-                status, cand = self._read_snapshot(mtime)
+                status, cand = self._read_snapshot(mtime, file_sig)
                 if status == "ok" and cand is not None:
                     self._snapshot = cand
                     self._index_busy = False
@@ -246,7 +327,9 @@ class PresetSearchEngine:
                 if attempt == 0:
                     time.sleep(0.05)
                     try:
-                        mtime = max(p.stat().st_mtime for p in paths)
+                        stats = [p.stat() for p in paths]
+                        mtime = max(st.st_mtime for st in stats)
+                        file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats)
                     except OSError:
                         break
 
@@ -310,19 +393,37 @@ class PresetSearchEngine:
             return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.int64)
         return self._aggregate_anchor_scores(anchor_scores, snap)
 
-    def _effective_clap_weight(self, fp_scores: np.ndarray, best_slot: np.ndarray, max_anchors: int) -> float:
+    def _effective_clap_weight(
+        self,
+        fp_scores: np.ndarray,
+        best_slot: np.ndarray,
+        max_anchors: int,
+        slot_known: np.ndarray | None = None,
+    ) -> float:
         if max_anchors < len(F.ANCHOR_NOTES) // 2 or fp_scores.size == 0:
             return float(self.CLAP_WEIGHT)
         m = min(5, int(fp_scores.size))
         top_idx = np.argpartition(-fp_scores, m - 1)[:m]
-        med_slot = float(np.median(best_slot[top_idx]))
+        if slot_known is not None and slot_known.size == best_slot.size:
+            known_slots = best_slot[top_idx][slot_known[top_idx]]
+            if known_slots.size == 0:
+                return float(self.CLAP_WEIGHT)
+            med_slot = float(np.median(known_slots))
+        else:
+            med_slot = float(np.median(best_slot[top_idx]))
         span = max(self.CLAP_RAMP_SLOT_HI - self.CLAP_RAMP_SLOT_LO, 1e-6)
         alpha = float(np.clip((med_slot - self.CLAP_RAMP_SLOT_LO) / span, 0.0, 1.0))
         return float(self.CLAP_WEIGHT_LOW + alpha * (self.CLAP_WEIGHT - self.CLAP_WEIGHT_LOW))
 
     def effective_clap_weight(self, fp_scores: np.ndarray, best_slot: np.ndarray) -> float:
         """Attenuate CLAP weight when the query lands in the low bass register far from C4."""
-        return self._effective_clap_weight(fp_scores, best_slot, self._max_anchors)
+        snap = self._snapshot
+        return self._effective_clap_weight(
+            fp_scores,
+            best_slot,
+            self._max_anchors,
+            slot_known=snap.slot_known if snap is not None else None,
+        )
 
     def _resolve_query_window(
         self,
@@ -331,12 +432,23 @@ class PresetSearchEngine:
         end_sec: float | None,
     ) -> tuple[float, float | None]:
         """Validate optional query slice [start_sec, end_sec] and return (offset_sec, duration_sec)."""
+        s_val: float | None = None
+        e_val: float | None = None
+        if start_sec is not None:
+            s_val = float(start_sec)
+            if not math.isfinite(s_val) or s_val < 0.0:
+                raise InvalidAudioError("start_sec must be a finite non-negative number.")
+        if end_sec is not None:
+            e_val = float(end_sec)
+            if not math.isfinite(e_val) or e_val <= 0.0:
+                raise InvalidAudioError("end_sec must be a finite positive number.")
+
         file_dur = get_audio_duration(query_audio)
         limit = self.config.max_query_duration_sec
 
-        if start_sec is not None or end_sec is not None:
-            s = max(0.0, float(start_sec) if start_sec is not None else 0.0)
-            e = float(end_sec) if end_sec is not None else file_dur
+        if s_val is not None or e_val is not None:
+            s = s_val if s_val is not None else 0.0
+            e = e_val if e_val is not None else file_dur
             if file_dur > 0.0:
                 s = min(s, file_dur)
                 e = min(e, file_dur)
@@ -359,21 +471,26 @@ class PresetSearchEngine:
         duration_sec: float | None = None,
     ) -> np.ndarray:
         try:
-            if offset_sec > 0.0 or duration_sec is not None:
-                y_raw, _ = librosa.load(
-                    str(query_audio),
-                    sr=F.FEATURE_SR,
-                    mono=True,
-                    offset=max(0.0, float(offset_sec)),
-                    duration=duration_sec,
-                )
-                y = np.asarray(y_raw, dtype=np.float32)
-            else:
-                y = F.load_mono(query_audio)
+            # Decode once at native sample rate and resample in memory for 22.05 kHz and 48 kHz
+            y_raw, native_sr = librosa.load(
+                str(query_audio),
+                sr=None,
+                mono=True,
+                offset=max(0.0, float(offset_sec)),
+                duration=duration_sec,
+            )
+            y_native = np.asarray(y_raw, dtype=np.float32)
         except Exception as exc:
             raise InvalidAudioError(f"Failed to decode audio file: {exc}") from exc
-        if y.size > 0 and not np.isfinite(y).all():
+        if y_native.size > 0 and not np.isfinite(y_native).all():
             raise InvalidAudioError("The sample contains invalid (NaN/Inf) audio samples.")
+        if y_native.size == 0 or float(np.max(np.abs(y_native))) < 1e-5:
+            raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
+
+        if int(native_sr) == F.FEATURE_SR:
+            y = y_native
+        else:
+            y = librosa.resample(y_native, orig_sr=int(native_sr), target_sr=F.FEATURE_SR).astype(np.float32)
         if y.size == 0 or float(np.max(np.abs(y))) < 1e-5:
             raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
 
@@ -384,14 +501,17 @@ class PresetSearchEngine:
         anchor_scores = (snap.fingerprints @ q.T).max(axis=1)
         fp_scores, best_slot = self._aggregate_anchor_scores(anchor_scores, snap)
 
-        clap_q = self.embedder.embed_file(
-            query_audio,
-            apply_dereverb=False,
-            offset_sec=offset_sec,
-            duration_sec=duration_sec,
-        )
+        if hasattr(self.embedder, "embed_waveform"):
+            clap_q = self.embedder.embed_waveform(y_native, sr=int(native_sr), apply_dereverb=False)
+        else:
+            clap_q = self.embedder.embed_file(
+                query_audio,
+                apply_dereverb=False,
+                offset_sec=offset_sec,
+                duration_sec=duration_sec,
+            )
         clap_scores = snap.clap @ clap_q
-        cw = self._effective_clap_weight(fp_scores, best_slot, snap.max_anchors)
+        cw = self._effective_clap_weight(fp_scores, best_slot, snap.max_anchors, slot_known=snap.slot_known)
         denom = self.TIMBRE_WEIGHT + self.FP_WEIGHT + cw
         return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom
 
@@ -462,20 +582,28 @@ class PresetSearchEngine:
         end_sec: float | None = None,
     ) -> list[dict[str, Any]]:
         """Find Top-K Serum presets that best match a reference audio file."""
+        k_req = int(top_k if top_k is not None else self.config.default_top_k)
+        if k_req < 1 or k_req > MAX_TOP_K:
+            raise ValueError(f"top_k must be between 1 and {MAX_TOP_K} (got {k_req}).")
+        norm_filter = (synth_filter or "all").strip().lower()
+        if norm_filter not in VALID_SYNTH_FILTERS:
+            raise ValueError(
+                f"Invalid synth filter {synth_filter!r}; expected one of: all, serum1, serum2."
+            )
+
         offset_sec, duration_sec = self._resolve_query_window(query_audio, start_sec, end_sec)
 
         snap = self._ensure_snapshot()
         if snap is None or len(snap.presets) == 0:
             return []
 
-        k_req = int(top_k if top_k is not None else self.config.default_top_k)
-        norm_filter = (synth_filter or "all").lower()
+        library_roots = [lib.path for lib in self.config.preset_libraries]
         valid = np.asarray(
             [
                 i
                 for i, item in enumerate(snap.presets)
                 if not (norm_filter in ("serum1", "serum2") and item.get("synth") != norm_filter)
-                and not (exclude_arps and is_arp_preset(item))
+                and not (exclude_arps and is_arp_preset(item, library_roots=library_roots))
             ],
             dtype=np.int64,
         )

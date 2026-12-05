@@ -50,7 +50,7 @@ class AppConfig:
     tail_duration: float = 1.0
     max_query_duration_sec: float = 20.0
     default_top_k: int = 7
-    render_backend: str = "auto"
+    render_backend: str = "auto"  # used by test_vst.py
     render_timeout_sec: int = 20
     batch_size_per_worker: int = 10
     render_workers: int = 0  # 0 = auto (half the CPU threads, max 8)
@@ -95,7 +95,7 @@ class AppConfig:
         }
 
 
-def _resolve_path(value: str | Path | None, base_dir: Path) -> Path | None:
+def resolve_path(value: str | Path | None, base_dir: Path = PROJECT_ROOT) -> Path | None:
     if value is None:
         return None
     text = str(value).strip()
@@ -105,6 +105,9 @@ def _resolve_path(value: str | Path | None, base_dir: Path) -> Path | None:
     if not path.is_absolute():
         path = (base_dir / path).resolve()
     return path
+
+
+_resolve_path = resolve_path
 
 
 def atomic_replace(src: Path, dst: Path, retries: int = 12, delay_sec: float = 0.05) -> None:
@@ -348,9 +351,18 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
 
     if auto_detect_if_empty:
         detected = detect_default_paths()
-        if cfg.serum1_plugin_path is None and detected["serum1_plugin_path"]:
+        if (
+            cfg.serum1_plugin_path is None
+            and "serum1_plugin_path" not in raw
+            and "serum_plugin_path" not in raw
+            and detected["serum1_plugin_path"]
+        ):
             cfg.serum1_plugin_path = Path(detected["serum1_plugin_path"])
-        if cfg.serum2_plugin_path is None and detected["serum2_plugin_path"]:
+        if (
+            cfg.serum2_plugin_path is None
+            and "serum2_plugin_path" not in raw
+            and detected["serum2_plugin_path"]
+        ):
             cfg.serum2_plugin_path = Path(detected["serum2_plugin_path"])
         if not cfg.preset_libraries and "preset_libraries" not in raw:
             for item in detected["preset_libraries"]:

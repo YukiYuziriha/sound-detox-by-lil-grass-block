@@ -24,11 +24,12 @@ import numpy as np
 
 from config import PROJECT_ROOT, AppConfig, atomic_replace, load_config
 from src.duplicates import compute_preset_hashes, group_duplicates
-from src.embedder import ClapEmbedder
+from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
 from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
+_MID_RUN_EXPORT_INTERVAL_SEC = 30.0
 
 
 def _safe_filename(name: str) -> str:
@@ -54,15 +55,22 @@ class PresetIndexer:
         config: AppConfig | None = None,
         embedder: ClapEmbedder | None = None,
         timbre: TimbreEmbedder | None = None,
+        read_only: bool = False,
     ) -> None:
         self.config = config or load_config()
+        self.read_only = bool(read_only)
+        self.anchor_dir = self.config.cache_dir / "_anchors"
+        self.db_path = self.config.index_dir / "presets.db"
+        self._last_scan_stats: dict[str, int] = {"added": 0, "modified": 0, "removed": 0, "renamed": 0}
+        if self.read_only:
+            self.embedder = embedder
+            self.timbre = timbre
+            return
         self.embedder = embedder or ClapEmbedder(model_name=self.config.clap_model)
         self.timbre = timbre or TimbreEmbedder()
         self.config.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.anchor_dir = self.config.cache_dir / "_anchors"
         self.anchor_dir.mkdir(parents=True, exist_ok=True)
         self.config.index_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.config.index_dir / "presets.db"
         self._init_db()
 
     @contextlib.contextmanager
@@ -71,8 +79,11 @@ class PresetIndexer:
 
         (sqlite3's own `with conn:` only commits; it never closes the handle.)
         """
+        if self.read_only:
+            raise RuntimeError("Cannot open a writable SQLite connection on a read_only PresetIndexer.")
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
         try:
             yield conn
             conn.commit()
@@ -82,8 +93,22 @@ class PresetIndexer:
         finally:
             conn.close()
 
+    @contextlib.contextmanager
+    def _connect_readonly(self) -> Iterator[sqlite3.Connection]:
+        """Strictly read-only SQLite connection that never creates or mutates presets.db."""
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS presets (
@@ -95,10 +120,13 @@ class PresetIndexer:
                     extension TEXT NOT NULL,
                     preview_wav TEXT NOT NULL,
                     anchor_wavs TEXT DEFAULT '[]',
+                    anchor_notes TEXT DEFAULT '[]',
                     embedding_count INTEGER DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'pending',
                     error TEXT DEFAULT '',
                     embedding BLOB,
+                    file_mtime REAL DEFAULT 0,
+                    file_size INTEGER DEFAULT -1,
                     updated_at REAL NOT NULL
                 )
                 """
@@ -106,6 +134,8 @@ class PresetIndexer:
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(presets)").fetchall()}
             if "anchor_wavs" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN anchor_wavs TEXT DEFAULT '[]'")
+            if "anchor_notes" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN anchor_notes TEXT DEFAULT '[]'")
             if "embedding_count" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN embedding_count INTEGER DEFAULT 1")
             if "fingerprints" not in cols:
@@ -116,70 +146,271 @@ class PresetIndexer:
                 conn.execute("ALTER TABLE presets ADD COLUMN file_hash TEXT DEFAULT ''")
             if "content_hash" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN content_hash TEXT DEFAULT ''")
+            if "file_mtime" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN file_mtime REAL DEFAULT 0")
+            if "file_size" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN file_size INTEGER DEFAULT -1")
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            # Only stamp feature_version on a brand-new empty DB. Never destructively wipe
+            # existing embeddings from __init__(); upgrades happen explicitly in run().
             row = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
-            if row is None or int(row["value"]) != FEATURE_VERSION:
-                # Index built with an older matching algorithm: everything must be re-rendered
-                conn.execute(
-                    "UPDATE presets SET status = 'pending', embedding = NULL, fingerprints = NULL, "
-                    "timbre_embs = NULL, anchor_wavs = '[]', error = '' WHERE status IN ('indexed', 'rendered', 'failed')"
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)", (str(FEATURE_VERSION),)
-                )
+            if row is None:
+                cnt = int(conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0])
+                if cnt == 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)",
+                        (str(FEATURE_VERSION),),
+                    )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_presets_status ON presets(status)")
             conn.commit()
 
-    def get_counts(self) -> dict[str, int]:
+    def _ensure_feature_version(
+        self, progress_cb: Callable[[dict[str, Any]], None] | None = None
+    ) -> bool:
+        """Upgrade older DB schemas to FEATURE_VERSION; refuse to downgrade newer DBs."""
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM presets GROUP BY status"
-            ).fetchall()
+            row = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
+            if row is not None:
+                db_ver = int(row["value"])
+                if db_ver == FEATURE_VERSION:
+                    return False
+                if db_ver > FEATURE_VERSION:
+                    raise RuntimeError(
+                        f"Index database uses newer feature_version={db_ver} "
+                        f"(this backend supports {FEATURE_VERSION}); refusing to wipe embeddings."
+                    )
+            else:
+                db_ver = 0
+                cnt = int(conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0])
+                if cnt == 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)",
+                        (str(FEATURE_VERSION),),
+                    )
+                    conn.commit()
+                    return False
+
+            conn.execute(
+                "UPDATE presets SET status = 'pending', embedding = NULL, fingerprints = NULL, "
+                "timbre_embs = NULL, anchor_wavs = '[]', anchor_notes = '[]', error = '' "
+                "WHERE status IN ('indexed', 'rendered', 'failed')"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)",
+                (str(FEATURE_VERSION),),
+            )
+            conn.commit()
+        if progress_cb:
+            progress_cb(
+                {
+                    **self.get_counts(),
+                    "log": f"Upgraded index database feature_version {db_ver} -> {FEATURE_VERSION}; presets queued for re-indexing.",
+                }
+            )
+        return True
+
+    def get_counts(self, active_only: bool = True) -> dict[str, int]:
         counts = {"total": 0, "pending": 0, "rendered": 0, "indexed": 0, "failed": 0}
-        for row in rows:
-            st = str(row["status"])
-            cnt = int(row["cnt"])
-            counts["total"] += cnt
-            if st in counts:
-                counts[st] = cnt
+        if not self.db_path.is_file():
+            return counts
+        prefixes = self._active_library_prefixes() if active_only else []
+        if active_only and not prefixes:
+            return counts
+        try:
+            with self._connect_readonly() as conn:
+                if active_only:
+                    rows = conn.execute("SELECT preset_path, status FROM presets").fetchall()
+                    for row in rows:
+                        if not self._in_library_prefixes(str(row["preset_path"]), prefixes):
+                            continue
+                        st = str(row["status"])
+                        counts["total"] += 1
+                        if st in counts:
+                            counts[st] += 1
+                else:
+                    rows = conn.execute(
+                        "SELECT status, COUNT(*) AS cnt FROM presets GROUP BY status"
+                    ).fetchall()
+                    for row in rows:
+                        st = str(row["status"])
+                        cnt = int(row["cnt"])
+                        counts["total"] += cnt
+                        if st in counts:
+                            counts[st] = cnt
+        except sqlite3.OperationalError:
+            return {"total": 0, "pending": 0, "rendered": 0, "indexed": 0, "failed": 0}
         return counts
 
     def scan_libraries(self) -> int:
-        """Scan configured preset libraries and insert newly discovered presets as pending."""
+        """Scan configured libraries: add new presets, detect edits/renames, and prune deleted files."""
         now = time.time()
         inserted = 0
+        modified = 0
+        removed = 0
+        renamed = 0
+
+        entries = self._active_library_entries()
+        accessible_entries = [e for e in entries if e[3]]  # root_is_dir == True
+        accessible_prefixes = [e[0] for e in accessible_entries]
+
         with self._connect() as conn:
-            for lib in self.config.preset_libraries:
-                if not lib.enabled or not lib.path.is_dir():
-                    continue
-                for path in sorted(lib.path.rglob("*")):
+            existing_rows = conn.execute(
+                """
+                SELECT id, preset_path, library_name, status, file_hash,
+                       file_mtime, file_size, preview_wav, anchor_wavs
+                FROM presets
+                """
+            ).fetchall()
+            existing_by_key: dict[str, sqlite3.Row] = {
+                os.path.normcase(os.path.normpath(str(r["preset_path"]))): r for r in existing_rows
+            }
+            seen_keys: set[str] = set()
+            stale_files: list[Path] = []
+
+            for _prefix, lib_root, _lib_name, _is_dir in accessible_entries:
+                for path in sorted(lib_root.rglob("*")):
                     if not path.is_file():
                         continue
                     ext_lower = path.suffix.lower()
                     if ext_lower not in SUPPORTED_EXTENSIONS:
                         continue
-                    resolved = str(path.resolve())
-                    preview_wav = str(_preview_path_for(self.config.cache_dir, path.resolve()))
-                    synth = _effective_synth(path)
-                    cur = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO presets
-                        (preset_path, preset_name, synth, library_name, extension, preview_wav, anchor_wavs, embedding_count, status, error, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, '[]', 1, 'pending', '', ?)
-                        """,
-                        (
-                            resolved,
-                            path.stem,
-                            synth,
-                            lib.name,
-                            path.suffix,
-                            preview_wav,
-                            now,
-                        ),
-                    )
-                    if cur.rowcount > 0:
-                        inserted += 1
+                    try:
+                        resolved_path = path.resolve()
+                        st = resolved_path.stat()
+                    except OSError:
+                        continue
+                    resolved = str(resolved_path)
+                    norm_key = os.path.normcase(os.path.normpath(resolved))
+                    if norm_key in seen_keys:
+                        continue
+                    seen_keys.add(norm_key)
+
+                    matched = self._match_library_entry(resolved, entries)
+                    eff_lib_name = matched[2] if matched is not None else _lib_name
+                    file_mtime = float(st.st_mtime)
+                    file_size = int(st.st_size)
+
+                    prev = existing_by_key.get(norm_key)
+                    if prev is None:
+                        preview_wav = str(_preview_path_for(self.config.cache_dir, resolved_path))
+                        synth = _effective_synth(resolved_path)
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO presets
+                            (preset_path, preset_name, synth, library_name, extension, preview_wav,
+                             anchor_wavs, anchor_notes, embedding_count, status, error, file_mtime, file_size, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
+                            """,
+                            (
+                                resolved,
+                                resolved_path.stem,
+                                synth,
+                                eff_lib_name,
+                                resolved_path.suffix,
+                                preview_wav,
+                                file_mtime,
+                                file_size,
+                                now,
+                            ),
+                        )
+                        if cur.rowcount > 0:
+                            inserted += 1
+                        continue
+
+                    row_id = int(prev["id"])
+                    if str(prev["library_name"]) != eff_lib_name:
+                        conn.execute(
+                            "UPDATE presets SET library_name = ?, updated_at = ? WHERE id = ?",
+                            (eff_lib_name, now, row_id),
+                        )
+                        renamed += 1
+
+                    old_size = int(prev["file_size"]) if prev["file_size"] is not None else -1
+                    old_mtime = float(prev["file_mtime"] or 0.0)
+                    old_hash = str(prev["file_hash"] or "")
+                    row_status = str(prev["status"])
+
+                    file_changed = False
+                    stat_update_needed = False
+                    if old_size >= 0:
+                        if old_size != file_size or abs(old_mtime - file_mtime) > 1e-3:
+                            stat_update_needed = True
+                            try:
+                                new_hash = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
+                            except OSError:
+                                new_hash = ""
+                            if not old_hash or (new_hash and new_hash != old_hash):
+                                file_changed = True
+                    else:
+                        # First scan after adding file_mtime/file_size columns: verify existing
+                        # indexed rows against stored file_hash once without invalidating unchanged ones.
+                        stat_update_needed = True
+                        if old_hash and row_status == "indexed":
+                            try:
+                                new_hash = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
+                            except OSError:
+                                new_hash = old_hash
+                            if new_hash != old_hash:
+                                file_changed = True
+
+                    if file_changed:
+                        for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
+                            if str(ap).endswith(".npz"):
+                                stale_files.append(Path(str(ap)))
+                        conn.execute(
+                            """
+                            UPDATE presets
+                            SET status = 'pending', embedding = NULL, fingerprints = NULL, timbre_embs = NULL,
+                                anchor_wavs = '[]', anchor_notes = '[]', file_hash = '', content_hash = '',
+                                error = '', file_mtime = ?, file_size = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (file_mtime, file_size, now, row_id),
+                        )
+                        modified += 1
+                    elif stat_update_needed:
+                        conn.execute(
+                            "UPDATE presets SET file_mtime = ?, file_size = ? WHERE id = ?",
+                            (file_mtime, file_size, row_id),
+                        )
+
+            cache_prefix = os.path.normcase(os.path.normpath(str(self.config.cache_dir.resolve())))
+            if not cache_prefix.endswith(os.sep):
+                cache_prefix += os.sep
+
+            for norm_key, prev in existing_by_key.items():
+                if norm_key in seen_keys:
+                    continue
+                preset_path_str = str(prev["preset_path"])
+                if not self._in_library_prefixes(preset_path_str, accessible_prefixes):
+                    continue
+                if os.path.isfile(preset_path_str):
+                    continue
+                conn.execute("DELETE FROM presets WHERE id = ?", (int(prev["id"]),))
+                removed += 1
+                for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
+                    if str(ap).endswith(".npz"):
+                        stale_files.append(Path(str(ap)))
+                preview_str = str(prev["preview_wav"] or "")
+                if preview_str:
+                    norm_prev = os.path.normcase(os.path.normpath(preview_str))
+                    if norm_prev.startswith(cache_prefix):
+                        stale_files.append(Path(preview_str))
+
             conn.commit()
+
+        for sf_path in stale_files:
+            try:
+                sf_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        self._last_scan_stats = {
+            "added": inserted,
+            "modified": modified,
+            "removed": removed,
+            "renamed": renamed,
+        }
         return inserted
 
     def reset_failed_to_pending(self) -> int:
@@ -197,14 +428,29 @@ class PresetIndexer:
         status: str,
         preview_wav: str | None = None,
         anchor_wavs: list[str] | None = None,
+        anchor_notes: list[int] | None = None,
         error: str = "",
     ) -> None:
         with self._connect() as conn:
             if preview_wav is not None:
-                conn.execute(
-                    "UPDATE presets SET status = ?, preview_wav = ?, anchor_wavs = ?, error = ?, updated_at = ? WHERE id = ?",
-                    (status, preview_wav, json.dumps(anchor_wavs or []), error, time.time(), row_id),
-                )
+                if anchor_notes is not None:
+                    conn.execute(
+                        "UPDATE presets SET status = ?, preview_wav = ?, anchor_wavs = ?, anchor_notes = ?, error = ?, updated_at = ? WHERE id = ?",
+                        (
+                            status,
+                            preview_wav,
+                            json.dumps(anchor_wavs or []),
+                            json.dumps([int(n) for n in anchor_notes]),
+                            error,
+                            time.time(),
+                            row_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE presets SET status = ?, preview_wav = ?, anchor_wavs = ?, error = ?, updated_at = ? WHERE id = ?",
+                        (status, preview_wav, json.dumps(anchor_wavs or []), error, time.time(), row_id),
+                    )
             else:
                 conn.execute(
                     "UPDATE presets SET status = ?, error = ?, updated_at = ? WHERE id = ?",
@@ -217,21 +463,38 @@ class PresetIndexer:
             return self.config.serum2_plugin_path
         return self.config.serum1_plugin_path
 
-    def _active_library_prefixes(self) -> list[str]:
-        """Normalized directory prefixes for all enabled preset libraries in config."""
-        prefixes: list[str] = []
+    def _active_library_entries(self) -> list[tuple[str, Path, str, bool]]:
+        """Enabled library metadata sorted by prefix length descending (most specific root first)."""
+        entries: list[tuple[str, Path, str, bool]] = []
         for lib in self.config.preset_libraries:
             if not lib.enabled:
                 continue
             try:
-                resolved = str(lib.path.resolve())
+                resolved_path = lib.path.resolve()
             except OSError:
-                resolved = str(lib.path)
-            norm = os.path.normcase(os.path.normpath(resolved))
+                resolved_path = lib.path
+            norm = os.path.normcase(os.path.normpath(str(resolved_path)))
             if not norm.endswith(os.sep):
                 norm += os.sep
-            prefixes.append(norm)
-        return prefixes
+            entries.append((norm, resolved_path, lib.name, resolved_path.is_dir()))
+        entries.sort(key=lambda e: len(e[0]), reverse=True)
+        return entries
+
+    def _active_library_prefixes(self) -> list[str]:
+        """Normalized directory prefixes for all enabled preset libraries in config."""
+        return [e[0] for e in self._active_library_entries()]
+
+    @staticmethod
+    def _match_library_entry(
+        preset_path: str, entries: list[tuple[str, Path, str, bool]]
+    ) -> tuple[str, Path, str, bool] | None:
+        if not entries:
+            return None
+        norm = os.path.normcase(os.path.normpath(preset_path))
+        for entry in entries:
+            if norm.startswith(entry[0]):
+                return entry
+        return None
 
     @staticmethod
     def _in_library_prefixes(preset_path: str, prefixes: list[str]) -> bool:
@@ -432,11 +695,14 @@ class PresetIndexer:
                         cur_item = items[idx]
                         st = msg.get("status", "failed")
                         if st == "rendered":
+                            raw_notes = msg.get("anchor_notes")
+                            parsed_notes = [int(n) for n in raw_notes] if isinstance(raw_notes, list) else []
                             self._update_row(
                                 cur_item["id"],
                                 "rendered",
                                 preview_wav=msg.get("preview_wav"),
                                 anchor_wavs=[msg["features_path"]] if msg.get("features_path") else [],
+                                anchor_notes=parsed_notes,
                             )
                         else:
                             self._update_row(cur_item["id"], "failed", error=str(msg.get("error", "Render failed")))
@@ -473,15 +739,20 @@ class PresetIndexer:
         self,
         stop_event: threading.Event | None,
         progress_cb: Callable[[dict[str, Any]], None] | None,
-    ) -> None:
+    ) -> int:
         """Attach rendered fingerprints, ONNX timbre embeddings, and preview CLAP embeddings."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, preset_name, preview_wav, anchor_wavs FROM presets WHERE status = 'rendered' ORDER BY id ASC"
+                """
+                SELECT id, preset_name, preview_wav, anchor_wavs, COALESCE(anchor_notes, '[]') AS anchor_notes
+                FROM presets
+                WHERE status = 'rendered'
+                ORDER BY id ASC
+                """
             ).fetchall()
 
         if not rows:
-            return
+            return 0
 
         if progress_cb:
             progress_cb(
@@ -492,22 +763,44 @@ class PresetIndexer:
                 }
             )
 
+        # Pre-load models before touching any rows or .npz files so model-init failures
+        # (missing weights, offline HF cache miss, OOM) never mark rendered presets failed
+        # or delete their rendered .npz artefacts.
+        assert self.embedder is not None and self.timbre is not None
+        if hasattr(self.embedder, "load"):
+            self.embedder.load()
+        if hasattr(self.timbre, "load"):
+            self.timbre.load()
+
+        embedded_total = 0
         batch_size = 16
         for start in range(0, len(rows), batch_size):
             if stop_event is not None and stop_event.is_set():
                 break
 
-            ready: list[tuple[sqlite3.Row, np.ndarray, np.ndarray, Path]] = []
+            ready: list[tuple[sqlite3.Row, np.ndarray, np.ndarray, list[int], Path, np.ndarray | None]] = []
+            use_predecoded = hasattr(self.embedder, "embed_waveforms")
+
             for r in rows[start : start + batch_size]:
                 feat_paths = [Path(p) for p in json.loads(str(r["anchor_wavs"] or "[]"))]
                 preview = Path(str(r["preview_wav"]))
                 fps: np.ndarray | None = None
                 clips: np.ndarray | None = None
+                anchor_notes: list[int] = []
+                try:
+                    db_notes = json.loads(str(r["anchor_notes"] or "[]"))
+                    if isinstance(db_notes, list):
+                        anchor_notes = [int(n) for n in db_notes]
+                except Exception:
+                    anchor_notes = []
+
                 if feat_paths and feat_paths[0].suffix == ".npz" and feat_paths[0].is_file():
                     try:
                         with np.load(str(feat_paths[0]), allow_pickle=False) as d:
                             fps = np.asarray(d["fingerprints"], dtype=np.float16).reshape(-1, FEATURE_DIM)
                             clips = np.asarray(d["clips"], dtype=np.float16).reshape(-1, TIMBRE_CLIP_SAMPLES)
+                            if "anchor_notes" in d:
+                                anchor_notes = [int(n) for n in np.asarray(d["anchor_notes"]).ravel().tolist()]
                     except Exception:
                         fps, clips = None, None
                 if (
@@ -520,30 +813,50 @@ class PresetIndexer:
                     # Missing/legacy/corrupt artefacts: delete corrupt .npz and render this preset again
                     if feat_paths and feat_paths[0].suffix == ".npz":
                         feat_paths[0].unlink(missing_ok=True)
-                    self._update_row(int(r["id"]), "pending", preview_wav=str(preview), anchor_wavs=[])
+                    self._update_row(int(r["id"]), "pending", preview_wav=str(preview), anchor_wavs=[], anchor_notes=[])
                     continue
-                ready.append((r, fps, clips, feat_paths[0]))
+
+                decoded_wf: np.ndarray | None = None
+                if use_predecoded:
+                    try:
+                        decoded_wf = load_and_preprocess_audio(preview, apply_dereverb=False)
+                    except (InvalidAudioError, OSError) as audio_exc:
+                        err_msg = f"Embed audio error ({type(audio_exc).__name__}): {audio_exc}"
+                        self._update_row(int(r["id"]), "failed", error=err_msg)
+                        feat_paths[0].unlink(missing_ok=True)
+                        if progress_cb:
+                            progress_cb({**self.get_counts(), "log": f"{r['preset_name']}: {err_msg}"})
+                        continue
+
+                ready.append((r, fps, clips, anchor_notes, feat_paths[0], decoded_wf))
 
             if not ready:
                 continue
 
             try:
-                clap_vecs = self.embedder.embed_batch(
-                    [Path(str(r["preview_wav"])) for r, _, _, _ in ready], batch_size=16, apply_dereverb=False
-                )
-                all_clips = np.vstack([clips for _, _, clips, _ in ready]).astype(np.float32)
+                if use_predecoded:
+                    clap_vecs = self.embedder.embed_waveforms([wf for _, _, _, _, _, wf in ready if wf is not None])
+                else:
+                    clap_vecs = self.embedder.embed_batch(
+                        [Path(str(r["preview_wav"])) for r, _, _, _, _, _ in ready],
+                        batch_size=16,
+                        apply_dereverb=False,
+                    )
+                all_clips = np.vstack([clips for _, _, clips, _, _, _ in ready]).astype(np.float32)
                 all_timbre = self.timbre.embed_waveforms(all_clips, batch_size=64).astype(np.float16)
-                per_item_embs: list[tuple[sqlite3.Row, np.ndarray, np.ndarray, Path, np.ndarray, np.ndarray]] = []
+                per_item_embs: list[
+                    tuple[sqlite3.Row, np.ndarray, np.ndarray, list[int], Path, np.ndarray, np.ndarray]
+                ] = []
                 t_offset = 0
-                for (r, fps, clips, feat_path), clap_vec in zip(ready, clap_vecs):
+                for (r, fps, clips, notes, feat_path, _wf), clap_vec in zip(ready, clap_vecs):
                     n_anc = int(clips.shape[0])
                     t_embs = all_timbre[t_offset : t_offset + n_anc]
                     t_offset += n_anc
-                    per_item_embs.append((r, fps, clips, feat_path, clap_vec, t_embs))
-            except Exception as batch_exc:
-                # Batch embedding failed (e.g. one corrupt WAV): isolate per preset instead of aborting
+                    per_item_embs.append((r, fps, clips, notes, feat_path, clap_vec, t_embs))
+            except (InvalidAudioError, OSError) as batch_audio_exc:
+                # Per-file audio failure in embed_batch fallback: isolate bad files without losing good ones
                 per_item_embs = []
-                for r, fps, clips, feat_path in ready:
+                for r, fps, clips, notes, feat_path, _wf in ready:
                     try:
                         clap_vec = self.embedder.embed_batch(
                             [Path(str(r["preview_wav"]))], batch_size=1, apply_dereverb=False
@@ -551,25 +864,37 @@ class PresetIndexer:
                         t_embs = self.timbre.embed_waveforms(
                             clips.astype(np.float32), batch_size=64
                         ).astype(np.float16)
-                        per_item_embs.append((r, fps, clips, feat_path, clap_vec, t_embs))
-                    except Exception as item_exc:
+                        per_item_embs.append((r, fps, clips, notes, feat_path, clap_vec, t_embs))
+                    except (InvalidAudioError, OSError) as item_exc:
                         err_msg = f"Embed error ({type(item_exc).__name__}): {item_exc}"
                         self._update_row(int(r["id"]), "failed", error=err_msg)
                         feat_path.unlink(missing_ok=True)
                         if progress_cb:
-                            progress_cb({**self.get_counts(), "log": f"{r['preset_name']}: {err_msg} (batch: {batch_exc})"})
+                            progress_cb(
+                                {**self.get_counts(), "log": f"{r['preset_name']}: {err_msg} (batch: {batch_audio_exc})"}
+                            )
+            except Exception as model_exc:
+                # Model/OOM/runtime failure: NEVER delete .npz files or mark rendered presets failed.
+                if progress_cb:
+                    progress_cb(
+                        {
+                            **self.get_counts(),
+                            "log": f"Model embedding failed ({type(model_exc).__name__}): {model_exc}; rendered artefacts preserved.",
+                        }
+                    )
+                raise
 
             if not per_item_embs:
                 continue
 
             now = time.time()
             with self._connect() as conn:
-                for r, fps, _clips, _feat_path, clap_vec, t_embs in per_item_embs:
+                for r, fps, _clips, notes, _feat_path, clap_vec, t_embs in per_item_embs:
                     conn.execute(
                         """
                         UPDATE presets
                         SET status = 'indexed', embedding = ?, fingerprints = ?, timbre_embs = ?, embedding_count = ?,
-                            anchor_wavs = '[]', error = '', updated_at = ?
+                            anchor_wavs = '[]', anchor_notes = ?, error = '', updated_at = ?
                         WHERE id = ?
                         """,
                         (
@@ -577,14 +902,16 @@ class PresetIndexer:
                             fps.tobytes(),
                             t_embs.tobytes(),
                             int(fps.shape[0]),
+                            json.dumps(notes if len(notes) == int(fps.shape[0]) else []),
                             now,
                             int(r["id"]),
                         ),
                     )
                 conn.commit()
-            for _r, _fps, _clips, feat_path, _cv, _te in per_item_embs:
+            for _r, _fps, _clips, _notes, feat_path, _cv, _te in per_item_embs:
                 feat_path.unlink(missing_ok=True)
 
+            embedded_total += len(per_item_embs)
             if progress_cb:
                 last_name = str(per_item_embs[-1][0]["preset_name"])
                 progress_cb(
@@ -594,23 +921,32 @@ class PresetIndexer:
                         "log": f"Embedded batch {start + 1}..{start + len(ready)} / {len(rows)}",
                     }
                 )
+        return embedded_total
 
     def export_index(self) -> int:
         """Atomically export timbre.npy + fingerprints.npy + clap.npy + metadata.json."""
         with self._connect() as conn:
+            row_ver = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
+            if row_ver is not None and int(row_ver["value"]) != FEATURE_VERSION:
+                raise RuntimeError(
+                    f"Refusing to export index: database feature_version={row_ver['value']} != {FEATURE_VERSION}."
+                )
             rows = conn.execute(
                 """
                 SELECT id, preset_path, preset_name, synth, library_name, extension, preview_wav,
-                       embedding, fingerprints, timbre_embs, file_hash, content_hash
+                       embedding, fingerprints, timbre_embs, file_hash, content_hash,
+                       COALESCE(anchor_notes, '[]') AS anchor_notes
                 FROM presets
                 WHERE status = 'indexed' AND embedding IS NOT NULL AND fingerprints IS NOT NULL AND timbre_embs IS NOT NULL
                 ORDER BY id ASC
                 """
             ).fetchall()
 
-        enabled_prefixes = self._active_library_prefixes()
+        active_entries = self._active_library_entries()
+        note_to_slot = {int(n): i for i, n in enumerate(ANCHOR_NOTES)}
         presets_meta: list[dict[str, Any]] = []
         anchor_to_preset: list[int] = []
+        anchor_slots: list[int] = []
         fp_chunks: list[np.ndarray] = []
         timbre_chunks: list[np.ndarray] = []
         clap_vecs: list[np.ndarray] = []
@@ -619,7 +955,12 @@ class PresetIndexer:
 
         for r in rows:
             preset_path_str = str(r["preset_path"])
-            if not self._in_library_prefixes(preset_path_str, enabled_prefixes):
+            matched_lib = self._match_library_entry(preset_path_str, active_entries)
+            if matched_lib is None:
+                continue
+            _lib_prefix, lib_root, lib_name, lib_is_dir = matched_lib
+            if lib_is_dir and not os.path.isfile(preset_path_str):
+                # Preset file was deleted inside an accessible library folder
                 continue
             fps = np.frombuffer(r["fingerprints"], dtype=np.float16)
             t_embs = np.frombuffer(r["timbre_embs"], dtype=np.float16)
@@ -643,13 +984,34 @@ class PresetIndexer:
                 if file_hash or content_hash:
                     hash_updates.append((file_hash, content_hash, int(r["id"])))
 
+            try:
+                rel_path = Path(os.path.relpath(preset_path_str, str(lib_root))).as_posix()
+            except ValueError:
+                rel_path = Path(preset_path_str).name
+
+            n_anc = int(fps.shape[0])
+            stored_notes: list[int] = []
+            try:
+                raw_notes = json.loads(str(r["anchor_notes"] or "[]"))
+                if isinstance(raw_notes, list):
+                    stored_notes = [int(n) for n in raw_notes]
+            except Exception:
+                stored_notes = []
+            if len(stored_notes) == n_anc and all(n in note_to_slot for n in stored_notes):
+                preset_slots = [note_to_slot[n] for n in stored_notes]
+            elif n_anc == len(ANCHOR_NOTES):
+                preset_slots = list(range(len(ANCHOR_NOTES)))
+            else:
+                preset_slots = [-1] * n_anc
+
             preset_idx = len(presets_meta)
             presets_meta.append(
                 {
                     "preset_path": preset_path_str,
+                    "rel_path": rel_path,
                     "preset_name": str(r["preset_name"]),
                     "synth": synth_str,
-                    "library_name": str(r["library_name"]),
+                    "library_name": lib_name,
                     "extension": str(r["extension"]),
                     "preview_wav": str(r["preview_wav"]),
                 }
@@ -658,7 +1020,8 @@ class PresetIndexer:
             fp_chunks.append(fps)
             timbre_chunks.append(t_embs)
             clap_vecs.append(clap)
-            anchor_to_preset.extend([preset_idx] * fps.shape[0])
+            anchor_to_preset.extend([preset_idx] * n_anc)
+            anchor_slots.extend(preset_slots)
 
         if hash_updates:
             with self._connect() as conn:
@@ -672,27 +1035,39 @@ class PresetIndexer:
         for item, gid in zip(presets_meta, group_ids):
             item["group_id"] = int(gid)
 
-        fp_mat = np.vstack(fp_chunks) if fp_chunks else np.zeros((0, FEATURE_DIM), dtype=np.float16)
-        timbre_mat = np.vstack(timbre_chunks) if timbre_chunks else np.zeros((0, TIMBRE_DIM), dtype=np.float16)
+        fp_mat = np.concatenate(fp_chunks, axis=0) if fp_chunks else np.zeros((0, FEATURE_DIM), dtype=np.float16)
+        timbre_mat = (
+            np.concatenate(timbre_chunks, axis=0) if timbre_chunks else np.zeros((0, TIMBRE_DIM), dtype=np.float16)
+        )
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
         idx = self.config.index_dir
-        for name, arr in (("timbre.npy", timbre_mat), ("fingerprints.npy", fp_mat), ("clap.npy", clap_mat)):
-            with open(idx / f"{name}.tmp", "wb") as f:
-                np.save(f, arr)
-        meta_payload = {
-            "feature_version": FEATURE_VERSION,
-            "timbre_dim": TIMBRE_DIM,
-            "presets": presets_meta,
-            "anchor_to_preset": anchor_to_preset,
-            "duplicate_groups": duplicate_groups,
-        }
-        (idx / "metadata.json.tmp").write_text(json.dumps(meta_payload), encoding="utf-8")
+        tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_paths: list[tuple[Path, Path]] = []
+        try:
+            for name, arr in (("timbre.npy", timbre_mat), ("fingerprints.npy", fp_mat), ("clap.npy", clap_mat)):
+                tmp_file = idx / f"{name}{tmp_suffix}"
+                tmp_paths.append((tmp_file, idx / name))
+                with open(tmp_file, "wb") as f:
+                    np.save(f, arr)
+            meta_payload = {
+                "feature_version": FEATURE_VERSION,
+                "timbre_dim": TIMBRE_DIM,
+                "presets": presets_meta,
+                "anchor_to_preset": anchor_to_preset,
+                "anchor_slots": anchor_slots,
+                "duplicate_groups": duplicate_groups,
+            }
+            meta_tmp = idx / f"metadata.json{tmp_suffix}"
+            tmp_paths.append((meta_tmp, idx / "metadata.json"))
+            meta_tmp.write_text(json.dumps(meta_payload, separators=(",", ":")), encoding="utf-8")
 
-        # metadata.json last: the search engine reloads when it changes
-        atomic_replace(idx / "timbre.npy.tmp", idx / "timbre.npy")
-        atomic_replace(idx / "fingerprints.npy.tmp", idx / "fingerprints.npy")
-        atomic_replace(idx / "clap.npy.tmp", idx / "clap.npy")
-        atomic_replace(idx / "metadata.json.tmp", idx / "metadata.json")
+            # metadata.json last: the search engine reloads when it changes
+            for src_tmp, dst_final in tmp_paths:
+                atomic_replace(src_tmp, dst_final)
+        except BaseException:
+            for src_tmp, _dst in tmp_paths:
+                src_tmp.unlink(missing_ok=True)
+            raise
         (idx / "embeddings.npy").unlink(missing_ok=True)  # pre-v2 index file
         return len(presets_meta)
 
@@ -704,17 +1079,30 @@ class PresetIndexer:
         progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, int]:
         """Scan libraries, render pending presets in isolated batches, embed, and export index."""
+        migrated = self._ensure_feature_version(progress_cb=progress_cb)
         added = self.scan_libraries()
+        scan_stats = dict(self._last_scan_stats)
         if retry_failed:
             self.reset_failed_to_pending()
 
         if progress_cb:
-            progress_cb({**self.get_counts(), "log": f"Library scan complete (+{added} new presets)."})
+            extras: list[str] = [f"+{added} new"]
+            if scan_stats["modified"]:
+                extras.append(f"~{scan_stats['modified']} modified")
+            if scan_stats["removed"]:
+                extras.append(f"-{scan_stats['removed']} removed")
+            if scan_stats["renamed"]:
+                extras.append(f"{scan_stats['renamed']} renamed")
+            progress_cb({**self.get_counts(), "log": f"Library scan complete ({', '.join(extras)})."})
+
+        dirty = bool(migrated or scan_stats["modified"] or scan_stats["removed"] or scan_stats["renamed"])
+        last_export_t = time.monotonic()
 
         # Embed any leftover rendered rows from an interrupted run first so rows with
         # missing/corrupt .npz artefacts are reset to 'pending' and rendered in this same run.
         if stop_event is None or not stop_event.is_set():
-            self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb)
+            if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
+                dirty = True
 
         enabled_prefixes = self._active_library_prefixes()
         with self._connect() as conn:
@@ -746,7 +1134,8 @@ class PresetIndexer:
         if progress_cb and chunks:
             progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers..."})
 
-        # Render in rounds and publish the index after each round, so search works while indexing
+        # Render in rounds and periodically publish the index so search works while indexing
+        # without rewriting hundreds of megabytes on every short batch.
         for round_start in range(0, len(chunks), workers):
             if stop_event is not None and stop_event.is_set():
                 break
@@ -758,16 +1147,32 @@ class PresetIndexer:
                 for fut in futures:
                     fut.result()
             if stop_event is None or not stop_event.is_set():
-                self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb)
-                self.export_index()
+                if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
+                    dirty = True
+                now_mono = time.monotonic()
+                index_missing = not (self.config.index_dir / "metadata.json").is_file()
+                if dirty and (index_missing or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
+                    self.export_index()
+                    dirty = False
+                    last_export_t = time.monotonic()
 
-        if stop_event is None or not stop_event.is_set():
-            self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb)
+        stopped = stop_event is not None and stop_event.is_set()
+        if not stopped:
+            if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
+                dirty = True
 
-        exported = self.export_index()
+        index_missing = not all(
+            (self.config.index_dir / fname).is_file()
+            for fname in ("timbre.npy", "fingerprints.npy", "clap.npy", "metadata.json")
+        )
         counts = self.get_counts()
-        if progress_cb:
-            progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} presets ready)."})
+        if dirty or index_missing or not stopped:
+            exported = self.export_index()
+            counts = self.get_counts()
+            if progress_cb:
+                progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} presets ready)."})
+        elif progress_cb:
+            progress_cb({**counts, "current_preset": "", "log": "Indexing stopped."})
         return counts
 
 

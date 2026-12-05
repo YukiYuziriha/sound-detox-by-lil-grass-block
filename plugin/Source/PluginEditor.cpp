@@ -1613,15 +1613,24 @@ void SerumFinderAudioProcessorEditor::resized()
         librariesListBox.setBounds(content.removeFromTop(120));
         content.removeFromTop(8);
 
-        auto actionRow = content.removeFromTop(28);
-        startIndexBtn.setBounds(actionRow.removeFromLeft(185).reduced(2, 0));
-        stopIndexBtn.setBounds(actionRow.removeFromLeft(76).reduced(2, 0));
-        actionRow.removeFromLeft(10);
-        retryFailedToggle.setBounds(actionRow.removeFromLeft(130));
-
+        indexProgressBar.setBounds(content.removeFromTop(20));
         content.removeFromTop(8);
-        indexProgressBar.setBounds(content.removeFromTop(18));
-        content.removeFromTop(4);
+
+        auto actionRow = content.removeFromTop(28);
+        constexpr int startW = 185;
+        constexpr int gap1 = 6;
+        constexpr int stopW = 76;
+        constexpr int gap2 = 10;
+        constexpr int retryW = 108;
+        constexpr int totalW = startW + gap1 + stopW + gap2 + retryW;
+        auto centeredRow = actionRow.withSizeKeepingCentre(juce::jmin(actionRow.getWidth(), totalW), actionRow.getHeight());
+        startIndexBtn.setBounds(centeredRow.removeFromLeft(startW).reduced(2, 0));
+        centeredRow.removeFromLeft(gap1);
+        stopIndexBtn.setBounds(centeredRow.removeFromLeft(stopW).reduced(2, 0));
+        centeredRow.removeFromLeft(gap2);
+        retryFailedToggle.setBounds(centeredRow.removeFromLeft(retryW));
+
+        content.removeFromTop(6);
         indexStatsLabel.setBounds(content.removeFromTop(20));
         content.removeFromTop(4);
         indexLogBox.setBounds(content);

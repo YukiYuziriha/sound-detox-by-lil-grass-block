@@ -19,13 +19,22 @@ def _app_data_dir() -> Path:
     return Path.home() / ".config" / "SerumFinder"
 
 
+_MAX_SERVER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
 def _ensure_stdio_for_pythonw() -> None:
-    """Redirect None stdout/stderr (from Windows pythonw.exe) to a log file."""
+    """Redirect None stdout/stderr (from Windows pythonw.exe) to a rotated log file."""
     if sys.stdout is not None and sys.stderr is not None:
         return
     log_dir = _app_data_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = open(log_dir / "server.log", "a", encoding="utf-8", errors="replace", buffering=1)
+    log_path = log_dir / "server.log"
+    try:
+        if log_path.is_file() and log_path.stat().st_size >= _MAX_SERVER_LOG_BYTES:
+            os.replace(log_path, log_dir / "server.log.1")
+    except OSError:
+        pass
+    log_file = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
     if sys.stdout is None:
         sys.stdout = log_file
     if sys.stderr is None:
@@ -34,7 +43,9 @@ def _ensure_stdio_for_pythonw() -> None:
 
 _ensure_stdio_for_pythonw()
 
+from contextlib import asynccontextmanager
 import json
+import math
 import subprocess
 import tempfile
 import threading
@@ -54,16 +65,31 @@ from config import (
     atomic_replace,
     detect_default_paths,
     load_config,
+    resolve_path,
     save_config,
 )
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError
 from src.indexer import PresetIndexer
-from src.search import IndexBusyError, PresetSearchEngine, SilentQueryError
+from src.search import (
+    MAX_TOP_K,
+    VALID_SYNTH_FILTERS,
+    IndexBusyError,
+    PresetSearchEngine,
+    SilentQueryError,
+)
 from src.timbre import TimbreEmbedder
 
-app = FastAPI(title="Serum Finder Local Backend", version="1.0.0")
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB
+_CONFIG_REFRESH_WAIT_SEC = 2.5
 
 _state_lock = threading.Lock()
+_export_lock = threading.Lock()
+_refresh_cond = threading.Condition(_state_lock)
+_refresh_gen: int = 0
+_refresh_completed_gen: int = 0
+_refresh_worker_active: bool = False
+_refresh_thread: threading.Thread | None = None
 _config: AppConfig = load_config()
 _embedder: ClapEmbedder = ClapEmbedder(model_name=_config.clap_model)
 _timbre: TimbreEmbedder = TimbreEmbedder()
@@ -80,6 +106,15 @@ _index_status: dict[str, Any] = {
     "current_preset": "",
     "logs": [],
 }
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    write_backend_discovery_file(_config)
+    yield
+
+
+app = FastAPI(title="Serum Finder Local Backend", version="1.0.0", lifespan=_lifespan)
 
 
 @app.exception_handler(Exception)
@@ -153,9 +188,87 @@ class RevealRequest(BaseModel):
     path: str
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    write_backend_discovery_file(_config)
+def _lib_signature(libs: list[PresetLibraryConfig]) -> list[tuple[str, str, str, bool]]:
+    return [
+        (
+            lib.name,
+            lib.synth,
+            os.path.normcase(os.path.normpath(str(lib.path))),
+            bool(lib.enabled),
+        )
+        for lib in libs
+    ]
+
+
+def _validate_search_params(
+    top_k: int,
+    synth: str,
+    start_sec: float | None,
+    end_sec: float | None,
+) -> tuple[int, str]:
+    if top_k < 1 or top_k > MAX_TOP_K:
+        raise HTTPException(
+            status_code=400,
+            detail=f"top_k must be between 1 and {MAX_TOP_K} (got {top_k}).",
+        )
+    norm_synth = (synth or "all").strip().lower()
+    if norm_synth not in VALID_SYNTH_FILTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid synth filter {synth!r}; expected one of: all, serum1, serum2.",
+        )
+    if start_sec is not None and (not math.isfinite(start_sec) or start_sec < 0.0):
+        raise HTTPException(status_code=400, detail="start_sec must be a finite non-negative number.")
+    if end_sec is not None and (not math.isfinite(end_sec) or end_sec <= 0.0):
+        raise HTTPException(status_code=400, detail="end_sec must be a finite positive number.")
+    if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+        raise HTTPException(status_code=400, detail="Selected audio region is empty.")
+    return top_k, norm_synth
+
+
+def _refresh_worker() -> None:
+    """Single coalescing worker that serializes config-triggered index exports."""
+    global _refresh_completed_gen, _refresh_worker_active
+    try:
+        while True:
+            with _refresh_cond:
+                if _refresh_completed_gen >= _refresh_gen:
+                    _refresh_worker_active = False
+                    return
+                target_gen = _refresh_gen
+                if _index_status["running"]:
+                    _refresh_completed_gen = target_gen
+                    _refresh_worker_active = False
+                    _refresh_cond.notify_all()
+                    return
+
+            with _export_lock:
+                with _state_lock:
+                    indexing_now = bool(_index_status["running"])
+                    cfg_snapshot = _config
+                if not indexing_now and (cfg_snapshot.index_dir / "presets.db").is_file():
+                    try:
+                        indexer = PresetIndexer(config=cfg_snapshot, embedder=_embedder, timbre=_timbre)
+                        indexer.export_index()
+                        _search_engine.reload_if_needed()
+                    except Exception as exc:
+                        print(
+                            f"[server] Warning: failed to refresh index after library change: {exc}",
+                            file=sys.stderr,
+                        )
+
+            with _refresh_cond:
+                if target_gen > _refresh_completed_gen:
+                    _refresh_completed_gen = target_gen
+                _refresh_cond.notify_all()
+                if _refresh_completed_gen >= _refresh_gen:
+                    _refresh_worker_active = False
+                    return
+    except BaseException:
+        with _refresh_cond:
+            _refresh_worker_active = False
+            _refresh_cond.notify_all()
+        raise
 
 
 @app.get("/health")
@@ -186,63 +299,80 @@ def get_detected_paths() -> dict[str, Any]:
 
 @app.post("/config")
 def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
-    global _config, _status_indexer
-    with _state_lock:
+    global _refresh_gen, _refresh_worker_active, _refresh_thread
+    parsed_libs: list[PresetLibraryConfig] = []
+    for lib in req.preset_libraries:
+        resolved_lib = resolve_path(lib.path, PROJECT_ROOT)
+        if resolved_lib is None:
+            continue
+        norm_synth = (lib.synth or "serum1").strip().lower()
+        if norm_synth not in ("serum1", "serum2"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid library synth {lib.synth!r}; expected 'serum1' or 'serum2'.",
+            )
+        parsed_libs.append(
+            PresetLibraryConfig(
+                name=lib.name.strip() or resolved_lib.name,
+                synth=norm_synth,
+                path=resolved_lib,
+                enabled=bool(lib.enabled),
+            )
+        )
+
+    s1_path = resolve_path(req.serum1_plugin_path, PROJECT_ROOT)
+    s2_path = resolve_path(req.serum2_plugin_path, PROJECT_ROOT)
+
+    target_gen: int | None = None
+    with _refresh_cond:
         if _index_status["running"]:
             raise HTTPException(status_code=409, detail="Stop indexing before changing configuration.")
 
-        old_libs = [(os.path.normcase(str(l.path)), bool(l.enabled)) for l in _config.preset_libraries]
-        _config.serum1_plugin_path = Path(req.serum1_plugin_path).expanduser() if req.serum1_plugin_path.strip() else None
-        _config.serum2_plugin_path = Path(req.serum2_plugin_path).expanduser() if req.serum2_plugin_path.strip() else None
-        _config.preset_libraries = [
-            PresetLibraryConfig(
-                name=lib.name.strip() or Path(lib.path).name,
-                synth=lib.synth if lib.synth in ("serum1", "serum2") else "serum1",
-                path=Path(lib.path).expanduser(),
-                enabled=lib.enabled,
-            )
-            for lib in req.preset_libraries
-            if lib.path.strip()
-        ]
-        new_libs = [(os.path.normcase(str(l.path)), bool(l.enabled)) for l in _config.preset_libraries]
+        old_libs = _lib_signature(_config.preset_libraries)
+        _config.serum1_plugin_path = s1_path
+        _config.serum2_plugin_path = s2_path
+        _config.preset_libraries = parsed_libs
+        new_libs = _lib_signature(_config.preset_libraries)
         save_config(_config)
         _search_engine.config = _config
         result = _config.to_dict()
         libs_changed = old_libs != new_libs
         db_exists = (_config.index_dir / "presets.db").is_file()
         if libs_changed and db_exists:
-            if _status_indexer is None or _status_indexer.config is not _config:
-                _status_indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
-            export_indexer = _status_indexer
-        else:
-            export_indexer = None
+            _refresh_gen += 1
+            target_gen = _refresh_gen
+            if not _refresh_worker_active:
+                _refresh_worker_active = True
+                _refresh_thread = threading.Thread(target=_refresh_worker, daemon=True)
+                _refresh_thread.start()
+            # Wait briefly so normal libraries refresh synchronously before returning,
+            # while large libraries never exceed the plugin's HTTP timeout.
+            _refresh_cond.wait_for(
+                lambda: _refresh_completed_gen >= target_gen,
+                timeout=_CONFIG_REFRESH_WAIT_SEC,
+            )
 
-    if export_indexer is not None:
-        try:
-            export_indexer.export_index()
-            _search_engine.reload_if_needed()
-        except Exception as exc:
-            print(f"[server] Warning: failed to refresh index after library change: {exc}", file=sys.stderr)
     return result
 
 
 @app.post("/search-path")
 def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
+    top_k, norm_synth = _validate_search_params(req.top_k, req.synth, req.start_sec, req.end_sec)
     target = Path(req.path).expanduser()
     if not target.is_file():
         raise HTTPException(status_code=404, detail=f"Audio file not found: {target}")
     try:
         results = _search_engine.search(
             query_audio=target,
-            top_k=req.top_k,
-            synth_filter=req.synth,
+            top_k=top_k,
+            synth_filter=norm_synth,
             exclude_arps=req.exclude_arps,
             start_sec=req.start_sec,
             end_sec=req.end_sec,
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
-    except (AudioTooLongError, SilentQueryError, InvalidAudioError) as exc:
+    except (AudioTooLongError, SilentQueryError, InvalidAudioError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IndexBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -257,34 +387,48 @@ async def search_presets(
     start_sec: float | None = Form(None),
     end_sec: float | None = Form(None),
 ) -> dict[str, Any]:
+    top_k_val, norm_synth = _validate_search_params(top_k, synth, start_sec, end_sec)
     suffix = Path(file.filename or "query.wav").suffix or ".wav"
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
-
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
-        tf.write(data)
-        tmp_path = Path(tf.name)
+    tmp_path: Path | None = None
+    total_bytes = 0
 
     try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+            tmp_path = Path(tf.name)
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Uploaded audio file exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB size limit.",
+                    )
+                tf.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+
         # Search is CPU-bound and synchronous: keep it off the asyncio event loop
         results = await run_in_threadpool(
             _search_engine.search,
             query_audio=tmp_path,
-            top_k=top_k,
-            synth_filter=synth,
+            top_k=top_k_val,
+            synth_filter=norm_synth,
             exclude_arps=exclude_arps,
             start_sec=start_sec,
             end_sec=end_sec,
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
-    except (AudioTooLongError, SilentQueryError, InvalidAudioError) as exc:
+    except (AudioTooLongError, SilentQueryError, InvalidAudioError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IndexBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
-        if tmp_path.exists():
+        await file.close()
+        if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
 
 
@@ -292,12 +436,24 @@ async def search_presets(
 def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
     global _index_thread, _index_stop_event
     req = req or IndexStartRequest()
+    if req.limit is not None and req.limit < 1:
+        raise HTTPException(status_code=400, detail="limit must be >= 1.")
+
+    with _state_lock:
+        if _index_status["running"]:
+            return {"started": False, "message": "Indexing already running."}
+        cfg_snapshot = _config
+
+    # Seed counts from DB before reporting running=True so polling during library scan
+    # after a cold start shows real counts instead of zeros.
+    seed_counts = PresetIndexer(config=cfg_snapshot, read_only=True).get_counts()
 
     with _state_lock:
         if _index_status["running"]:
             return {"started": False, "message": "Indexing already running."}
         _index_stop_event = threading.Event()
         _index_status["running"] = True
+        _index_status.update(seed_counts)
         _index_status["current_preset"] = "Scanning libraries..."
         _index_status["logs"] = ["Starting indexing job..."]
 
@@ -314,7 +470,12 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
 
     def _worker() -> None:
         try:
-            indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
+            # Wait for any in-flight config-triggered export to finish before indexing
+            with _export_lock:
+                pass
+            with _state_lock:
+                cfg = _config
+            indexer = PresetIndexer(config=cfg, embedder=_embedder, timbre=_timbre)
             indexer.run(
                 limit=req.limit,
                 retry_failed=req.retry_failed,
@@ -336,28 +497,25 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
 
 @app.post("/index/stop")
 def stop_indexing() -> dict[str, Any]:
-    should_log = False
     with _state_lock:
-        if _index_stop_event is not None:
+        was_running = bool(_index_status["running"])
+        if was_running and _index_stop_event is not None:
             _index_stop_event.set()
-            should_log = bool(_index_status["running"])
-    if should_log:
+    if was_running:
         _append_log("Stop requested by user...")
-    return {"stopping": True}
-
-
-_status_indexer: PresetIndexer | None = None
+    return {"stopping": was_running}
 
 
 @app.get("/index/status")
 def index_status() -> dict[str, Any]:
-    global _status_indexer
-    # One cached indexer: constructing one runs schema checks on every 600 ms poll
     with _state_lock:
-        if _status_indexer is None or _status_indexer.config is not _config:
-            _status_indexer = PresetIndexer(config=_config, embedder=_embedder, timbre=_timbre)
-        indexer = _status_indexer
-    db_counts = indexer.get_counts()
+        if _index_status["running"]:
+            status = dict(_index_status)
+            status["logs"] = list(_index_status.get("logs", []))
+            return status
+        cfg = _config
+
+    db_counts = PresetIndexer(config=cfg, read_only=True).get_counts()
     with _state_lock:
         status = dict(_index_status)
         if not status["running"]:

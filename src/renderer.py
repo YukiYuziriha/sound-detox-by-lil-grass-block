@@ -147,7 +147,7 @@ def ensure_stereo(audio: np.ndarray) -> np.ndarray:
 
 
 def postprocess_audio(audio: np.ndarray, sample_rate: int, target_dbfs: float = -1.0) -> np.ndarray:
-    """Reject silent renders, trim excessive trailing silence, and normalize to -1 dBFS."""
+    """Reject silent renders, normalize to -1 dBFS, and trim excessive trailing silence."""
     stereo = ensure_stereo(audio)
     if stereo.size and not np.isfinite(stereo).all():
         raise RuntimeError("Rendered audio contains NaN/Inf samples.")
@@ -155,17 +155,21 @@ def postprocess_audio(audio: np.ndarray, sample_rate: int, target_dbfs: float = 
     if peak < 1e-4:
         raise SilentRenderError(f"Rendered audio is silent (peak={peak:.2e}).")
 
-    abs_mono = np.max(np.abs(stereo), axis=0)
-    active = np.where(abs_mono > 1e-3)[0]
+    target_peak = float(10.0 ** (target_dbfs / 20.0))
+    scale = target_peak / peak
+    normalized = np.clip(stereo * scale, -1.0, 1.0).astype(np.float32)
+
+    # Trim trailing silence relative to the normalized peak (-60 dB below target_peak)
+    # so quiet presets are not truncated before normalization.
+    abs_mono = np.max(np.abs(normalized), axis=0)
+    active = np.where(abs_mono > target_peak * 1e-3)[0]
     if active.size > 0:
         min_samples = int(0.25 * sample_rate)
         tail_margin = int(0.15 * sample_rate)
-        end_idx = min(stereo.shape[1], max(min_samples, int(active[-1]) + tail_margin))
-        stereo = stereo[:, :end_idx]
+        end_idx = min(normalized.shape[1], max(min_samples, int(active[-1]) + tail_margin))
+        normalized = normalized[:, :end_idx]
 
-    target_peak = float(10.0 ** (target_dbfs / 20.0))
-    scale = target_peak / peak
-    return np.clip(stereo * scale, -1.0, 1.0).astype(np.float32)
+    return normalized
 
 
 def write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> Path:

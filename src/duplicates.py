@@ -114,15 +114,47 @@ def group_duplicates(
         full_idxs = [
             i for i, fp in enumerate(fp_chunks) if fp.ndim == 2 and fp.shape[0] == expected_anchors
         ]
-        if len(full_idxs) >= 2:
-            mat = np.stack([fp_chunks[i].astype(np.float32) for i in full_idxs])  # (K, A, D)
-            flat = mat.reshape(len(full_idxs), -1)
-            mean_sim = (flat @ flat.T) / float(expected_anchors)
-            rows, cols = np.where(np.triu(mean_sim > fp_threshold, 1))
-            for r, c in zip(rows, cols):
-                per_anchor = np.einsum("ij,ij->i", mat[r], mat[c])
+        k = len(full_idxs)
+        if k >= 2:
+            # Tiled single-anchor pre-screen: min_a dot(r[a], c[a]) > fp_threshold requires
+            # dot(r[a0], c[a0]) > fp_threshold for any single anchor a0. Computing only the
+            # upper-triangle tiles of one anchor cuts FLOPs ~10-20x and peak RAM ~40x while
+            # remaining lossless (with a small float32 rounding margin).
+            a0 = expected_anchors // 2
+            screen_thresh = fp_threshold - 1e-4
+            block_size = 1024
+            anchor0 = np.stack([fp_chunks[i][a0].astype(np.float32) for i in full_idxs])  # (K, D)
+            cand_pairs: list[tuple[int, int]] = []
+            for r0 in range(0, k, block_size):
+                r1 = min(k, r0 + block_size)
+                block_r = anchor0[r0:r1]
+                for c0 in range(r0, k, block_size):
+                    c1 = min(k, c0 + block_size)
+                    sim = block_r @ anchor0[c0:c1].T
+                    if r0 == c0:
+                        rr, cc = np.where(np.triu(sim > screen_thresh, 1))
+                    else:
+                        rr, cc = np.where(sim > screen_thresh)
+                    if rr.size:
+                        for dr, dc in zip(rr.tolist(), cc.tolist()):
+                            cand_pairs.append((r0 + dr, c0 + dc))
+
+            fp_cache: dict[int, np.ndarray] = {}
+
+            def _get_fp(pos: int) -> np.ndarray:
+                arr = fp_cache.get(pos)
+                if arr is None:
+                    arr = fp_chunks[full_idxs[pos]].astype(np.float32)
+                    fp_cache[pos] = arr
+                return arr
+
+            for r, c in cand_pairs:
+                idx_r, idx_c = full_idxs[r], full_idxs[c]
+                if find(idx_r) == find(idx_c):
+                    continue
+                per_anchor = np.einsum("ij,ij->i", _get_fp(r), _get_fp(c))
                 if float(per_anchor.min()) > fp_threshold:
-                    union(full_idxs[int(r)], full_idxs[int(c)])
+                    union(idx_r, idx_c)
 
     components: dict[int, list[int]] = defaultdict(list)
     for i in range(n):

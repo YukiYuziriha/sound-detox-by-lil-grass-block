@@ -112,6 +112,45 @@ def dereverberate_mid_core(
     return mono.astype(np.float32)
 
 
+def preprocess_clap_waveform(
+    audio: np.ndarray,
+    sr: int = CLAP_SAMPLE_RATE,
+    target_sr: int = CLAP_SAMPLE_RATE,
+    trim_top_db: float = 35.0,
+    max_duration_sec: float = 10.0,
+    apply_dereverb: bool = True,
+) -> np.ndarray:
+    """Resample an in-memory waveform to target_sr and apply CLAP preprocessing."""
+    y = np.asarray(audio, dtype=np.float32)
+    if y.size > 0 and not np.isfinite(y).all():
+        raise InvalidAudioError("Audio file contains NaN or Inf samples.")
+
+    if y.size == 0:
+        return np.zeros(target_sr, dtype=np.float32)
+
+    if sr != target_sr:
+        y = librosa.resample(y, orig_sr=sr, target_sr=target_sr).astype(np.float32)
+
+    if apply_dereverb:
+        return dereverberate_mid_core(y, sr=target_sr, max_core_sec=min(2.0, max_duration_sec))
+
+    if y.ndim == 2:
+        y = np.mean(y, axis=0).astype(np.float32)
+
+    trimmed, _ = librosa.effects.trim(y, top_db=trim_top_db)
+    if trimmed.size >= int(0.1 * target_sr):
+        y = trimmed
+
+    max_samples = int(max_duration_sec * target_sr)
+    if y.size > max_samples:
+        y = y[:max_samples]
+
+    peak = float(np.max(np.abs(y)))
+    if peak > 1e-6:
+        y = y / peak
+    return y.astype(np.float32)
+
+
 def load_and_preprocess_audio(
     audio_path: Path,
     target_sr: int = CLAP_SAMPLE_RATE,
@@ -141,28 +180,14 @@ def load_and_preprocess_audio(
         )
     except Exception as exc:
         raise InvalidAudioError(f"Failed to decode audio file: {exc}") from exc
-    y = np.asarray(y, dtype=np.float32)
-    if y.size > 0 and not np.isfinite(y).all():
-        raise InvalidAudioError("Audio file contains NaN or Inf samples.")
-
-    if y.size == 0:
-        return np.zeros(target_sr, dtype=np.float32)
-
-    if apply_dereverb:
-        return dereverberate_mid_core(y, sr=target_sr, max_core_sec=min(2.0, max_duration_sec))
-
-    trimmed, _ = librosa.effects.trim(y, top_db=trim_top_db)
-    if trimmed.size >= int(0.1 * target_sr):
-        y = trimmed
-
-    max_samples = int(max_duration_sec * target_sr)
-    if y.size > max_samples:
-        y = y[:max_samples]
-
-    peak = float(np.max(np.abs(y)))
-    if peak > 1e-6:
-        y = y / peak
-    return y.astype(np.float32)
+    return preprocess_clap_waveform(
+        y,
+        sr=target_sr,
+        target_sr=target_sr,
+        trim_top_db=trim_top_db,
+        max_duration_sec=max_duration_sec,
+        apply_dereverb=apply_dereverb,
+    )
 
 
 def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
@@ -233,6 +258,21 @@ class ClapEmbedder:
             vecs = tensor_out.detach().cpu().numpy().astype(np.float32)
 
         return _l2_normalize(vecs)
+
+    def embed_waveform(
+        self,
+        waveform: np.ndarray,
+        sr: int = CLAP_SAMPLE_RATE,
+        apply_dereverb: bool = True,
+    ) -> np.ndarray:
+        """Compute L2-normalized 1D CLAP embedding for an in-memory waveform."""
+        processed = preprocess_clap_waveform(
+            waveform,
+            sr=sr,
+            target_sr=CLAP_SAMPLE_RATE,
+            apply_dereverb=apply_dereverb,
+        )
+        return self.embed_waveforms([processed])[0]
 
     def embed_file(
         self,

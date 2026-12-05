@@ -175,7 +175,7 @@ bool BackendClient::detectPaths(juce::var& outJson) const
 bool BackendClient::saveConfig(const juce::var& configJson, juce::String& outError) const
 {
     juce::var resp;
-    if (!httpPostJson("/config", configJson, resp, 5000))
+    if (!httpPostJson("/config", configJson, resp, 15000))
     {
         outError = detailFrom(resp, "Failed to reach backend /config endpoint.");
         return false;

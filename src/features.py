@@ -21,6 +21,7 @@ velocity and MP3 encoding (see README "Matching accuracy").
 from __future__ import annotations
 
 from pathlib import Path
+import warnings
 
 import librosa
 import numpy as np
@@ -81,19 +82,21 @@ def spectrogram(y: np.ndarray) -> np.ndarray:
         # Silence: an all-zero spectrogram -> zero fingerprint, which matches nothing.
         # (power_to_db on all-zero power would otherwise turn it into a flat +20 dB image.)
         return np.zeros((N_BINS, N_SEGMENTS), dtype=np.float32)
-    power = (
-        np.abs(
-            librosa.cqt(
-                seg,
-                sr=FEATURE_SR,
-                hop_length=HOP,
-                fmin=librosa.midi_to_hz(MIDI_LO),
-                n_bins=N_BINS,
-                bins_per_octave=12,
-            )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"n_fft=\d+ is too large for input signal of length=\d+",
+            category=UserWarning,
         )
-        ** 2
-    )
+        cqt = librosa.cqt(
+            seg,
+            sr=FEATURE_SR,
+            hop_length=HOP,
+            fmin=librosa.midi_to_hz(MIDI_LO),
+            n_bins=N_BINS,
+            bins_per_octave=12,
+        )
+    power = np.abs(cqt) ** 2
     db = librosa.power_to_db(power, ref=max(float(power.max()), 1e-12), top_db=None)
     spec = np.clip((db + DB_RANGE) / DB_RANGE, 0.0, 1.0)
     edges = np.linspace(0, spec.shape[1], N_SEGMENTS + 1).astype(int)

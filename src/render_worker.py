@@ -123,6 +123,7 @@ def main() -> int:
                 str(feat_path),
                 fingerprints=feats.astype(np.float16),
                 clips=clips.astype(np.float16),
+                anchor_notes=np.asarray(notes, dtype=np.int16),
             )
             print(
                 json.dumps(
