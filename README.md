@@ -50,7 +50,7 @@ Benchmarks (`timbre_encoder_v2.onnx`, `10` anchors, `1.0 / 0.25 / 0.08..0.30` bl
 | Searched against | #1 | Top 5 | Top 7 |
 | --- | --- | --- | --- |
 | Full library (`seed=1234`, `n=198`, pool `3,749`) | **97.0%** | **98.5%** | **99.0%** |
-| 200-preset subset (`seed=1234`) | **99.0%** | **100.0%** | **100.0%** |
+| Live 200-preset subset (`FEATURE_VERSION=5`, `seed=1234`, pool `200`) | **98.0%** | **100.0%** | **100.0%** |
 | Bass presets played low (A0..D#2, `n=200`, pool `3,749`) | **96.0%** | **99.5%** | **99.5%** |
 | Real-world contexts (`melody / chord / drums / cut tail`, `n=119`, pool `3,749`) | **84.9%** | **96.6%** | **98.3%** |
 | Held-out complex Serum 2 packs (`combined_full`, `n=200`, pool `3,949`) | **94.0%** | **99.0%** | **99.5%** |
@@ -61,6 +61,8 @@ Benchmarks (`timbre_encoder_v2.onnx`, `10` anchors, `1.0 / 0.25 / 0.08..0.30` bl
 | User real samples, short `0.35 s` (`n=45`, live pool `7,260`) | **95.6%** | **97.8%** | **97.8%** |
 
 All benchmarks use zero-leakage pack/vendor splits; single-query ONNX inference takes ~11.4 ms on CPU (8 threads). Full training and evaluation logs are in [docs/MODEL_TRAINING_V2.md](docs/MODEL_TRAINING_V2.md) (and v1 history in [docs/MODEL_TRAINING.md](docs/MODEL_TRAINING.md)).
+
+> **Note:** These figures were measured on the author's preset libraries when the matching preset is present in the index. On your own library, accuracy will differ—especially for sound styles or genres that were not in the training packs, or when searching for a sound whose exact preset is not installed locally (in that case Serum Finder returns the closest-sounding patches from your indexed presets).
 
 ## Install (Windows)
 
