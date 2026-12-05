@@ -10,7 +10,7 @@
 - [done] **Stage 0: Environment, Serum 2 check, pack audit, zero-leakage split & v1 baseline** — Recreated `.venv-train` (`torch 2.14.1+cu126`, RTX 2060 `sm_75`), verified `Serum2.vst3 2.1.5` + `serum2_preset_loader 0.7.0` (`6.0–11.0`, `ALL_OK`), audited & SHA-256 deduplicated `7,627 -> 6,984` presets, generated zero-leakage `splits.json`, built `complex-heldout-200`, and measured v1 (`90.5%/95.0%/96.0%` combined Blend vs `72.5%` v3).
 - [done] **Stage 1: Dataset generation** — Completed full resumable render into `data/train/dataset_v2`: `139` shards, **`13,883 / 13,984` presets (`99.28%`)**, **`138,446` views**, **`7.96 GB`** (`real=6,946`, `mutated_s1=3,000`, `mutated_s2=2,988`, `random_s1=949`; `0` leaks, `100%` finite).
 - [done] **Stage 2: Pipeline scaling & targeted complex-sound improvements** — Added `domain` tracking in `ShardAudioIndex`, domain-stratified validation (`val_core` / `val_complex`, clean `val_random n=0` handling), `--no-preload-ram`, early/frequent online hard-negative mining (`start=3, interval=5`), and `--chord-aug-mode harmonic` (`p=0.25`, 1–3 octave-band voices + optional micro-strum).
-- [pending] **Stage 3: Pilot ablations & full training from scratch** — Compare architectures/capacities/window options on representative pilot subset, get user approval if >2h, and train winning v2 encoder from scratch on RTX 2060.
+- [done] **Stage 3: Pilot ablations & full training from scratch** — Completed ONNX CPU sizing, 4 pilot ablations (`--max-shards 35`, `30` epochs), and full `50`-epoch from-scratch training of `v2_full_all_b40_e256_harm` (`1,743,123` params, `3.60 h` on RTX 2060, `best_epoch=48`: `val_real=90.0%/97.7%`, `val_core=93.7%/97.9%`, `val_complex=86.6%/98.1%`, `val_bass_low=96.3%/99.8%`).
 - [pending] **Stage 4: Full evaluation (v2 vs v1)** — Export FP32 ONNX, verify PyTorch-vs-ONNX parity, benchmark CPU latency (4t/8t), evaluate across all suites + `complex-heldout-200`, and sweep blend weights / anchor count.
 - [pending] **Stage 5: Integration** — Integrate `models/timbre_encoder_v2.onnx`, bump `FEATURE_VERSION` `4 -> 5`, update `src/timbre.py` / `src/search.py` / `plugin/Installer/Main.cpp`, and verify scratch index + warm API search latency.
 - [pending] **Stage 6: Ship** — User-approved full library re-index, `PRAGMA integrity_check = ok`, live benchmarks, update docs & `README.md`, rebuild `SerumFinderSetup.exe`, commit, and push.
@@ -125,7 +125,45 @@
 4. **Slow-evolving `>1.0 s` hypothesis disproven as primary cause:** On `combined_full`, `late_rms_ratio` (`[1..2s] / [0..1s]`) was *lower* on misses (`0.651` Blend / `0.593` Model) than on hits (`0.786` / `0.794`), and `late_spec_drift` was identical (`0.260` vs `0.261`). Keeping the `1.0 s` analysis window as baseline (while optionally testing `1.5 s` only if cheap in Stage 3 pilot) is well supported.
 
 ### Next
-- **Stage 3:** Run CPU ONNX latency sizing (`base_ch=32/40/48`, `emb_dim=192/256`), pilot ablations on a representative subset (`core` + `complex_new`, comparing `v1` vs `harmonic` chord augmentation & capacities), and full training from scratch on RTX 2060.
+- **Stage 4:** Export `v2_full_all_b40_e256_harm/best.pt` to FP32 ONNX (`models/timbre_encoder_v2.onnx`), verify PyTorch-vs-ONNX parity (`max_abs_diff < 1e-5`), benchmark CPU latency (4t/8t), run full v2 vs v1 evaluation across `complex-heldout-200`, `queries-realistic-120`, `subset200`/`full`/`bass-low` (`seed=1234` & `5678`), and expanded `real_samples` (`n=22`, `n=45`, `n=45` short-cut), and sweep global blend weights & anchor counts.
+
+---
+
+## Stage 3 — Pilot Ablations & Full Training from Scratch
+
+### CPU ONNX Latency & Size Sizing (`train/model.py`, `opset=17`, FP32)
+
+| Config (`cqt`, `1ch`, `attn_stat`) | Params | ONNX Size | CPU `4t` | CPU `8t` | Fits Budget (`<= 12–15 ms` 8t, `< 30 MB`) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `base_ch=32, emb_dim=192` *(v1)* | 1,113,529 | 4.26 MB | 11.39 ms | 7.31 ms | Yes |
+| `base_ch=40, emb_dim=192` | 1,722,579 | 6.58 MB | 17.53 ms | 12.39 ms | Yes |
+| **`base_ch=40, emb_dim=256`** | **1,743,123** | **6.66 MB** | 18.11 ms | **11.74 ms** | **Yes (sweet spot)** |
+| `base_ch=48, emb_dim=192` | 2,463,917 | 9.41 MB | 24.11 ms | 15.06 ms | Borderline |
+| `base_ch=48, emb_dim=256` | 2,488,557 | 9.50 MB | 23.90 ms | 14.27 ms | Borderline (2.5x slower GPU train) |
+
+### Pilot Ablations (`--max-shards 35`: `train=2,262` [`1,489` core + `773` complex], `val=590` [`282` core + `308` complex], `30` ep, `P=48/K=4`)
+
+| Pilot Run | `s/ep` | Best Ep | `val_real` (`n=2812`) `T1/T5` | `val_core` `T1` | `val_complex` `T1` | `val_bass_low` (`n=385`) `T1` | `complex-heldout-200` (`pool=200`, Model-only `T1/T5/T7`) | `chord` (`n=19`) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | --- | --- |
+| `v2_pilot_b32_e192_v1aug` | 41.7 | 30 | 86.8% / 95.1% | 89.1% | 88.2% | 95.3% | 91.0% / 96.5% / 97.0% *(test 87.0%)* | 68.4% / 89.5% |
+| `v2_pilot_b40_e256_v1aug` | 61.7 | 28 | 87.2% / 95.4% | 89.3% | 88.8% | 96.4% | **91.0% / 97.5% / 98.0%** *(test **90.0%**)* | 68.4% / 89.5% |
+| `v2_pilot_b48_e256_v1aug` | 154.6 | 26 | **87.5% / 95.8%** | **89.6%** | **89.6%** | 96.9% | 91.0% / 97.0% / 98.0% *(test 89.0%)* | **78.9%** / 84.2% |
+| **`v2_pilot_b40_e256_harm`** | **70.0** | 26 | 87.2% / 95.6% | 88.9% | 89.1% | **98.2%** | 90.5% / **98.0% / 98.0%** *(test 88.0%)* | 73.7% / **94.7%** |
+
+**Pilot decision:** **`base_ch=40, emb_dim=256, chord_aug_mode=harmonic`** wins on balance of accuracy, complex generalization, chord recovery (`+5.3 pp` T1 / `+5.2 pp` T5 over `v1aug`), low-bass retrieval (`98.2%`), CPU latency (`11.74 ms` 8t), and GPU throughput (`~70 s/ep` vs `154.6 s/ep` for `b48`). Proceeding to full from-scratch training across all `13,883` presets.
+
+### Full From-Scratch Training (`v2_full_all_b40_e256_harm` — Completed)
+- **Command:**
+  ```powershell
+  .\.venv-train\Scripts\python.exe -m train.train_encoder --dataset-dir data/train/dataset_v2 --out-dir data/train/checkpoints/v2_full_all_b40_e256_harm --feature-type cqt --base-ch 40 --emb-dim 256 --pool attn_stat --dropout 0.1 --batch-presets 48 --views-per-preset 4 --epochs 50 --lr 1e-3 --weight-decay 1e-2 --tau 0.07 --sources all --aug-strength full --chord-aug-mode harmonic --hard-neg-prob 0.50 --online-hn-start 3 --online-hn-interval 5 --num-workers 6 --patience 12 --seed 42
+  ```
+- **Dataset & compute:** `train=11,460` presets (`114,467` views), `val=1,161` presets (`11,592` views), `1,743,123` params, `50 / 50` epochs completed cleanly in **`12,948.4 s` (`3.60 h`)** on RTX 2060 (`250.4 s/ep` median).
+- **Best checkpoint (`epoch 48`, `best.pt` `6.71 MB`):**
+  - **`val_real` (`n=5,222`):** **`90.0%` T1 / `97.7%` T5 / `98.2%` T7** (`med=1`)
+  - **`val_core` (`n=3,082`):** **`93.7%` T1 / `97.9%` T5 / `98.4%` T7** *(beats v1's `92.3% / 97.5%` by `+1.4 pp` T1!)*
+  - **`val_complex` (`n=2,140`):** **`86.6%` T1 / `98.1%` T5 / `98.5%` T7**
+  - **`val_bass_low` (`n=863`):** **`96.3%` T1 / `99.8%` T5 / `99.9%` T7** *(beats v1's `94.8% / 99.2%` by `+1.5 pp` T1!)*
+  - **`val_random` (`n=425`):** **`96.2%` T1 / `100.0%` T5 / `100.0%` T7**
 
 ---
 
