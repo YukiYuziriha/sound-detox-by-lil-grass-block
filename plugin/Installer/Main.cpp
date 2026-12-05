@@ -48,7 +48,7 @@ struct LibraryFolder
     juce::String path;
     juce::String source { "preset" };
     bool enabled { true };
-    int presetCount { -1 };
+    int fileCount { -1 };
 };
 
 struct DetectedEnv
@@ -318,17 +318,18 @@ bool isSerum2Plugin(const juce::File& file)
     return file.exists() && file.getFileName().equalsIgnoreCase("Serum2.vst3");
 }
 
-// Count files, not successful renders: legacy FXP files require a separately installed converter.
-void countPresets(LibraryFolder& f, const juce::File& dir)
+// Count candidates, not successful decodes or renders. Keep extensions in sync with src/indexer.py.
+void countLibraryFiles(LibraryFolder& f, const juce::File& dir)
 {
-    f.presetCount = -1;
-    if (f.source != "preset" || !f.enabled || !dir.isDirectory())
+    f.fileCount = -1;
+    if (!f.enabled || !dir.isDirectory())
         return;
 
-    f.presetCount = 0;
+    const auto* extensions = f.source == "sample" ? ".wav;.flac;.aif;.aiff;.aifc;.mp3" : ".SerumPreset;.fxp";
+    f.fileCount = 0;
     for (const auto& entry : juce::RangedDirectoryIterator(dir, true, "*", juce::File::findFiles, juce::File::FollowSymlinks::no))
-        if (entry.getFile().hasFileExtension(".SerumPreset;.fxp"))
-            ++f.presetCount;
+        if (entry.getFile().hasFileExtension(extensions))
+            ++f.fileCount;
 }
 
 juce::File findDocsSubdir(const juce::String& relative)
@@ -1458,7 +1459,6 @@ public:
     {
         folder = f;
         resolvedPath = path;
-        removeBtn.setVisible(f.source == "preset");
         repaint();
     }
 
@@ -1487,14 +1487,13 @@ public:
         g.setFont(uiFont(12.0f));
         g.drawText(exists ? folder.path : "Folder not found: " + folder.path, r, juce::Justification::topLeft, true);
 
-        juce::String details;
-        if (folder.source == "sample")
-            details = folder.enabled ? "Sample library (kept)" : "Sample library (disabled)";
-        else if (!folder.enabled)
-            details = "Preset library (disabled)";
-        else if (folder.presetCount >= 0)
-            details = folder.presetCount == 0 ? "No presets found" : withThousands(folder.presetCount) + " preset files";
-        g.setColour(folder.enabled && folder.presetCount == 0 ? p.warning : p.muted);
+        const bool sample = folder.source == "sample";
+        juce::String details = sample ? "Sample library" : "Preset library";
+        if (!folder.enabled)
+            details += " (disabled)";
+        else if (folder.fileCount >= 0)
+            details = withThousands(folder.fileCount) + (sample ? " audio files" : " preset files");
+        g.setColour(folder.enabled && folder.fileCount == 0 ? p.warning : p.muted);
         g.drawText(details, countArea, juce::Justification::centredRight);
     }
 
@@ -1915,7 +1914,7 @@ private:
 };
 
 // Status strip at the top of the setup page.
-class PythonBanner : public juce::Component
+class PythonBanner : public juce::Component, private juce::Timer
 {
 public:
     std::function<void()> onSetup, onInstallPython, onDownload, onRecheck;
@@ -1939,6 +1938,16 @@ public:
         primaryBtn.setVisible(false);
         secondaryBtn.setVisible(false);
         progress.setVisible(busy);
+        phase.clear();
+        if (busy)
+        {
+            startedMs = juce::Time::getMillisecondCounter();
+            startTimer(1000);
+        }
+        else
+        {
+            stopTimer();
+        }
         if (!busy && s == PythonEnvJob::State::NeedsSetup)
             show(primaryBtn, "Install components", onSetup);
         else if (!busy && s == PythonEnvJob::State::NoPython)
@@ -1973,6 +1982,17 @@ public:
     void setDetail(const juce::String& d)
     {
         detail = d;
+        if (d.startsWith("Creating Python environment"))
+            phase = "Creating Python environment";
+        else if (d.startsWith("Installing components"))
+            phase = "Resolving and downloading Python packages";
+        else if (d.startsWith("Installing collected packages:"))
+        {
+            phase = "Unpacking and installing Python packages";
+            detail = "This step can be quiet for several minutes. Pip does not report an ETA.";
+        }
+        else if (d.startsWith("Successfully installed") || d.startsWith("Checking Python components"))
+            phase = "Checking installed components";
         repaint();
     }
 
@@ -1995,7 +2015,14 @@ public:
         auto t = textArea;
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        g.drawText(text, t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
+        auto title = text;
+        if (isBusy)
+        {
+            const auto seconds = (juce::Time::getMillisecondCounter() - startedMs) / 1000;
+            title = (phase.isEmpty() ? text : phase) + "  (" + juce::String(seconds / 60) + ":"
+                  + juce::String(seconds % 60).paddedLeft('0', 2) + ")";
+        }
+        g.drawText(title, t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
         g.setColour(p.muted);
         g.setFont(uiFont(12.5f));
         auto sub = detail.isNotEmpty() ? detail
@@ -2032,6 +2059,8 @@ public:
     }
 
 private:
+    void timerCallback() override { repaint(); }
+
     void show(juce::TextButton& b, const juce::String& label, std::function<void()>& action)
     {
         b.setButtonText(label);
@@ -2041,7 +2070,8 @@ private:
 
     PythonEnvJob::State state = PythonEnvJob::State::Unknown;
     bool isBusy = false;
-    juce::String text { "Checking Python environment..." }, detail;
+    juce::String text { "Checking Python environment..." }, detail, phase;
+    juce::uint32 startedMs = 0;
     double progressValue = -1.0;
     juce::ProgressBar progress { progressValue };
     juce::TextButton primaryBtn, secondaryBtn;
@@ -2091,9 +2121,13 @@ public:
         folderList.setRowHeight(52);
         addAndMakeVisible(folderList);
 
-        styleButton(addFolderBtn, sf::kGhost);
-        addFolderBtn.onClick = [this] { addFolder(); };
-        addAndMakeVisible(addFolderBtn);
+        for (auto* button : { &addSamplesBtn, &addPresetsBtn })
+        {
+            styleButton(*button, sf::kGhost);
+            addAndMakeVisible(button);
+        }
+        addSamplesBtn.onClick = [this] { addFolder("sample"); };
+        addPresetsBtn.onClick = [this] { addFolder("preset"); };
 
         styleButton(installBtn, sf::kPrimary);
         installBtn.onClick = [this] { if (onInstall) onInstall(); };
@@ -2198,7 +2232,7 @@ public:
     {
         const auto& p = paletteOf(*this);
         drawSectionTitle(g, p, pluginsTitle, "Preset renderer", "Serum 2 is required for presets, not for samples");
-        drawSectionTitle(g, p, foldersTitle, "Libraries", "Manage sample libraries in the plugin");
+        drawSectionTitle(g, p, foldersTitle, "Libraries", "");
         g.setColour(p.muted);
         g.setFont(uiFont(12.0f));
         g.drawFittedText("Optional .fxp support: set SOUND_DETOX_FXP_CONVERTER to your flp-extract-fxp executable before launch.",
@@ -2212,7 +2246,7 @@ public:
         {
             g.setColour(p.muted);
             g.setFont(uiFont(13.0f));
-            g.drawText("Add preset folders now, or configure your libraries later in the plugin.",
+            g.drawText("Add sample or preset folders now, or add them later in the plugin.",
                        folderList.getBounds(), juce::Justification::centred);
         }
 
@@ -2258,7 +2292,9 @@ public:
         r.removeFromBottom(10);
 
         auto ftitle = r.removeFromTop(24);
-        addFolderBtn.setBounds(ftitle.removeFromRight(120).reduced(0, -2));
+        addPresetsBtn.setBounds(ftitle.removeFromRight(115).reduced(0, -2));
+        ftitle.removeFromRight(8);
+        addSamplesBtn.setBounds(ftitle.removeFromRight(115).reduced(0, -2));
         foldersTitle = ftitle;
         r.removeFromTop(6);
         auto errRow = r.removeFromBottom(28);
@@ -2291,33 +2327,30 @@ private:
         const auto& folder = env.folders.getReference(row);
         comp->setFolder(folder, resolveConfigPath(env.projectRoot, folder.path.trim()));
         comp->onRemove = [this, row] {
-            if (env.folders.getReference(row).source == "preset")
-            {
-                env.folders.remove(row);
-                recount();
-            }
+            env.folders.remove(row);
+            recount();
         };
         return comp;
     }
 
-    void addFolder()
+    void addFolder(juce::String source)
     {
-        choose(true, "Add a preset folder", {}, [this](juce::File dir) {
+        choose(true, source == "sample" ? "Add a sample folder" : "Add a preset folder", {}, [this, source](juce::File dir) {
             for (const auto& f : env.folders)
-                if (f.source == "preset" && resolveConfigPath(env.projectRoot, f.path.trim()) == dir)
+                if (f.source == source && resolveConfigPath(env.projectRoot, f.path.trim()) == dir)
                     return;
-            env.folders.add({ dir.getFileName(), dir.getFullPathName() });
+            env.folders.add({ dir.getFileName(), dir.getFullPathName(), source });
             recount();
         });
     }
 
     void recount()
     {
-        total = 0;
+        sampleTotal = presetTotal = 0;
         for (auto& f : env.folders)
         {
-            countPresets(f, resolveConfigPath(env.projectRoot, f.path.trim()));
-            total += juce::jmax(0, f.presetCount);
+            countLibraryFiles(f, resolveConfigPath(env.projectRoot, f.path.trim()));
+            (f.source == "sample" ? sampleTotal : presetTotal) += juce::jmax(0, f.fileCount);
         }
         folderList.updateContent();
         folderList.repaint();
@@ -2357,7 +2390,7 @@ private:
 
     juce::String summaryText() const
     {
-        return total > 0 ? withThousands(total) + " preset files" : juce::String();
+        return withThousands(sampleTotal) + " audio files  /  " + withThousands(presetTotal) + " preset files";
     }
 
     void choose(bool folder, const juce::String& title, const juce::String& patterns, std::function<void(juce::File)> done)
@@ -2395,12 +2428,13 @@ private:
     PathRow s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::ListBox folderList;
-    juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
+    juce::TextButton addSamplesBtn { "+ Samples" }, addPresetsBtn { "+ Presets" };
+    juce::TextButton installBtn { "Install" }, uninstallBtn { "Uninstall" };
     juce::TextButton forceCloseBtn { "Force close" };
     juce::Label errorLabel;
     juce::Rectangle<int> pluginsTitle, foldersTitle, converterHintArea, destTitle, dawHintArea, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
-    int total = 0;
+    int sampleTotal = 0, presetTotal = 0;
     bool installBusy = false;
     PythonBanner pyBanner;
     std::unique_ptr<PythonEnvJob> pyJob;
