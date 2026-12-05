@@ -673,7 +673,7 @@ bool runElevatedShellScript(const juce::String& scriptBody, juce::String& outErr
 {
     auto shFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
                       .getChildFile("serum_finder_install_" + juce::String(juce::Time::getMillisecondCounter()) + ".sh");
-    if (!shFile.replaceWithText("#!/bin/sh\nset -e\n" + scriptBody + "\n"))
+    if (!shFile.replaceWithText("#!/bin/sh\nset -e\n" + scriptBody + "\n", false, false, "\n"))
     {
         outError = "Failed to write temporary installer shell script.";
         return false;
@@ -1071,6 +1071,7 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
     {
         const auto dstQ = shellSingleQuote(targetDir.getChildFile(src.getFileName()).getFullPathName());
         sh << "/usr/bin/ditto " << shellSingleQuote(src.getFullPathName()) << " " << dstQ << "\n";
+        sh << "/bin/chmod -R a+rX " << dstQ << "\n";
         sh << "/usr/bin/xattr -dr com.apple.quarantine " << dstQ << " >/dev/null 2>&1 || true\n";
     }
     return runElevatedShellScript(sh, outError);
@@ -1151,6 +1152,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
             sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
         const auto dstVst3 = targetVst3Dir.getChildFile(env.synthVst3.getFileName()).getFullPathName();
         sh << "/usr/bin/ditto " << shellSingleQuote(env.synthVst3.getFullPathName()) << " " << shellSingleQuote(dstVst3) << "\n";
+        sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstVst3) << "\n";
         sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstVst3) << " >/dev/null 2>&1 || true\n";
         if (haveAu)
         {
@@ -1158,6 +1160,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
             const auto dstAu = auDir.getChildFile(env.synthAu.getFileName()).getFullPathName();
             sh << "rm -rf " << shellSingleQuote(dstAu) << "\n";
             sh << "/usr/bin/ditto " << shellSingleQuote(env.synthAu.getFullPathName()) << " " << shellSingleQuote(dstAu) << "\n";
+            sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstAu) << "\n";
             sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstAu) << " >/dev/null 2>&1 || true\n";
         }
         if (!runElevatedShellScript(sh, err))
