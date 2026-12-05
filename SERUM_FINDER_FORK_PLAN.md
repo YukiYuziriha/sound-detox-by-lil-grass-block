@@ -38,7 +38,7 @@ Only the **Serum 2 VST3** is detected, configured, or run. Index native `.SerumP
 
 ## Current verification
 
-- Windows x64 VST3 and installer build; the embedded ZIP was verified against the built payload. The installer remains `SerumFinderSetup.exe`, and the DAW still lists `Serum Finder` to preserve the existing plugin identity.
+- Windows x64 VST3 and installer build; the embedded ZIP was verified against the built payload. The installer remains `SerumFinderSetup.exe`; hosts list the instrument as `Sound Detox`.
 - The backend suite passes 30 tests covering converter behavior, incremental samples, cache migration, and mixed-source ranking and filters. A controlled test exercised the real ONNX timbre encoder and CQT. Representative mixed-library ranking and full CLAP-backed throughput remain unmeasured.
 - Serum 2.1.5 rendered five FXPs from three packs and three native presets headlessly. Corrupt and missing-converter cases failed without blocking subsequent items. Original hashes were unchanged. The converter reported a routing assumption on the test FXPs; exact importer fidelity remains unverified.
 - Windows JUCE standalone was smoke-tested against a mock backend. A Bitwig install and live handoff test, including legacy preset drag, and DPI checks remain open. The interface uses Zed-inspired styling, not a verified pixel match to a pinned Zed build.

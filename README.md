@@ -12,9 +12,9 @@ Build from PowerShell in the repository root with Visual Studio C++ desktop tool
 powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 ```
 
-Close the DAW before installing. Run `./SerumFinderSetup.exe`, then load **Serum Finder** as a VST3 instrument in Bitwig. The installer and plugin UI say **Sound Detox**; the old DAW name, plugin identifier, and install files are retained for compatibility. If original Serum Finder is installed, this is a replacement, not a side-by-side install.
+Close your DAW before installing. Run `./SerumFinderSetup.exe`, then rescan and load **Sound Detox** as a VST3 instrument. Setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
 
-1. In Sound Detox settings, add **Samples** and **Serum Presets** folders. To index presets, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
+1. In setup or Sound Detox settings, use **Add folder**. Sound Detox checks subfolders and registers samples, Serum presets, or both based on the files it finds. To index presets, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
 2. Start indexing. The status shows scan and indexing progress while you use the plugin. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
 3. Drop an audio reference. A sample result auditions and drags out its original audio; a preset result previews its cached render and can be dragged to Serum. Bitwig drag handoff still needs a live smoke test.
 

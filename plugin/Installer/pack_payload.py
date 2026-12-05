@@ -53,13 +53,13 @@ def main() -> int:
         raise FileNotFoundError(f"Missing VST3 bundle directory: {vst3}")
 
     entries: list[tuple[str, bytes, int]] = []
-    _collect_bundle_entries(vst3, "Serum Finder.vst3", entries)
+    _collect_bundle_entries(vst3, "Sound Detox.vst3", entries)
 
     if args.au_dir is not None:
         au = args.au_dir.resolve()
         if not au.is_dir():
             raise FileNotFoundError(f"Missing AU component directory: {au}")
-        _collect_bundle_entries(au, "Serum Finder.component", entries)
+        _collect_bundle_entries(au, "Sound Detox.component", entries)
 
     onnx_path = repo / "models" / "timbre_encoder_v2.onnx"
     if not onnx_path.is_file():

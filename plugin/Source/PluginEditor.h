@@ -151,7 +151,7 @@ private:
     juce::var makeConfigPayload() const;
     void populateLocalDefaults();
     void addOrUpdateLibrary(const juce::String& name, const juce::String& source, const juce::String& path, bool enabled);
-    void addExistingFolderInteractive(juce::String source);
+    void addExistingFolderInteractive();
     void createNewFolderInteractive();
     void toggleLibraryEnabled(int row, bool enabled);
     void removeLibraryAtRow(int row);
@@ -181,6 +181,7 @@ private:
     bool isIndexing { false };
     bool indexStartPending { false };
     bool configRequestPending { false };
+    bool folderScanPending { false };
     bool isDraggingOut { false };
     bool configLoaded { false };
     bool indexStatusLoaded { false };
@@ -220,8 +221,7 @@ private:
     juce::TextButton s2PluginBrowse { "..." };
 
     juce::Label libsHeaderLbl { {}, "Library Roots" };
-    juce::TextButton addSamplesBtn { "+ Samples..." };
-    juce::TextButton addPresetsBtn { "+ Presets..." };
+    juce::TextButton addFolderBtn { "+ Add folder..." };
     juce::TextButton createLibBtn { "Create Preset Folder..." };
     juce::TextButton detectPathsBtn { "Auto-Detect" };
     juce::TextButton saveConfigBtn { "Save Paths" };

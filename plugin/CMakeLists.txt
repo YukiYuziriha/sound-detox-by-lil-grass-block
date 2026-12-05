@@ -47,9 +47,9 @@ else()
     set(SF_PLUGIN_FORMATS VST3 Standalone)
 endif()
 
-# 1. Search instrument (keep the upstream DAW identity and artifact names for compatibility)
+# 1. Search instrument (retain the internal manufacturer and plugin codes)
 juce_add_plugin(SerumFinder
-    COMPANY_NAME "SerumFinder"
+    COMPANY_NAME "Lil Grass Block"
     BUNDLE_ID "com.serumfinder.plugin"
     IS_SYNTH TRUE
     NEEDS_MIDI_INPUT TRUE
@@ -61,7 +61,7 @@ juce_add_plugin(SerumFinder
     PLUGIN_CODE Srf1
     VST3_CATEGORIES Instrument Synth Tools
     FORMATS ${SF_PLUGIN_FORMATS}  # Standalone is for UI checks only; the installer ships VST3 (and AU on macOS)
-    PRODUCT_NAME "Serum Finder"
+    PRODUCT_NAME "Sound Detox"
     ICON_BIG "${SERUM_FINDER_ICON}"     # also becomes Plugin.ico + desktop.ini in the .vst3 bundle / .icns on macOS
     ICON_SMALL "${SERUM_FINDER_ICON}"
 )
@@ -183,13 +183,13 @@ if(WIN32)
         COMMENT "Copying SerumFinderSetup.exe to project root"
     )
 
-    # The installer falls back to "Serum Finder.vst3" next to itself when plugin/build is absent
+    # The installer falls back to "Sound Detox.vst3" next to itself when plugin/build is absent
     # (fresh clone), so keep a copy of the built bundle in the project root as well.
     add_custom_command(TARGET SerumFinder_VST3 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
-            "${CMAKE_CURRENT_SOURCE_DIR}/../Serum Finder.vst3"
-        COMMENT "Copying Serum Finder.vst3 to project root"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Sound Detox.vst3"
+        COMMENT "Copying Sound Detox.vst3 to project root"
     )
 elseif(APPLE)
     set(SF_LOCAL_VENV_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/bin/python3")

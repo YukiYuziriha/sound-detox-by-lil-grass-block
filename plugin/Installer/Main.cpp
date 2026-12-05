@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "../Source/LibraryFolderScan.h"
 #include "../Source/SFTheme.h"
 #include "../Source/SFLogo.h"
 
@@ -39,8 +40,8 @@ juce::String withThousands(int n)
     return s;
 }
 
-const juce::StringArray kPluginBundleNames { "Serum Finder.vst3" };
-const juce::StringArray kLegacyBundleNames { "Serum Finder FX.vst3" };  // removed effect, cleaned up on install
+const juce::StringArray kPluginBundleNames { "Sound Detox.vst3" };
+const juce::StringArray kLegacyBundleNames { "Serum Finder.vst3", "Serum Finder FX.vst3" };  // replaced bundles
 
 struct LibraryFolder
 {
@@ -143,7 +144,7 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
     bool zipHasAu = false;
     for (int i = 0; i < zip.getNumEntries(); ++i)
     {
-        if (const auto* e = zip.getEntry(i); e != nullptr && e->filename.startsWith("Serum Finder.component/"))
+        if (const auto* e = zip.getEntry(i); e != nullptr && e->filename.startsWith("Sound Detox.component/"))
         {
             zipHasAu = true;
             break;
@@ -155,14 +156,14 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         && installedVersionFile.existsAsFile()
         && installedVersionFile.loadFileAsString().trim() == embeddedVersion
         && isRepoRoot(targetDir)
-        && targetDir.getChildFile("Serum Finder.vst3").isDirectory()
-        && (!zipHasAu || targetDir.getChildFile("Serum Finder.component").isDirectory());
+        && targetDir.getChildFile("Sound Detox.vst3").isDirectory()
+        && (!zipHasAu || targetDir.getChildFile("Sound Detox.component").isDirectory());
     if (alreadyUpToDate)
     {
 #if JUCE_MAC
-        fixMacBundlePermissions(targetDir.getChildFile("Serum Finder.vst3"));
+        fixMacBundlePermissions(targetDir.getChildFile("Sound Detox.vst3"));
         if (zipHasAu)
-            fixMacBundlePermissions(targetDir.getChildFile("Serum Finder.component"));
+            fixMacBundlePermissions(targetDir.getChildFile("Sound Detox.component"));
 #endif
         return true;
     }
@@ -189,10 +190,10 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             continue;  // written last only after everything else succeeded
         const auto* entry = zip.getEntry(i);
         const bool isBundleEntry = entry != nullptr
-            && (entry->filename.startsWith("Serum Finder.vst3/")
-                || entry->filename.startsWith("Serum Finder.vst3\\")
-                || entry->filename.startsWith("Serum Finder.component/")
-                || entry->filename.startsWith("Serum Finder.component\\"));
+            && (entry->filename.startsWith("Sound Detox.vst3/")
+                || entry->filename.startsWith("Sound Detox.vst3\\")
+                || entry->filename.startsWith("Sound Detox.component/")
+                || entry->filename.startsWith("Sound Detox.component\\"));
         const auto resUnpack = zip.uncompressEntry(i, isBundleEntry ? stageDir : targetDir, true);
         if (resUnpack.failed())
         {
@@ -232,7 +233,7 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         return true;
     };
 
-    if (!swapStagedBundle("Serum Finder.vst3") || !swapStagedBundle("Serum Finder.component"))
+    if (!swapStagedBundle("Sound Detox.vst3") || !swapStagedBundle("Sound Detox.component"))
     {
         stageDir.deleteRecursively();
         return false;
@@ -325,11 +326,8 @@ void countLibraryFiles(LibraryFolder& f, const juce::File& dir)
     if (!f.enabled || !dir.isDirectory())
         return;
 
-    const auto* extensions = f.source == "sample" ? ".wav;.flac;.aif;.aiff;.aifc;.mp3" : ".SerumPreset;.fxp";
-    f.fileCount = 0;
-    for (const auto& entry : juce::RangedDirectoryIterator(dir, true, "*", juce::File::findFiles, juce::File::FollowSymlinks::no))
-        if (entry.getFile().hasFileExtension(extensions))
-            ++f.fileCount;
+    const auto counts = sd::scanLibraryFolder(dir);
+    f.fileCount = f.source == "sample" ? counts.samples : counts.presets;
 }
 
 juce::File findDocsSubdir(const juce::String& relative)
@@ -349,18 +347,18 @@ DetectedEnv detectEnvironment()
 
     auto localDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
 #if JUCE_MAC
-    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3"),
-                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/VST3/Serum Finder.vst3"),
-                           env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3"),
-                           env.projectRoot.getChildFile("Serum Finder.vst3"),
-                           localDir.getChildFile("Serum Finder.vst3") })
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Release/VST3/Sound Detox.vst3"),
+                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/VST3/Sound Detox.vst3"),
+                           env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Sound Detox.vst3"),
+                           env.projectRoot.getChildFile("Sound Detox.vst3"),
+                           localDir.getChildFile("Sound Detox.vst3") })
         if (c.exists()) { env.synthVst3 = c; break; }
 
-    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Release/AU/Serum Finder.component"),
-                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/AU/Serum Finder.component"),
-                           env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/AU/Serum Finder.component"),
-                           env.projectRoot.getChildFile("Serum Finder.component"),
-                           localDir.getChildFile("Serum Finder.component") })
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Release/AU/Sound Detox.component"),
+                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/AU/Sound Detox.component"),
+                           env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/AU/Sound Detox.component"),
+                           env.projectRoot.getChildFile("Sound Detox.component"),
+                           localDir.getChildFile("Sound Detox.component") })
         if (c.exists()) { env.synthAu = c; break; }
 
     const juce::File sysPlugs("/Library/Audio/Plug-Ins");
@@ -387,9 +385,9 @@ DetectedEnv detectEnvironment()
             break;
         }
 #else
-    auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3");
-    auto synthInRoot = env.projectRoot.getChildFile("Serum Finder.vst3");
-    auto synthInLocal = localDir.getChildFile("Serum Finder.vst3");
+    auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Sound Detox.vst3");
+    auto synthInRoot = env.projectRoot.getChildFile("Sound Detox.vst3");
+    auto synthInLocal = localDir.getChildFile("Sound Detox.vst3");
     env.synthVst3 = synthInBuild.exists() ? synthInBuild
                   : (synthInRoot.exists() ? synthInRoot : synthInLocal);
 
@@ -570,7 +568,7 @@ bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outErro
     batFile.deleteFile();
     if (exitCode == 2)
     {
-        outError = "Serum Finder.vst3 is in use. Please close your DAW and try again.";
+        outError = "Sound Detox.vst3 is in use. Please close your DAW and try again.";
         return false;
     }
     if (exitCode != 0)
@@ -816,9 +814,9 @@ juce::String formatInUseMessage(const juce::File& targetVst3Dir)
         juce::StringArray names;
         for (const auto& p : procs)
             names.addIfNotAlreadyThere(p.name, true);
-        return "Serum Finder.vst3 is in use by " + names.joinIntoString(", ") + ". Close it or click Force close.";
+        return "Sound Detox.vst3 is in use by " + names.joinIntoString(", ") + ". Close it or click Force close.";
     }
-    return "Serum Finder.vst3 is in use. Close your DAW or click Force close.";
+    return "Sound Detox.vst3 is in use. Close your DAW or click Force close.";
 }
 
 bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::File& projectRoot, juce::String& outSummary)
@@ -827,7 +825,7 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
     juce::StringArray closedNames;
     juce::Array<juce::uint32> needElevatedPids;
 
-    // 1. Terminate processes reported by Windows Restart Manager as holding Serum Finder.vst3
+    // 1. Terminate processes reported by Windows Restart Manager as holding Sound Detox.vst3
     const auto locking = findLockingProcesses(targetVst3Dir);
     for (const auto& lp : locking)
     {
@@ -848,7 +846,7 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
         }
     }
 
-    // 2. Also stop any lingering Serum Finder backend/indexer Python processes for this install
+    // 2. Also stop any lingering Sound Detox backend/indexer Python processes for this install
     {
         const auto rootEsc = projectRoot.getFullPathName().replace("'", "''");
         const juce::String ps =
@@ -1114,7 +1112,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
             outMessage = err;
             return false;
         }
-        if (haveAu && !syncBundles(auDir, { env.synthAu }, { "Serum Finder.component" }, err, {}, outInUse))
+        if (haveAu && !syncBundles(auDir, { env.synthAu }, { "Sound Detox.component", "Serum Finder.component" }, err, {}, outInUse))
         {
             outMessage = err;
             return false;
@@ -1134,7 +1132,8 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         {
             sh << "mkdir -p " << shellSingleQuote(auDir.getFullPathName()) << "\n";
             const auto dstAu = auDir.getChildFile(env.synthAu.getFileName()).getFullPathName();
-            sh << "rm -rf " << shellSingleQuote(dstAu) << "\n";
+            sh << "rm -rf " << shellSingleQuote(dstAu) << " "
+               << shellSingleQuote(auDir.getChildFile("Serum Finder.component").getFullPathName()) << "\n";
             sh << "/usr/bin/ditto " << shellSingleQuote(env.synthAu.getFullPathName()) << " " << shellSingleQuote(dstAu) << "\n";
             sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstAu) << "\n";
             sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstAu) << " >/dev/null 2>&1 || true\n";
@@ -1152,9 +1151,9 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
             outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
             return false;
         }
-    if (haveAu && !auDir.getChildFile("Serum Finder.component").exists())
+    if (haveAu && !auDir.getChildFile("Sound Detox.component").exists())
     {
-        outMessage = "Verification failed: " + auDir.getChildFile("Serum Finder.component").getFullPathName() + " not found after install.";
+        outMessage = "Verification failed: " + auDir.getChildFile("Sound Detox.component").getFullPathName() + " not found after install.";
         return false;
     }
     outMessage = haveAu
@@ -1176,7 +1175,7 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
     names.addArray(kLegacyBundleNames);
 #if JUCE_MAC
     const auto auDir = resolveAuDirForVst3Dir(targetVst3Dir);
-    const auto auBundle = auDir.getChildFile("Serum Finder.component");
+    const auto auBundle = auDir.getChildFile("Sound Detox.component");
     const bool removeAu = auBundle.exists();
     const bool vst3Writable = isDirectoryDirectlyWritable(targetVst3Dir);
     const bool auWritable = !removeAu || isDirectoryDirectlyWritable(auDir);
@@ -1185,7 +1184,7 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
     {
         if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
             return false;
-        if (removeAu && !syncBundles(auDir, {}, { "Serum Finder.component" }, outMessage, {}, outInUse))
+        if (removeAu && !syncBundles(auDir, {}, { "Sound Detox.component" }, outMessage, {}, outInUse))
             return false;
     }
     else
@@ -1209,7 +1208,7 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
         outMessage = "Failed to remove " + auBundle.getFullPathName() + ".";
         return false;
     }
-    outMessage = "Sound Detox (Serum Finder) was removed from " + targetVst3Dir.getFullPathName()
+    outMessage = "Sound Detox was removed from " + targetVst3Dir.getFullPathName()
                  + (removeAu ? (" and " + auDir.getFullPathName()) : juce::String()) + ".";
     return true;
 #else
@@ -1223,7 +1222,7 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
             outMessage = formatInUseMessage(targetVst3Dir);
             return false;
         }
-    outMessage = "Sound Detox (Serum Finder) was removed from " + targetVst3Dir.getFullPathName() + ".";
+    outMessage = "Sound Detox was removed from " + targetVst3Dir.getFullPathName() + ".";
     return true;
 #endif
 }
@@ -2121,13 +2120,9 @@ public:
         folderList.setRowHeight(52);
         addAndMakeVisible(folderList);
 
-        for (auto* button : { &addSamplesBtn, &addPresetsBtn })
-        {
-            styleButton(*button, sf::kGhost);
-            addAndMakeVisible(button);
-        }
-        addSamplesBtn.onClick = [this] { addFolder("sample"); };
-        addPresetsBtn.onClick = [this] { addFolder("preset"); };
+        styleButton(addFolderBtn, sf::kGhost);
+        addFolderBtn.onClick = [this] { addFolder(); };
+        addAndMakeVisible(addFolderBtn);
 
         styleButton(installBtn, sf::kPrimary);
         installBtn.onClick = [this] { if (onInstall) onInstall(); };
@@ -2142,7 +2137,7 @@ public:
         addAndMakeVisible(errorLabel);
 
         styleButton(forceCloseBtn, sf::kDanger);
-        forceCloseBtn.setTooltip("Force-close any DAW or background Sound Detox process locking Serum Finder.vst3");
+        forceCloseBtn.setTooltip("Force-close any DAW or background Sound Detox process locking Sound Detox.vst3");
         forceCloseBtn.onClick = [this] { handleForceClose(); };
         addChildComponent(forceCloseBtn);
 
@@ -2292,9 +2287,7 @@ public:
         r.removeFromBottom(10);
 
         auto ftitle = r.removeFromTop(24);
-        addPresetsBtn.setBounds(ftitle.removeFromRight(115).reduced(0, -2));
-        ftitle.removeFromRight(8);
-        addSamplesBtn.setBounds(ftitle.removeFromRight(115).reduced(0, -2));
+        addFolderBtn.setBounds(ftitle.removeFromRight(120).reduced(0, -2));
         foldersTitle = ftitle;
         r.removeFromTop(6);
         auto errRow = r.removeFromBottom(28);
@@ -2333,14 +2326,41 @@ private:
         return comp;
     }
 
-    void addFolder(juce::String source)
+    void addFolder()
     {
-        choose(true, source == "sample" ? "Add a sample folder" : "Add a preset folder", {}, [this, source](juce::File dir) {
-            for (const auto& f : env.folders)
-                if (f.source == source && resolveConfigPath(env.projectRoot, f.path.trim()) == dir)
-                    return;
-            env.folders.add({ dir.getFileName(), dir.getFullPathName(), source });
-            recount();
+        choose(true, "Add a library folder", {}, [this](juce::File dir) {
+            folderScanPending = true;
+            addFolderBtn.setEnabled(false);
+            updateInstallEnabled();
+            showStatus("Checking folder for samples and presets...", true);
+            juce::Component::SafePointer<SetupPage> safe(this);
+            juce::Thread::launch([safe, dir] {
+                const auto counts = sd::scanLibraryFolder(dir);
+                juce::MessageManager::callAsync([safe, dir, counts] {
+                    if (safe == nullptr)
+                        return;
+                    safe->folderScanPending = false;
+                    safe->addFolderBtn.setEnabled(true);
+                    if (counts.samples == 0 && counts.presets == 0)
+                    {
+                        safe->updateInstallEnabled();
+                        safe->showError("No supported audio samples or Serum presets found in that folder.");
+                        return;
+                    }
+                    const auto addSource = [&](const juce::String& source, int count) {
+                        if (count == 0)
+                            return;
+                        for (const auto& f : safe->env.folders)
+                            if (f.source == source && resolveConfigPath(safe->env.projectRoot, f.path.trim()) == dir)
+                                return;
+                        safe->env.folders.add({ dir.getFileName(), dir.getFullPathName(), source, true, count });
+                    };
+                    addSource("sample", counts.samples);
+                    addSource("preset", counts.presets);
+                    safe->recount();
+                    safe->clearError();
+                });
+            });
         });
     }
 
@@ -2349,7 +2369,8 @@ private:
         sampleTotal = presetTotal = 0;
         for (auto& f : env.folders)
         {
-            countLibraryFiles(f, resolveConfigPath(env.projectRoot, f.path.trim()));
+            if (f.fileCount < 0)
+                countLibraryFiles(f, resolveConfigPath(env.projectRoot, f.path.trim()));
             (f.source == "sample" ? sampleTotal : presetTotal) += juce::jmax(0, f.fileCount);
         }
         folderList.updateContent();
@@ -2360,7 +2381,7 @@ private:
 
     void updateInstallEnabled()
     {
-        installBtn.setEnabled(!installBusy && pyBanner.isReady());
+        installBtn.setEnabled(!installBusy && !folderScanPending && pyBanner.isReady());
         installBtn.setTooltip(pyBanner.isReady() ? juce::String() : "Set up Python first (see the banner above)");
     }
 
@@ -2428,14 +2449,14 @@ private:
     PathRow s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::ListBox folderList;
-    juce::TextButton addSamplesBtn { "+ Samples" }, addPresetsBtn { "+ Presets" };
+    juce::TextButton addFolderBtn { "+ Add folder" };
     juce::TextButton installBtn { "Install" }, uninstallBtn { "Uninstall" };
     juce::TextButton forceCloseBtn { "Force close" };
     juce::Label errorLabel;
     juce::Rectangle<int> pluginsTitle, foldersTitle, converterHintArea, destTitle, dawHintArea, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
     int sampleTotal = 0, presetTotal = 0;
-    bool installBusy = false;
+    bool installBusy = false, folderScanPending = false;
     PythonBanner pyBanner;
     std::unique_ptr<PythonEnvJob> pyJob;
 };
@@ -2713,10 +2734,10 @@ public:
         const juce::StringArray steps {
 #if JUCE_MAC
             "Open your DAW (Logic Pro, Ableton, FL Studio, Reaper, Cubase, etc.) and rescan plugins if needed.",
-            "Load \"Serum Finder\" as an AU or VST3 instrument.",
+            "Load \"Sound Detox\" as an AU or VST3 instrument.",
 #else
             "Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins.",
-            "Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
+            "Load \"Sound Detox\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
 #endif
             "Drop a sample into Sound Detox to find similar sounds in your libraries."
         };

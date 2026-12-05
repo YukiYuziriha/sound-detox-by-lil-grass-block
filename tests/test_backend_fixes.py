@@ -1003,13 +1003,13 @@ class TestBugFixes(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            vst3 = tmp / "Serum Finder.vst3"
-            au = tmp / "Serum Finder.component"
+            vst3 = tmp / "Sound Detox.vst3"
+            au = tmp / "Sound Detox.component"
             (vst3 / "Contents" / "MacOS").mkdir(parents=True)
             (au / "Contents" / "MacOS").mkdir(parents=True)
-            (vst3 / "Contents" / "MacOS" / "Serum Finder").write_bytes(b"vst3bin")
+            (vst3 / "Contents" / "MacOS" / "Sound Detox").write_bytes(b"vst3bin")
             (vst3 / "Contents" / ".DS_Store").write_bytes(b"junk")
-            (au / "Contents" / "MacOS" / "Serum Finder").write_bytes(b"aubin")
+            (au / "Contents" / "MacOS" / "Sound Detox").write_bytes(b"aubin")
             out_zip = tmp / "payload.zip"
 
             cmd = [
@@ -1030,12 +1030,12 @@ class TestBugFixes(unittest.TestCase):
 
             with zipfile.ZipFile(out_zip, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("Serum Finder.vst3/Contents/MacOS/Serum Finder", names)
-                self.assertIn("Serum Finder.component/Contents/MacOS/Serum Finder", names)
+                self.assertIn("Sound Detox.vst3/Contents/MacOS/Sound Detox", names)
+                self.assertIn("Sound Detox.component/Contents/MacOS/Sound Detox", names)
                 self.assertIn("payload_version.txt", names)
                 self.assertIn("models/timbre_encoder_v2.onnx", names)
-                self.assertNotIn("Serum Finder.vst3/Contents/.DS_Store", names)
-                zi = zf.getinfo("Serum Finder.vst3/Contents/MacOS/Serum Finder")
+                self.assertNotIn("Sound Detox.vst3/Contents/.DS_Store", names)
+                zi = zf.getinfo("Sound Detox.vst3/Contents/MacOS/Sound Detox")
                 self.assertNotEqual((zi.external_attr >> 16) & 0o777, 0)
 
             # Second run with unchanged inputs must hit the incremental up-to-date fast path

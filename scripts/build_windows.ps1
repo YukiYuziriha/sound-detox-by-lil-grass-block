@@ -1,4 +1,4 @@
-# Rebuild Sound Detox on Windows (Serum Finder.vst3 + SerumFinderSetup.exe) and verify the embedded payload.
+# Rebuild Sound Detox on Windows (Sound Detox.vst3 + SerumFinderSetup.exe) and verify the embedded payload.
 # Outputs land in the project root (git-ignored) for local testing only; GitHub Actions builds the released installers.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
@@ -74,9 +74,9 @@ with zipfile.ZipFile(io.BytesIO(payload)) as zf:
     names = set(zf.namelist())
 for req in ("payload_version.txt", "models/timbre_encoder_v2.onnx", "server.py", "config.py",
             "index_library.py", "requirements.txt", "src/legacy_converter.py",
-            "Serum Finder.vst3/Contents/x86_64-win/Serum Finder.vst3"):
+            "Sound Detox.vst3/Contents/x86_64-win/Sound Detox.vst3"):
     assert req in names, f"payload.zip missing {req}"
-mac = [n for n in names if n.startswith("Serum Finder.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
+mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
 assert not mac, f"macOS artifacts in Windows payload: {mac[:10]}"
 assert not any("flp-extract-fxp" in n.lower() for n in names), "Converter binary leaked into payload"
 print(f"OK: SerumFinderSetup.exe {exe.stat().st_size / 1048576:.2f} MB, payload {len(names)} entries")

@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "LibraryFolderScan.h"
 #include <cmath>
 
 namespace
@@ -1319,15 +1320,14 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 #endif
     addChildComponent(s2PluginBrowse);
 
-    addSamplesBtn.onClick = [this] { addExistingFolderInteractive("sample"); };
-    addPresetsBtn.onClick = [this] { addExistingFolderInteractive("preset"); };
+    addFolderBtn.onClick = [this] { addExistingFolderInteractive(); };
     createLibBtn.onClick = [this] { createNewFolderInteractive(); };
     detectPathsBtn.onClick = [this] { autoDetectPathsAsync(); };
     saveConfigBtn.onClick = [this] { saveConfigAsync(); };
     startIndexBtn.onClick = [this] { startIndexingAsync(); };
     stopIndexBtn.onClick = [this] { stopIndexingAsync(); };
 
-    for (auto* btn : { &addSamplesBtn, &addPresetsBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn })
+    for (auto* btn : { &addFolderBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn })
         addChildComponent(*btn);
     retryFailedToggle.setTooltip("Retry files that failed during previous indexing runs.");
     addChildComponent(retryFailedToggle);
@@ -1349,7 +1349,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     indexLogBox.setScrollbarsShown(true);
     addChildComponent(indexLogBox);
 
-    for (auto* b : { &browseAudioBtn, &clearInputBtn, &addSamplesBtn, &addPresetsBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
+    for (auto* b : { &browseAudioBtn, &clearInputBtn, &addFolderBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
         b->getProperties().set(sf::kRole, sf::kGhost);
     startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
     stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
@@ -1651,8 +1651,7 @@ void SerumFinderAudioProcessorEditor::resized()
 
         auto libsBar = content.removeFromTop(28);
         libsHeaderLbl.setBounds(libsBar.removeFromLeft(102));
-        addSamplesBtn.setBounds(libsBar.removeFromLeft(100).reduced(2, 0));
-        addPresetsBtn.setBounds(libsBar.removeFromLeft(100).reduced(2, 0));
+        addFolderBtn.setBounds(libsBar.removeFromLeft(112).reduced(2, 0));
         createLibBtn.setBounds(libsBar.removeFromLeft(146).reduced(2, 0));
         detectPathsBtn.setBounds(libsBar.removeFromLeft(100).reduced(2, 0));
         saveConfigBtn.setBounds(libsBar.removeFromRight(94).reduced(2, 0));
@@ -1703,7 +1702,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 
     juce::Component* settingsComps[] = {
         &s2PluginLbl, &s2PluginEdit, &s2PluginBrowse,
-        &libsHeaderLbl, &addSamplesBtn, &addPresetsBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &librariesListBox,
+        &libsHeaderLbl, &addFolderBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &librariesListBox,
         &startIndexBtn, &stopIndexBtn, &retryFailedToggle,
         &indexProgressBar, &indexStatsLabel, &indexLogBox
     };
@@ -2399,24 +2398,35 @@ void SerumFinderAudioProcessorEditor::addOrUpdateLibrary(
     librariesListBox.repaint();
 }
 
-void SerumFinderAudioProcessorEditor::addExistingFolderInteractive(juce::String source)
+void SerumFinderAudioProcessorEditor::addExistingFolderInteractive()
 {
-    const bool sample = source == "sample";
-    auto startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-    if (!sample && startDir.getChildFile("Xfer").isDirectory())
-        startDir = startDir.getChildFile("Xfer");
-
-    fileChooser = std::make_unique<juce::FileChooser>(sample ? "Add Sample Folder" : "Add Serum Preset Folder", startDir, "*");
+    const auto startDir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+    fileChooser = std::make_unique<juce::FileChooser>("Add Library Folder", startDir, "*");
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-                             [safeThis, source](const juce::FileChooser& fc) {
-                                 if (safeThis == nullptr)
+                             [safeThis](const juce::FileChooser& fc) {
+                                 const auto folder = fc.getResult();
+                                 if (safeThis == nullptr || !folder.isDirectory())
                                      return;
-                                 auto folder = fc.getResult();
-                                 if (!folder.isDirectory())
-                                     return;
-                                 safeThis->addOrUpdateLibrary(folder.getFileName(), source, folder.getFullPathName(), true);
-                                 safeThis->indexStatsLabel.setText("Save Paths or Start / Resume Indexing to apply changes.", juce::dontSendNotification);
+                                 safeThis->folderScanPending = true;
+                                 safeThis->refreshIndexStatusDisplay();
+                                 safeThis->indexStatsLabel.setText("Checking folder for samples and presets...", juce::dontSendNotification);
+                                 juce::Thread::launch([safeThis, folder] {
+                                     const auto found = sd::scanLibraryFolder(folder, true);
+                                     juce::MessageManager::callAsync([safeThis, folder, found] {
+                                         if (safeThis == nullptr)
+                                             return;
+                                         safeThis->folderScanPending = false;
+                                         safeThis->refreshIndexStatusDisplay();
+                                         if (found.samples > 0)
+                                             safeThis->addOrUpdateLibrary(folder.getFileName(), "sample", folder.getFullPathName(), true);
+                                         if (found.presets > 0)
+                                             safeThis->addOrUpdateLibrary(folder.getFileName(), "preset", folder.getFullPathName(), true);
+                                         safeThis->indexStatsLabel.setText(found.samples > 0 || found.presets > 0
+                                             ? "Save Paths or Start / Resume Indexing to apply changes."
+                                             : "No supported audio samples or Serum presets found in that folder.", juce::dontSendNotification);
+                                     });
+                                 });
                              });
 }
 
@@ -2672,9 +2682,9 @@ void SerumFinderAudioProcessorEditor::setIndexRunning(bool running)
 
 void SerumFinderAudioProcessorEditor::refreshIndexStatusDisplay()
 {
-    const bool canEdit = !isIndexing && !configRequestPending;
+    const bool canEdit = !isIndexing && !configRequestPending && !folderScanPending;
     juce::Component* pathControls[] = { &s2PluginEdit, &s2PluginBrowse, &librariesListBox,
-                                       &addSamplesBtn, &addPresetsBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn };
+                                       &addFolderBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn };
     for (auto* control : pathControls)
         control->setEnabled(canEdit);
     startIndexBtn.setEnabled(canEdit);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Universal (arm64 + x86_64) Serum Finder VST3, AU, and SerumFinderSetup.app + .dmg on macOS.
+# Build Universal (arm64 + x86_64) Sound Detox VST3, AU, and SerumFinderSetup.app + .dmg on macOS.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -49,8 +49,8 @@ locate_bundle() {
     fi
 }
 
-VST3_BUNDLE="$(locate_bundle "VST3/Serum Finder.vst3")"
-AU_BUNDLE="$(locate_bundle "AU/Serum Finder.component")"
+VST3_BUNDLE="$(locate_bundle "VST3/Sound Detox.vst3")"
+AU_BUNDLE="$(locate_bundle "AU/Sound Detox.component")"
 
 echo "==> Stage 2: Signing plugin bundles (identity: ${CODESIGN_IDENTITY})"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${VST3_BUNDLE}"
@@ -83,8 +83,8 @@ codesign --verify --deep --strict "${VST3_BUNDLE}"
 codesign --verify --deep --strict "${AU_BUNDLE}"
 codesign --verify --deep --strict "${SETUP_APP}"
 
-lipo -info "${VST3_BUNDLE}/Contents/MacOS/Serum Finder"
-lipo -info "${AU_BUNDLE}/Contents/MacOS/Serum Finder"
+lipo -info "${VST3_BUNDLE}/Contents/MacOS/Sound Detox"
+lipo -info "${AU_BUNDLE}/Contents/MacOS/Sound Detox"
 lipo -info "${SETUP_APP}/Contents/MacOS/SerumFinderSetup"
 
 python3 - "${SETUP_APP}/Contents/Resources/payload.zip" <<'PY'
@@ -95,11 +95,11 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 assert "payload_version.txt" in names, "missing payload_version.txt"
 assert "models/timbre_encoder_v2.onnx" in names, "missing timbre_encoder_v2.onnx"
 assert "server.py" in names, "missing server.py"
-assert any(n.startswith("Serum Finder.vst3/") for n in names), "missing VST3 in payload.zip"
-assert any(n.startswith("Serum Finder.component/") for n in names), "missing AU in payload.zip"
+assert any(n.startswith("Sound Detox.vst3/") for n in names), "missing VST3 in payload.zip"
+assert any(n.startswith("Sound Detox.component/") for n in names), "missing AU in payload.zip"
 win = [n for n in names if "x86_64-win" in n or n.lower().endswith((".exe", ".dll", ".pdb", ".ico")) or n.lower().endswith("desktop.ini")]
 assert not win, f"Windows artifacts leaked into macOS payload.zip: {win[:10]}"
-assert any(n.startswith("Serum Finder.vst3/Contents/MacOS/") for n in names), "VST3 in payload.zip has no macOS binary"
+assert any(n.startswith("Sound Detox.vst3/Contents/MacOS/") for n in names), "VST3 in payload.zip has no macOS binary"
 print(f"Verified payload.zip: {len(names)} entries")
 PY
 
@@ -107,8 +107,8 @@ echo "==> Stage 5: Packaging ${OUT_DIR}/SerumFinderSetup-macOS.dmg"
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 ditto "${SETUP_APP}" "${OUT_DIR}/SerumFinderSetup.app"
-ditto "${VST3_BUNDLE}" "${OUT_DIR}/Serum Finder.vst3"
-ditto "${AU_BUNDLE}" "${OUT_DIR}/Serum Finder.component"
+ditto "${VST3_BUNDLE}" "${OUT_DIR}/Sound Detox.vst3"
+ditto "${AU_BUNDLE}" "${OUT_DIR}/Sound Detox.component"
 
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/sf-dmg.XXXXXX")"
 trap 'rm -rf "$DMG_STAGE"' EXIT
@@ -123,7 +123,7 @@ Sound Detox for macOS
    - Right-click (or Control-click) SerumFinderSetup.app -> Open -> Open
    - Or run in Terminal: xattr -cr /Applications/SerumFinderSetup.app
 3. Follow the wizard to install the Python dependencies and plugin. The DAW
-   still lists it as "Serum Finder" (VST3 or AU). Serum 2 is required for preset
+   lists it as "Sound Detox" (VST3 or AU). Serum 2 is required for preset
    rendering, not for sample search. Manage sample libraries in the plugin.
 4. Optional: to index legacy .fxp files, build flp-extract-fxp at revision
    4398d17ee578ec488a808e83b90e61cf1c719f4d from

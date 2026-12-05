@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildRoot = Join-Path $ProjectRoot "plugin\build"
 $Bundles = @(
-    (Join-Path $BuildRoot "SerumFinder_artefacts\Release\VST3\Serum Finder.vst3")
+    (Join-Path $BuildRoot "SerumFinder_artefacts\Release\VST3\Sound Detox.vst3")
 )
 
 foreach ($b in $Bundles) {
@@ -53,9 +53,10 @@ try {
         Copy-PluginBundle -Src $b -Dst $dst
         Write-Host "Installed -> $dst"
     }
-    # The separate "Serum Finder FX" effect was removed; clean up old installs of it
-    $oldFx = Join-Path $TargetDir "Serum Finder FX.vst3"
-    if (Test-Path $oldFx) { Remove-Item -Recurse -Force $oldFx }
+    foreach ($name in @('Serum Finder.vst3', 'Serum Finder FX.vst3')) {
+        $old = Join-Path $TargetDir $name
+        if (Test-Path $old) { Remove-Item -Recurse -Force $old }
+    }
 }
 catch [System.UnauthorizedAccessException] {
     Write-Host "Administrator permission required to write to '$TargetDir'. Requesting elevation..."
@@ -66,11 +67,13 @@ catch [System.UnauthorizedAccessException] {
         $dst = Join-Path $TargetDir (Split-Path -Leaf $b)
         $cmds += "if (Test-Path $(Quote-Ps $dst)) { Remove-Item -Recurse -Force $(Quote-Ps $dst) }; Copy-Item -Recurse -Force $(Quote-Ps $b) $(Quote-Ps $dst)"
     }
-    $oldFx = Join-Path $TargetDir "Serum Finder FX.vst3"
-    $cmds += "if (Test-Path $(Quote-Ps $oldFx)) { Remove-Item -Recurse -Force $(Quote-Ps $oldFx) }"
+    foreach ($name in @('Serum Finder.vst3', 'Serum Finder FX.vst3')) {
+        $old = Join-Path $TargetDir $name
+        $cmds += "if (Test-Path $(Quote-Ps $old)) { Remove-Item -Recurse -Force $(Quote-Ps $old) }"
+    }
     $joined = $cmds -join "; "
     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $joined
 }
 
-Write-Host 'Rescan your DAW for "Serum Finder" (the retained host name for Sound Detox).'
+Write-Host 'Rescan your DAW for "Sound Detox".'
 Write-Host 'Manage preset and sample libraries in the plugin.'

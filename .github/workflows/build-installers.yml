@@ -74,8 +74,8 @@ jobs:
           assert "payload_version.txt" in names
           assert "models/timbre_encoder_v2.onnx" in names
           assert "server.py" in names
-          assert any(n.startswith("Serum Finder.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
-          mac = [n for n in names if n.startswith("Serum Finder.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
+          assert any(n.startswith("Sound Detox.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
+          mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
           assert not mac, f"macOS artifacts leaked into Windows payload.zip: {mac[:10]}"
           print(f"Verified SerumFinderSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
 
@@ -109,8 +109,8 @@ jobs:
           path: |
             dist/macos/SerumFinderSetup-macOS.dmg
             dist/macos/SerumFinderSetup.app
-            dist/macos/Serum Finder.vst3
-            dist/macos/Serum Finder.component
+            dist/macos/Sound Detox.vst3
+            dist/macos/Sound Detox.component
 
   publish-release:
     needs: [build-windows, build-macos]
