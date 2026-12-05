@@ -179,12 +179,15 @@ if(WIN32)
         PROPERTIES OBJECT_DEPENDS "${SF_PAYLOAD_ZIP};${SF_PAYLOAD_RC}"
     )
 
-    add_custom_command(TARGET SerumFinderSetup POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:SerumFinderSetup>
-            "${CMAKE_CURRENT_SOURCE_DIR}/../SerumFinderSetup.exe"
-        COMMENT "Copying SerumFinderSetup.exe to project root"
-    )
+    option(SF_COPY_SETUP_TO_ROOT "Copy the Windows installer to the repository root" ON)
+    if(SF_COPY_SETUP_TO_ROOT)
+        add_custom_command(TARGET SerumFinderSetup POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:SerumFinderSetup>
+                "${CMAKE_CURRENT_SOURCE_DIR}/../SerumFinderSetup.exe"
+            COMMENT "Copying SerumFinderSetup.exe to project root"
+        )
+    endif()
 
     # The installer falls back to "Sound Detox.vst3" next to itself when plugin/build is absent
     # (fresh clone), so keep a copy of the built bundle in the project root as well.

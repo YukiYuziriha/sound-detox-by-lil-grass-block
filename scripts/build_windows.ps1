@@ -1,7 +1,8 @@
 # Rebuild Sound Detox on Windows (Sound Detox.vst3 + SerumFinderSetup.exe) and verify the embedded payload.
 # Outputs land in the project root (git-ignored) for local testing only; GitHub Actions builds the released installers.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+# Use -KeepInstallerInBuildDirectory if the repo-root installer is open.
+param([switch]$KeepInstallerInBuildDirectory)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -21,8 +22,17 @@ if (Test-Path $vswhere) {
 if (-not $cmake) { $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source }
 if (-not $cmake) { throw 'cmake not found (install CMake or the Visual Studio C++ workload)' }
 
-if (-not (Test-Path 'plugin/build/CMakeCache.txt')) {
-    & $cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps"
+$cache = 'plugin/build/CMakeCache.txt'
+$copySetup = if ($KeepInstallerInBuildDirectory) { 'OFF' } else { 'ON' }
+$setup = if ($KeepInstallerInBuildDirectory) {
+    'plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe'
+} else { 'SerumFinderSetup.exe' }
+
+if (-not (Test-Path $cache)) {
+    & $cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps" "-DSF_COPY_SETUP_TO_ROOT=$copySetup"
+    if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+} elseif ($KeepInstallerInBuildDirectory -or (Select-String -Quiet -Path $cache -Pattern '^SF_COPY_SETUP_TO_ROOT:BOOL=OFF$')) {
+    & $cmake -S plugin -B plugin/build "-DSF_COPY_SETUP_TO_ROOT=$copySetup"
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 }
 
@@ -37,9 +47,10 @@ import ctypes as c
 from ctypes import wintypes as w
 import io
 from pathlib import Path
+import sys
 import zipfile
 
-exe = Path("SerumFinderSetup.exe")
+exe = Path(sys.argv[1])
 assert exe.is_file(), "SerumFinderSetup.exe missing"
 
 # Read RCDATA 101 as data only: never launch the installer or map it for execution.
@@ -82,5 +93,5 @@ assert not mac, f"macOS artifacts in Windows payload: {mac[:10]}"
 assert not any("flp-extract-fxp" in n.lower() for n in names), "Converter binary leaked into payload"
 print(f"OK: SerumFinderSetup.exe {exe.stat().st_size / 1048576:.2f} MB, payload {len(names)} entries")
 '@
-$check | & $py -I -
+$check | & $py -I - $setup
 if ($LASTEXITCODE -ne 0) { throw 'Payload verification failed' }

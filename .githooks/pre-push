@@ -37,17 +37,22 @@ case "$(uname -s 2>/dev/null)" in
 esac
 
 if [ "$touches_payload" = 1 ] && [ "$on_windows" = 1 ]; then
+    setup=SerumFinderSetup.exe
+    built=plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe
+    if [ -f "$built" ] && { [ ! -f "$setup" ] || [ "$built" -nt "$setup" ]; }; then
+        setup=$built
+    fi
     # shellcheck disable=SC2086
     if [ -n "$(git status --porcelain -- $PAYLOAD_PATHS)" ]; then
         echo "pre-push: uncommitted changes in installer sources; commit or stash them, then rebuild." >&2
         fail=1
-    elif [ ! -f SerumFinderSetup.exe ]; then
+    elif [ ! -f "$setup" ]; then
         echo "pre-push: SerumFinderSetup.exe not found; build it first:" >&2
         echo "    powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1" >&2
         fail=1
     else
         # shellcheck disable=SC2086
-        newer=$(git ls-files -z -- $PAYLOAD_PATHS | xargs -0 -I{} find {} -prune -newer SerumFinderSetup.exe 2>/dev/null | head -5)
+        newer=$(git ls-files -z -- $PAYLOAD_PATHS | xargs -0 -I{} find {} -prune -newer "$setup" 2>/dev/null | head -5)
         if [ -n "$newer" ]; then
             echo "pre-push: SerumFinderSetup.exe is older than installer sources, e.g.:" >&2
             echo "$newer" | sed 's/^/    /' >&2
