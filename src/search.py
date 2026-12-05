@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -15,9 +17,9 @@ from typing import Any, Sequence
 import librosa
 import numpy as np
 
-from config import AppConfig, active_library_entries, load_config, match_library_entry
+from config import AppConfig, LibraryEntry, active_library_entries, load_config, match_library_entry
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError, get_audio_duration
-from src import features as F
+from src import features as F, search_feedback as feedback
 from src.timbre import TimbreEmbedder
 
 MAX_TOP_K = 100
@@ -35,6 +37,36 @@ class SilentQueryError(ValueError):
 
 class IndexBusyError(RuntimeError):
     """Index files on disk are mid-update and do not belong together yet."""
+
+
+class FeedbackResultNotFoundError(LookupError):
+    """The result is not indexed in an enabled library or its original is missing."""
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _result_identity(item: dict[str, Any]) -> tuple[str, str, str]:
+    return item.get("source", "preset"), _path_key(item["preset_path"]), item.get("file_hash", "")
+
+
+def _original_exists(item: dict[str, Any]) -> bool:
+    try:
+        return Path(item["preset_path"]).is_file()
+    except OSError:
+        return False
+
+
+def _active_original(item: dict[str, Any], entries: list[LibraryEntry]) -> bool:
+    source, original = item.get("source", "preset"), item["preset_path"]
+    if not match_library_entry(original, source, entries) or not _original_exists(item):
+        return False
+    try:
+        resolved = str(Path(original).resolve(strict=True))
+    except (OSError, RuntimeError):
+        return False
+    return match_library_entry(resolved, source, entries) is not None
 
 
 def _relative_preset_parts(
@@ -467,6 +499,8 @@ class PresetSearchEngine:
                 raise InvalidAudioError("end_sec must be a finite positive number.")
 
         file_dur = get_audio_duration(query_audio)
+        if file_dur <= 0.0:
+            raise InvalidAudioError("The reference audio has no frames.")
         limit = self.config.max_query_duration_sec
 
         if s_val is not None or e_val is not None:
@@ -482,6 +516,9 @@ class PresetSearchEngine:
                 raise AudioTooLongError(
                     f"Selected region ({sel_dur:.1f}s) exceeds the {limit:.0f}s window limit."
                 )
+            # An explicit whole-file selection and an untrimmed search share a key.
+            if s == 0.0 and e == file_dur and (not limit or file_dur <= limit):
+                return 0.0, None
             return s, sel_dur
 
         return 0.0, (float(limit) if (limit and file_dur > limit) else None)
@@ -492,7 +529,7 @@ class PresetSearchEngine:
         snap: _IndexSnapshot,
         offset_sec: float = 0.0,
         duration_sec: float | None = None,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         try:
             # Decode once at native sample rate and resample in memory for 22.05 kHz and 48 kHz
             y_raw, native_sr = librosa.load(
@@ -518,7 +555,7 @@ class PresetSearchEngine:
             raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
 
         q_timbre = self.timbre.embed_waveform(y)
-        t_scores, _ = self._aggregate_anchor_scores(snap.timbre @ q_timbre, snap)
+        t_scores, timbre_slots = self._aggregate_anchor_scores(snap.timbre @ q_timbre, snap)
 
         q = F.query_fingerprints(y)  # [n_shifts, D]
         anchor_scores = (snap.fingerprints @ q.T).max(axis=1)
@@ -541,7 +578,7 @@ class PresetSearchEngine:
             fp_scores[pitched], best_slot[pitched], snap.max_anchors, slot_known=snap.slot_known[pitched]
         )
         denom = self.TIMBRE_WEIGHT + self.FP_WEIGHT + cw
-        return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom
+        return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom, timbre_slots
 
     def score_all(
         self,
@@ -554,9 +591,75 @@ class PresetSearchEngine:
         snap = self._ensure_snapshot()
         if snap is None:
             raise IndexBusyError("The preset index is not loaded yet.")
-        return self._score_all_for_snapshot(
+        scores, _ = self._score_all_for_snapshot(
             query_audio, snap, offset_sec=offset_sec, duration_sec=duration_sec
         )
+        return scores
+
+    def set_feedback(
+        self,
+        reference: Path,
+        result: Path,
+        source: str,
+        rating: int,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> None:
+        """Validate against indexed originals; never decode or hash the submitted result path."""
+        if source not in {"sample", "preset"} or type(rating) is not int or rating not in {-1, 0, 1}:
+            raise ValueError("Invalid feedback source or rating.")
+        if not result.is_absolute():
+            raise ValueError("result_path must be an absolute indexed original path.")
+        snap = self._ensure_snapshot()
+        cfg = self.config
+        entries = active_library_entries(cfg)
+        result_key = _path_key(str(result))
+        for item in snap.presets if snap is not None else ():
+            identity = _result_identity(item)
+            if identity[:2] != (source, result_key):
+                continue
+            if _active_original(item, entries):
+                offset, duration = self._resolve_query_window(reference, start_sec, end_sec)
+                key = feedback.query_key(reference, offset, duration)
+                feedback.FeedbackStore(cfg.index_dir).set(key, identity, rating)
+                return
+            break
+        raise FeedbackResultNotFoundError("Result is not an available indexed original in an enabled library.")
+
+    @staticmethod
+    def _rank_with_feedback(
+        snap: _IndexSnapshot,
+        scores: np.ndarray,
+        timbre_slots: np.ndarray,
+        candidates: np.ndarray,
+        rated: dict[int, int],
+    ) -> np.ndarray:
+        # For a preset use the timbre anchor closest to this query, not an average of
+        # dissimilar pitches. Samples have a single anchor. Missing anchors vote zero.
+        anchors = np.full(len(snap.presets), -1, dtype=np.int64)
+        best = snap.anchor_slots == timbre_slots[snap.anchor_to_preset]
+        anchors[snap.anchor_to_preset[best]] = np.flatnonzero(best)
+
+        def vectors(indices: np.ndarray) -> np.ndarray:
+            rows = anchors[indices]
+            out = np.zeros((len(rows), snap.timbre.shape[1]), dtype=np.float32)
+            out[rows >= 0] = snap.timbre[rows[rows >= 0]]
+            return out
+
+        def examples(sign: int) -> np.ndarray:
+            indices = [i for i, rating in rated.items() if rating == sign][:feedback.MAX_EXAMPLES_PER_SIGN]
+            return vectors(np.asarray(indices, dtype=np.int64))
+
+        good, bad = examples(1), examples(-1)
+        adjusted = scores[candidates].copy()
+        for start in range(0, len(candidates), 4096):
+            chunk = slice(start, start + 4096)
+            adjusted[chunk] += feedback.neighborhood_adjustments(vectors(candidates[chunk]), good, bad)
+        adjusted += np.asarray([
+            feedback.DIRECT_BOOST if rated.get(i) == 1 else
+            -feedback.DIRECT_PENALTY if rated.get(i) == -1 else 0.0 for i in candidates
+        ], dtype=np.float32)
+        return adjusted
 
     def _format_also_in(
         self,
@@ -572,7 +675,7 @@ class PresetSearchEngine:
         siblings = [
             i
             for i in active.group_members.get(gid, [])
-            if i != primary_idx and (valid_set is None or i in valid_set)
+            if i != primary_idx and (valid_set is None or i in valid_set) and _original_exists(active.presets[i])
         ]
         if not siblings:
             return [], ""
@@ -632,7 +735,7 @@ class PresetSearchEngine:
 
         entries = active_library_entries(self.config)
         sources = {source for source, include in (("sample", include_samples), ("preset", include_presets)) if include}
-        query_key = os.path.normcase(os.path.normpath(str(query_audio.resolve())))
+        query_path_key = _path_key(str(query_audio.resolve()))
         valid_list = []
         for i, item in enumerate(snap.presets):
             source = item.get("source", "preset")
@@ -643,7 +746,7 @@ class PresetSearchEngine:
                 continue
             if source == "sample" and query_sha256 and query_sha256 == item.get("file_hash"):
                 continue  # Multipart uploads do not carry the original local path.
-            if any(os.path.normcase(os.path.normpath(p)) == query_key
+            if any(_path_key(p) == query_path_key
                    for p in (item["preset_path"], item["preview_wav"])):
                 continue
             if exclude_arps and source == "preset":
@@ -655,36 +758,45 @@ class PresetSearchEngine:
         if not valid_list:
             return []
 
-        scores = self._score_all_for_snapshot(
+        votes = {}
+        store = feedback.FeedbackStore(self.config.index_dir)
+        if store.path.is_file():
+            key = feedback.query_key(query_audio, offset_sec, duration_sec, digest=query_sha256)
+            try:
+                votes = store.load(key)
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("Could not load search feedback; using baseline ranking")
+        rated: dict[int, int] = {}
+        if votes:
+            by_identity = {_result_identity(snap.presets[i]): i for i in valid_list}
+            for identity, rating in votes.items():
+                i = by_identity.get(identity)
+                if i is not None and _active_original(snap.presets[i], entries):
+                    rated[i] = rating
+
+        scores, timbre_slots = self._score_all_for_snapshot(
             query_audio, snap, offset_sec=offset_sec, duration_sec=duration_sec
         )
+        candidates = np.asarray(valid_list, dtype=np.int64)
+        adjusted = (self._rank_with_feedback(snap, scores, timbre_slots, candidates, rated)
+                    if rated else scores[candidates])
         valid_set = set(valid_list)
-
-        best_by_group: dict[int, tuple[int, float]] = {}
-        for orig_i in valid_list:
-            gid = int(snap.group_ids[orig_i])
-            sc = float(scores[orig_i])
-            cur = best_by_group.get(gid)
-            if cur is None or sc > cur[1]:
-                best_by_group[gid] = (orig_i, sc)
-
-        rep_indices = np.asarray([pair[0] for pair in best_by_group.values()], dtype=np.int64)
-        rep_scores = np.asarray([pair[1] for pair in best_by_group.values()], dtype=np.float32)
-
-        k = max(1, min(k_req, rep_indices.size))
-        top_local = np.argpartition(-rep_scores, k - 1)[:k]
-        top_local = top_local[np.argsort(-rep_scores[top_local], kind="stable")]
-
         results: list[dict[str, Any]] = []
-        for rank, loc_i in enumerate(top_local, start=1):
-            orig_i = int(rep_indices[loc_i])
+        seen_groups: set[int] = set()
+        for loc_i in np.argsort(-adjusted, kind="stable"):
+            orig_i = int(candidates[loc_i])
             item = snap.presets[orig_i]
-            val = float(rep_scores[loc_i])
             gid = int(snap.group_ids[orig_i])
+            # Check originals lazily: missing paths cannot win a group or consume a top-k slot.
+            if gid in seen_groups or not _original_exists(item):
+                continue
+            seen_groups.add(gid)
+            val = float(scores[orig_i])
             also_in, also_in_text = self._format_also_in(orig_i, gid, snap=snap, valid_set=valid_set)
             results.append(
                 {
-                    "rank": rank,
+                    "rank": len(results) + 1,
+                    "rating": rated.get(orig_i, 0),
                     "preset_name": item.get("preset_name", Path(item["preset_path"]).stem),
                     "synth": item.get("synth", "serum2"),
                     "source": item.get("source", "preset"),
@@ -703,4 +815,6 @@ class PresetSearchEngine:
                     "also_in_text": also_in_text,
                 }
             )
+            if len(results) == k_req:
+                break
         return results

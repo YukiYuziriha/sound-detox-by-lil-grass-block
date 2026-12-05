@@ -1108,7 +1108,7 @@ class PresetIndexer:
                     "preset_name": str(r["preset_name"]),
                     "synth": synth_str,
                     "source": source,
-                    **({"file_hash": file_hash} if source == "sample" else {}),
+                    "file_hash": file_hash,
                     "library_name": lib_name,
                     "extension": str(r["extension"]),
                     "preview_wav": preset_path_str if source == "sample" else str(r["preview_wav"]),

@@ -48,17 +48,18 @@ from dataclasses import replace
 import hashlib
 import json
 import math
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import traceback
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictFloat, StrictInt
 
 from config import (
     LIBRARY_SOURCES,
@@ -77,6 +78,7 @@ from src.indexer import PresetIndexer
 from src.search import (
     MAX_TOP_K,
     VALID_SYNTH_FILTERS,
+    FeedbackResultNotFoundError,
     IndexBusyError,
     PresetSearchEngine,
     SilentQueryError,
@@ -183,6 +185,15 @@ class SearchPathRequest(BaseModel):
     include_presets: bool = True
     start_sec: float | None = None
     end_sec: float | None = None
+
+
+class SearchFeedbackRequest(BaseModel):
+    reference_path: str
+    start_sec: StrictFloat | None = None
+    end_sec: StrictFloat | None = None
+    result_path: str
+    source: Literal["sample", "preset"]
+    rating: StrictInt
 
 
 class IndexStartRequest(BaseModel):
@@ -388,6 +399,32 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IndexBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/search-feedback")
+def set_search_feedback(req: SearchFeedbackRequest) -> dict[str, Any]:
+    _validate_search_params(1, "all", req.start_sec, req.end_sec)
+    if any(not path.strip() or "\0" in path for path in (req.reference_path, req.result_path)):
+        raise HTTPException(status_code=400, detail="Reference and result paths must be non-empty file paths.")
+    try:
+        reference = Path(req.reference_path).expanduser()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid reference path.") from exc
+    try:
+        _search_engine.set_feedback(
+            reference, Path(req.result_path), req.source, req.rating,
+            start_sec=req.start_sec, end_sec=req.end_sec,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IndexBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except FeedbackResultNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=503, detail="Could not save search feedback.") from exc
+    return {"ok": True, "rating": req.rating}
 
 
 @app.post("/search")

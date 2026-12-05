@@ -23,6 +23,8 @@ set(SERUM_FINDER_SOURCES
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
+    Source/ResultTrash.cpp
+    Source/ResultTrash.h
     Source/SFTheme.h
     Source/SFLogo.h
 )
@@ -82,6 +84,7 @@ target_link_libraries(SerumFinder
         juce::juce_audio_utils
         juce::juce_audio_formats
         juce::juce_gui_extra
+        "$<$<PLATFORM_ID:Windows>:shell32;ole32;uuid>"
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags

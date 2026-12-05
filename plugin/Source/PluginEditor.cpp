@@ -1,5 +1,7 @@
 #include "PluginEditor.h"
 #include "LibraryFolderScan.h"
+#include "ResultTrash.h"
+#include <algorithm>
 #include <cmath>
 
 namespace
@@ -33,6 +35,49 @@ constexpr int kStatusHeight = 28;
 constexpr int kPanelInset = 12;
 constexpr int kGap = 8;
 constexpr int kSourceBadgeWidth = 56;
+constexpr int kResultActionsWidth = 180 + 54;
+#if JUCE_WINDOWS
+constexpr auto kTrashName = "Recycle Bin";
+#else
+constexpr auto kTrashName = "Trash";
+#endif
+
+bool isPrimaryResultClick(const juce::MouseEvent& e)
+{
+    return e.mods.isLeftButtonDown() && !e.mods.isPopupMenu();
+}
+
+template <typename ButtonType>
+class ResultButton : public ButtonType
+{
+public:
+    using ButtonType::ButtonType;
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        primaryDown = isPrimaryResultClick(e);
+        if (primaryDown)
+            ButtonType::mouseDown(e);
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        if (primaryDown && isPrimaryResultClick(e))
+            ButtonType::mouseDrag(e);
+    }
+
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        if (primaryDown)
+        {
+            primaryDown = false;
+            ButtonType::mouseUp(e);
+        }
+    }
+
+private:
+    bool primaryDown { false };
+};
 constexpr float kRadius = 6.0f;
 
 void drawSourceBadge(juce::Graphics& g, juce::Rectangle<int> bounds, bool sample)
@@ -124,7 +169,7 @@ public:
 
         void mouseDrag(const juce::MouseEvent& e) override
         {
-            if (e.getDistanceFromDragStart() > 3)
+            if (isPrimaryResultClick(e) && e.getDistanceFromDragStart() > 3)
                 owner.dragMatchAtRow(rowIndexRef);
         }
 
@@ -140,6 +185,12 @@ public:
         addAndMakeVisible(playPauseBtn);
         addAndMakeVisible(folderBtn);
         addAndMakeVisible(dragHandle);
+        addAndMakeVisible(feedbackBtn);
+        feedbackBtn.setMouseClickGrabsKeyboardFocus(false);
+        feedbackBtn.addMouseListener(this, false);
+        feedbackBtn.onClick = [this] {
+            owner.showResultMenu(currentMatch, generation, juce::PopupMenu::Options().withTargetComponent(&feedbackBtn));
+        };
         playPauseBtn.addMouseListener(this, false);
         folderBtn.addMouseListener(this, false);
         dragHandle.addMouseListener(this, false);
@@ -152,8 +203,13 @@ public:
     {
         rowIndex = row;
         currentMatch = match;
+        generation = owner.uiState->searchGeneration;
         isSelected = selected;
         playPauseBtn.setPlaying(owner.isPathCurrentlyPlaying(match.auditionPath()));
+        const juce::String ratingText = match.rating < 0 ? "Bad match" : match.rating > 0 ? "Good match" : "Not rated";
+        feedbackBtn.setButtonText(match.rating < 0 ? "Bad" : match.rating > 0 ? "Good" : "Rate");
+        feedbackBtn.setTitle("Result feedback: " + ratingText);
+        feedbackBtn.setTooltip("Result feedback: " + ratingText + " — open result actions");
         juce::String tip = match.presetName + "\n" + match.path;
         if (match.alsoInText.isNotEmpty())
             tip += "\nAlso in: " + match.alsoInText;
@@ -175,8 +231,7 @@ public:
         drawSourceBadge(g, bounds.removeFromLeft(kSourceBadgeWidth), currentMatch.isSample());
 
         auto scoreArea = bounds.removeFromRight(68).reduced(4, 6);
-        auto btnReserve = bounds.removeFromRight(180);
-        juce::ignoreUnused(btnReserve);
+        bounds.removeFromRight(kResultActionsWidth);
 
         const float pctFrac = juce::jlimit(0.0f, 1.0f, static_cast<float>(currentMatch.scorePct / 100.0));
         g.setColour(rankNum == 1 ? kAccentGreen : (rankNum <= 3 ? kAccent : kTextMain));
@@ -222,6 +277,7 @@ public:
         dragHandle.setBounds(area.removeFromRight(60).reduced(2, 0));
         folderBtn.setBounds(area.removeFromRight(56).reduced(2, 0));
         playPauseBtn.setBounds(area.removeFromRight(42).reduced(2, 0));
+        feedbackBtn.setBounds(area.removeFromRight(54).reduced(2, 0));
     }
 
     void mouseEnter(const juce::MouseEvent&) override { repaint(); }
@@ -229,7 +285,13 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override
     {
-        if (e.originalComponent == this)
+        if (e.mods.isPopupMenu())
+        {
+            owner.showResultMenu(currentMatch, generation, juce::PopupMenu::Options().withTargetComponent(&owner)
+                .withTargetScreenArea(juce::Rectangle<int>(1, 1).withPosition(e.getScreenPosition())));
+            return;
+        }
+        if (e.originalComponent == this && isPrimaryResultClick(e))
         {
             owner.resultsListBox.selectRow(rowIndex);
             owner.resultsListBox.grabKeyboardFocus();
@@ -238,13 +300,13 @@ public:
 
     void mouseDoubleClick(const juce::MouseEvent& e) override
     {
-        if (e.originalComponent == this)
+        if (e.originalComponent == this && isPrimaryResultClick(e))
             owner.playMatchAtRow(rowIndex);
     }
 
     void mouseDrag(const juce::MouseEvent& e) override
     {
-        if (e.originalComponent == this && e.getDistanceFromDragStart() > 6)
+        if (e.originalComponent == this && isPrimaryResultClick(e) && e.getDistanceFromDragStart() > 6)
             owner.dragMatchAtRow(rowIndex);
     }
 
@@ -253,9 +315,11 @@ private:
     int rowIndex { -1 };
     bool isSelected { false };
     SearchMatch currentMatch;
+    juce::uint64 generation { 0 };
 
-    PlayPauseButton playPauseBtn;
-    juce::TextButton folderBtn { "Folder" };
+    ResultButton<PlayPauseButton> playPauseBtn;
+    ResultButton<juce::TextButton> folderBtn { "Folder" };
+    ResultButton<juce::TextButton> feedbackBtn { "Rate" };
     DragHandleComponent dragHandle;
 };
 
@@ -1374,6 +1438,8 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
     alive->store(false, std::memory_order_release);
+    trashConfirmation.reset();
+    resultDialog.close();
     stopTimer();
     liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
@@ -1782,9 +1848,10 @@ juce::Component* SerumFinderAudioProcessorEditor::refreshComponentForRow(
     return rowComp;
 }
 
-void SerumFinderAudioProcessorEditor::listBoxItemDoubleClicked(int row, const juce::MouseEvent&)
+void SerumFinderAudioProcessorEditor::listBoxItemDoubleClicked(int row, const juce::MouseEvent& e)
 {
-    playMatchAtRow(row);
+    if (isPrimaryResultClick(e))
+        playMatchAtRow(row);
 }
 
 void SerumFinderAudioProcessorEditor::returnKeyPressed(int row)
@@ -1794,6 +1861,18 @@ void SerumFinderAudioProcessorEditor::returnKeyPressed(int row)
 
 bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
+    if (key == juce::KeyPress(juce::KeyPress::F10Key, juce::ModifierKeys::shiftModifier, 0)
+        && resultsListBox.hasKeyboardFocus(false) && resultsListBox.getSelectedRow() >= 0)
+    {
+        const int row = resultsListBox.getSelectedRow();
+        if (juce::isPositiveAndBelow(row, uiState->matches.size()))
+        {
+            showResultMenu(uiState->matches[row], uiState->searchGeneration,
+                           juce::PopupMenu::Options().withTargetComponent(&resultsListBox).withTargetScreenArea(
+                               resultsListBox.localAreaToGlobal(resultsListBox.getRowPosition(row, true))));
+            return true;
+        }
+    }
     if (key == juce::KeyPress::spaceKey && resultsListBox.hasKeyboardFocus(false)
         && resultsListBox.getSelectedRow() >= 0)
     {
@@ -1882,6 +1961,8 @@ void SerumFinderAudioProcessorEditor::playMatchAtRow(int row)
     if (row < 0 || row >= uiState->matches.size())
         return;
     const auto& m = uiState->matches.getReference(row);
+    if (uiState->pendingTrashFile != juce::File() && juce::File(m.path) == uiState->pendingTrashFile)
+        return;
     if (m.auditionPath().isEmpty())
     {
         setQueryInfo("No preview available for " + m.presetName, SerumFinderAudioProcessor::UiState::InfoTone::Warning);
@@ -1907,6 +1988,8 @@ void SerumFinderAudioProcessorEditor::dragMatchAtRow(int row)
         return;
     const auto& match = uiState->matches.getReference(row);
     const auto path = match.path;
+    if (uiState->pendingTrashFile != juce::File() && juce::File(path) == uiState->pendingTrashFile)
+        return;
     const auto name = match.presetName;
     const bool isSample = match.isSample();
     if (path.isEmpty() || !juce::File(path).existsAsFile())
@@ -1923,6 +2006,218 @@ void SerumFinderAudioProcessorEditor::dragMatchAtRow(int row)
             safeThis->isDraggingOut = false;
     }))
         isDraggingOut = false;
+}
+
+SerumFinderAudioProcessorEditor* SerumFinderAudioProcessorEditor::editorForState(const std::shared_ptr<UiState>& state)
+{
+    for (auto* editor : liveEditors())
+        if (editor->uiState == state)
+            return editor;
+    return nullptr;
+}
+
+bool SerumFinderAudioProcessorEditor::canActOnResult(juce::uint64 generation, const SearchMatch& match) const
+{
+    return generation == uiState->searchGeneration && !uiState->isSearching && !uiState->resultActionPending
+        && match.path.isNotEmpty()
+        && std::any_of(uiState->matches.begin(), uiState->matches.end(), [&match](const SearchMatch& current) {
+            return current.path == match.path && current.source == match.source;
+        });
+}
+
+bool SerumFinderAudioProcessorEditor::canTrashOriginal(const SearchMatch& match) const
+{
+    if (!sf::supportsResultTrash || isDraggingOut || !juce::File::isAbsolutePath(match.path))
+        return false;
+
+    const juce::File original(match.path);
+    return original != uiState->loadedSampleFile
+        && (match.isSample() || !juce::File::isAbsolutePath(match.previewPath)
+                             || original != juce::File(match.previewPath));
+}
+
+void SerumFinderAudioProcessorEditor::showResultMenu(const SearchMatch& match, juce::uint64 generation,
+                                                     juce::PopupMenu::Options options)
+{
+    const bool ready = canActOnResult(generation, match);
+    const bool canRate = ready && uiState->resultsRequest.file != juce::File();
+    const auto kind = match.isSample() ? "sample" : "preset";
+    const bool absolutePath = juce::File::isAbsolutePath(match.path);
+    const bool isReference = absolutePath && juce::File(match.path) == uiState->loadedSampleFile;
+
+    enum { badMatch = 1, goodMatch, clearRating, moveToTrash };
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&lookAndFeel);
+    if (uiState->resultActionPending)
+        menu.addSectionHeader("Result action in progress");
+    else if (uiState->isSearching)
+        menu.addSectionHeader("Search in progress");
+    else if (!canRate)
+        menu.addSectionHeader("Run Search to rate these matches");
+    menu.addItem(badMatch, "Bad match", canRate && match.rating != -1, match.rating == -1);
+    menu.addItem(goodMatch, "Good match", canRate && match.rating != 1, match.rating == 1);
+    menu.addItem(clearRating, "Clear rating", canRate && match.rating != 0);
+    menu.addSeparator();
+    menu.addItem(moveToTrash, isReference ? juce::String("Cannot move the current reference")
+                                         : juce::String("Move ") + kind + " to " + kTrashName + "…",
+                 ready && canTrashOriginal(match));
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    menu.showMenuAsync(options.withDeletionCheck(*this), [safeThis, match, generation](int choice) {
+        if (safeThis == nullptr)
+            return;
+        switch (choice)
+        {
+            case badMatch:    safeThis->saveResultRating(generation, match, -1); break;
+            case goodMatch:   safeThis->saveResultRating(generation, match, 1); break;
+            case clearRating: safeThis->saveResultRating(generation, match, 0); break;
+            case moveToTrash: safeThis->confirmTrashResult(generation, match); break;
+            default: break;
+        }
+    });
+}
+
+void SerumFinderAudioProcessorEditor::saveResultRating(juce::uint64 generation, const SearchMatch& match, int rating)
+{
+    const auto request = uiState->resultsRequest;
+    if (!canActOnResult(generation, match) || request.file == juce::File())
+        return;
+
+    uiState->resultActionPending = true;
+    setQueryInfo("Saving match feedback…", UiState::InfoTone::Muted);
+    if (!juce::Thread::launch([state = uiState, client = backend, generation, request, match, rating] {
+        juce::String error;
+        const bool ok = client->saveSearchFeedback(request, match, rating, error);
+        juce::MessageManager::callAsync([state, client, generation, request, match, rating, ok, error] {
+            state->resultActionPending = false;
+            if (generation != state->searchGeneration)
+            {
+                startDeferredSearch(state, client);
+                if (!ok)
+                    if (auto* editor = editorForState(state))
+                        editor->resultDialog = juce::AlertWindow::showScopedAsync(
+                            juce::MessageBoxOptions().withIconType(juce::MessageBoxIconType::WarningIcon)
+                                .withTitle("Feedback not saved").withMessage(error)
+                                .withButton("OK").withAssociatedComponent(editor), nullptr);
+                return;
+            }
+            if (!ok)
+            {
+                state->queryInfoText = "Feedback not saved: " + error;
+                state->queryInfoTone = UiState::InfoTone::Warning;
+                if (auto* editor = editorForState(state))
+                    editor->syncSearchControlsFromState();
+                return;
+            }
+
+            for (auto& result : state->matches)
+                if (result.path == match.path && result.source == match.source)
+                    result.rating = rating;
+            startSearch(state, client, request, "Feedback saved");
+        });
+    }))
+    {
+        uiState->resultActionPending = false;
+        setQueryInfo("Could not start saving feedback.", UiState::InfoTone::Warning);
+    }
+}
+
+void SerumFinderAudioProcessorEditor::confirmTrashResult(juce::uint64 generation, const SearchMatch& match)
+{
+    if (trashConfirmation != nullptr || !canActOnResult(generation, match) || !canTrashOriginal(match))
+        return;
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    const auto kind = match.isSample() ? "sample" : "preset";
+    trashConfirmation = std::make_unique<juce::AlertWindow>(
+        juce::String("Move original ") + kind + " to " + kTrashName + "?",
+        "Move only this file? It may be used by other projects.", juce::MessageBoxIconType::WarningIcon, this);
+    trashConfirmation->setLookAndFeel(&lookAndFeel);
+    trashConfirmation->addTextEditor("original", juce::File(match.path).getFullPathName(), "Original file");
+    trashConfirmation->getTextEditor("original")->setReadOnly(true);
+    // Only activating Move returns 1; closing or pressing Escape is not consent.
+    trashConfirmation->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey),
+                                 juce::KeyPress(juce::KeyPress::returnKey));
+    trashConfirmation->addButton(juce::String("Move to ") + kTrashName, 1);
+    trashConfirmation->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, generation, match](int choice) {
+        if (safeThis == nullptr)
+            return;
+        safeThis->trashConfirmation.reset();
+        if (choice == 1)
+            safeThis->trashResult(generation, match);
+    }), false);
+}
+
+void SerumFinderAudioProcessorEditor::trashResult(juce::uint64 generation, const SearchMatch& match)
+{
+    if (!canActOnResult(generation, match) || !canTrashOriginal(match))
+        return;
+    const juce::File original(match.path);
+
+    uiState->resultActionPending = true;
+    uiState->pendingTrashFile = original;
+    setQueryInfo(juce::String("Moving original to ") + kTrashName + "…", UiState::InfoTone::Muted);
+    if (!juce::Thread::launch([state = uiState, client = backend, generation, original] {
+        const auto error = sf::moveOriginalToTrash(original);
+        juce::MessageManager::callAsync([state, client, generation, original, error] {
+            state->resultActionPending = false;
+            state->pendingTrashFile = juce::File();
+            auto* editor = editorForState(state);
+            const bool sameResults = state->searchGeneration == generation;
+            if (error.isNotEmpty())
+            {
+                startDeferredSearch(state, client);
+                const auto title = juce::String("Could not move original to ") + kTrashName;
+                if (sameResults)
+                {
+                    state->queryInfoText = title + ": " + error;
+                    state->queryInfoTone = UiState::InfoTone::Warning;
+                    if (editor != nullptr)
+                        editor->syncSearchControlsFromState();
+                }
+                if (editor != nullptr)
+                    editor->resultDialog = juce::AlertWindow::showScopedAsync(
+                        juce::MessageBoxOptions().withIconType(juce::MessageBoxIconType::WarningIcon)
+                            .withTitle(title).withMessage(error + "\n\n" + original.getFullPathName())
+                            .withButton("OK").withAssociatedComponent(editor), nullptr);
+                return;
+            }
+
+            const int removed = state->matches.removeIf([&original](const SearchMatch& result) {
+                return result.path.isNotEmpty() && juce::File(result.path) == original;
+            });
+            if (editor != nullptr && state->currentlyPlayingPath.isNotEmpty()
+                && juce::File(state->currentlyPlayingPath) == original)
+            {
+                editor->audioProcessor.stopPreview(true);
+                state->currentlyPlayingPath.clear();
+            }
+            if (editor != nullptr && removed > 0)
+                editor->resultsListBox.deselectAllRows();
+
+            if (startDeferredSearch(state, client))
+                return;
+            if (sameResults)
+            {
+                const auto moved = juce::String("Moved to ") + kTrashName;
+                const auto request = state->resultsRequest;
+                if (request.file != juce::File() && request.file != original)
+                {
+                    startSearch(state, client, request, moved);
+                    return;
+                }
+                state->queryInfoText = moved + ": " + original.getFileName();
+                state->queryInfoTone = UiState::InfoTone::Success;
+            }
+            if (editor != nullptr)
+                editor->syncSearchControlsFromState();
+        });
+    }))
+    {
+        uiState->resultActionPending = false;
+        uiState->pendingTrashFile = juce::File();
+        setQueryInfo("Could not start moving the original.", UiState::InfoTone::Warning);
+    }
 }
 
 void SerumFinderAudioProcessorEditor::timerCallback()
@@ -2071,6 +2366,8 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     uiState->loadedSampleError.clear();
     uiState->loadedWaveformPeaks.clear();
     uiState->matches.clear();
+    uiState->resultsRequest = {};
+    uiState->deferredSearch.reset();
 #if JUCE_MAC
     uiState->queryInfoText = "Drop any sample from Finder or your DAW browser.";
 #else
@@ -2157,7 +2454,7 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
 
 void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, bool autoSearch)
 {
-    if (!file.existsAsFile())
+    if (file == uiState->pendingTrashFile || !file.existsAsFile())
         return;
 
     audioProcessor.stopPreview(true);
@@ -2165,6 +2462,8 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     ++uiState->searchGeneration;
     uiState->isSearching = false;
     uiState->matches.clear();
+    uiState->resultsRequest = {};
+    uiState->deferredSearch.reset();
     analyzeLoadedSampleFile(file, true);
 
     if (!uiState->loadedSampleValid)
@@ -2209,6 +2508,8 @@ void SerumFinderAudioProcessorEditor::searchFiltersChanged()
     ++uiState->searchGeneration;
     uiState->isSearching = false;
     uiState->matches.clear();
+    uiState->resultsRequest = {};
+    uiState->deferredSearch.reset();
     syncSearchControlsFromState();
     if (uiState->loadedSampleValid && hasEnabledSource())
         runSearchForFile(uiState->loadedSampleFile);
@@ -2226,64 +2527,102 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
             return;
     }
 
-    const int topK = juce::roundToInt(topKSlider.getValue());
-    const bool includeSamples = uiState->includeSamples;
-    const bool includePresets = uiState->includePresets;
-    const bool excludeArps = excludeArpsToggle.getToggleState();
-
+    SearchRequest request;
+    request.file = file;
+    request.topK = juce::roundToInt(topKSlider.getValue());
+    request.includeSamples = uiState->includeSamples;
+    request.includePresets = uiState->includePresets;
+    request.excludeArps = excludeArpsToggle.getToggleState();
     const double sampleDur = uiState->loadedSampleDurationSec;
-    const double startSec = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
-                                ? uiState->selectionStartSec
-                                : -1.0;
-    const double endSec = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
-                              ? uiState->selectionEndSec
-                              : -1.0;
-    const juce::String rangeLabel = (endSec > startSec)
-                                        ? (" [" + formatTimeRange(startSec, endSec, sampleDur) + "]")
-                                        : "";
+    if (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
+    {
+        request.startSec = uiState->selectionStartSec;
+        request.endSec = uiState->selectionEndSec;
+        request.rangeLabel = " [" + formatTimeRange(request.startSec, request.endSec, sampleDur) + "]";
+    }
 
-    uiState->excludeArps = excludeArps;
-    uiState->topK = topK;
-    uiState->isSearching = true;
-    const juce::uint64 gen = ++uiState->searchGeneration;
-    setQueryInfo("Analyzing timbre & searching: " + file.getFileName() + rangeLabel + "...",
-                 SerumFinderAudioProcessor::UiState::InfoTone::Muted);
-    syncSearchControlsFromState();
+    uiState->excludeArps = request.excludeArps;
+    uiState->topK = request.topK;
+    startSearch(uiState, backend, request);
+}
 
-    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, includeSamples, includePresets, excludeArps, startSec, endSec, rangeLabel, gen] {
-        // Keep running even if the DAW closes/hides the editor while the user opens Serum.
-        client->ensureBackendStarted();
+void SerumFinderAudioProcessorEditor::startSearch(std::shared_ptr<UiState> state, std::shared_ptr<BackendClient> client,
+                                                  SearchRequest request, juce::String action)
+{
+    const auto prefix = action.isEmpty() ? juce::String() : action + " — ";
+    state->isSearching = true;
+    const auto generation = ++state->searchGeneration;
+    // Don't query against pre-write state if the user requests a new search during a result action.
+    if (state->resultActionPending)
+    {
+        state->deferredSearch = std::move(request);
+        state->queryInfoText = "Waiting for result action before searching…";
+        state->queryInfoTone = UiState::InfoTone::Muted;
+        if (auto* editor = editorForState(state))
+            editor->syncSearchControlsFromState();
+        return;
+    }
+    state->queryInfoText = prefix + "Searching: " + request.file.getFileName() + request.rangeLabel + "…";
+    state->queryInfoTone = UiState::InfoTone::Muted;
+    if (auto* editor = editorForState(state))
+        editor->syncSearchControlsFromState();
+
+    if (!juce::Thread::launch([state, client, request, prefix, generation] {
+        if (prefix.isEmpty())
+            client->ensureBackendStarted();
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
-        juce::String err;
-        bool ok = client->searchAudioFile(file, topK, includeSamples, includePresets, excludeArps, startSec, endSec, results, indexedTotal, err);
+        juce::String error;
+        const bool ok = client->searchAudioFile(request, results, indexedTotal, error);
 
-        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, rangeLabel, gen] {
-            if (state->searchGeneration != gen)
+        juce::MessageManager::callAsync([state, ok, results = std::move(results), indexedTotal, error, request, prefix, generation]() mutable {
+            if (state->searchGeneration != generation)
                 return;
             state->isSearching = false;
-            using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+            auto* editor = editorForState(state);
             if (!ok)
             {
-                state->queryInfoText = "Search error: " + err;
-                state->queryInfoTone = Tone::Danger;
+                state->queryInfoText = prefix + "Search error: " + error;
+                state->queryInfoTone = UiState::InfoTone::Danger;
             }
             else
             {
-                state->matches = results;
-                state->queryInfoTone = Tone::Muted;
-                if (results.isEmpty())
-                    state->queryInfoText = indexedTotal == 0 ? "No searchable items. Add and index roots in Libraries & Indexer."
-                                                              : "No matches for the selected sources and filters.";
+
+                state->matches = std::move(results);
+                state->resultsRequest = request;
+                state->queryInfoTone = UiState::InfoTone::Muted;
+                if (state->matches.isEmpty())
+                    state->queryInfoText = prefix + (indexedTotal == 0 ? "No searchable items. Add and index roots in Libraries & Indexer."
+                                                                     : "No matches for the selected sources and filters.");
                 else
-                    state->queryInfoText = "Top " + juce::String(results.size())
-                                           + " timbre matches for " + file.getFileName() + rangeLabel;
+                    state->queryInfoText = prefix + "Top " + juce::String(state->matches.size())
+                                           + " timbre matches for " + request.file.getFileName() + request.rangeLabel;
+                if (editor != nullptr)
+                    editor->resultsListBox.deselectAllRows();
             }
-            if (safeThis != nullptr)
-                safeThis->syncSearchControlsFromState();
+            if (editor != nullptr)
+                editor->syncSearchControlsFromState();
         });
-    });
+    }))
+    {
+        state->isSearching = false;
+        state->queryInfoText = prefix + "Could not start search.";
+        state->queryInfoTone = UiState::InfoTone::Danger;
+        if (auto* editor = editorForState(state))
+            editor->syncSearchControlsFromState();
+    }
+}
+
+bool SerumFinderAudioProcessorEditor::startDeferredSearch(const std::shared_ptr<UiState>& state,
+                                                         const std::shared_ptr<BackendClient>& client)
+{
+    if (!state->deferredSearch)
+        return false;
+
+    auto request = std::move(*state->deferredSearch);
+    state->deferredSearch.reset();
+    startSearch(state, client, std::move(request));
+    return true;
 }
 
 void SerumFinderAudioProcessorEditor::populateLocalDefaults()

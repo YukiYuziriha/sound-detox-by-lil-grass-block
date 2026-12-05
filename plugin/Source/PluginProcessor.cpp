@@ -357,6 +357,10 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
             uiState->selectionEndSec = e;
     }
 
+    ++uiState->searchGeneration;
+    uiState->isSearching = false;
+    uiState->resultsRequest = {};
+    uiState->deferredSearch.reset();
     uiState->matches.clear();
     if (auto* arr = root->getProperty("matches").getArray())
     {

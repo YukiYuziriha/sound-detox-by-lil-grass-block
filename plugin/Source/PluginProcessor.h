@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "BackendClient.h"
 
@@ -31,6 +32,10 @@ public:
         std::vector<float> loadedWaveformPeaks;
 
         juce::Array<SearchMatch> matches;
+        SearchRequest resultsRequest; // Empty for matches restored without their original search context.
+        bool resultActionPending { false };
+        juce::File pendingTrashFile;
+        std::optional<SearchRequest> deferredSearch; // Latest search requested while a result action writes.
         bool isSearching { false };
         juce::uint64 searchGeneration { 0 };
 #if JUCE_MAC

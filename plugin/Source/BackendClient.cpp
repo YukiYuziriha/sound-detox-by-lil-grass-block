@@ -186,13 +186,7 @@ bool BackendClient::saveConfig(const juce::var& configJson, juce::String& outErr
     return true;
 }
 
-bool BackendClient::searchAudioFile(const juce::File& audioFile,
-                                    int topK,
-                                    bool includeSamples,
-                                    bool includePresets,
-                                    bool excludeArps,
-                                    double startSec,
-                                    double endSec,
+bool BackendClient::searchAudioFile(const SearchRequest& request,
                                     juce::Array<SearchMatch>& outMatches,
                                     int& outIndexedTotal,
                                     juce::String& outError) const
@@ -200,22 +194,22 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
     outMatches.clear();
     outIndexedTotal = 0;
 
-    if (!audioFile.existsAsFile())
+    if (!request.file.existsAsFile())
     {
         outError = "Audio file does not exist.";
         return false;
     }
 
     auto* reqObj = new juce::DynamicObject();
-    reqObj->setProperty("path", audioFile.getFullPathName());
-    reqObj->setProperty("top_k", topK);
-    reqObj->setProperty("include_samples", includeSamples);
-    reqObj->setProperty("include_presets", includePresets);
-    reqObj->setProperty("exclude_arps", excludeArps);
-    if (endSec > startSec && startSec >= 0.0)
+    reqObj->setProperty("path", request.file.getFullPathName());
+    reqObj->setProperty("top_k", request.topK);
+    reqObj->setProperty("include_samples", request.includeSamples);
+    reqObj->setProperty("include_presets", request.includePresets);
+    reqObj->setProperty("exclude_arps", request.excludeArps);
+    if (request.hasRegion())
     {
-        reqObj->setProperty("start_sec", startSec);
-        reqObj->setProperty("end_sec", endSec);
+        reqObj->setProperty("start_sec", request.startSec);
+        reqObj->setProperty("end_sec", request.endSec);
     }
 
     auto jsonText = juce::JSON::toString(juce::var(reqObj), true);
@@ -269,6 +263,8 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                 m.extension = obj->getProperty("extension").toString();
                 m.scorePct = static_cast<double>(obj->getProperty("score_pct"));
                 m.cosine = static_cast<double>(obj->getProperty("cosine"));
+                const int rating = static_cast<int>(obj->getProperty("rating"));
+                m.rating = rating == -1 || rating == 1 ? rating : 0;
                 m.path = obj->getProperty("path").toString();
                 m.previewPath = obj->getProperty("preview_path").toString();
                 if (m.path.isEmpty())
@@ -285,6 +281,26 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
         }
     }
     return true;
+}
+
+bool BackendClient::saveSearchFeedback(const SearchRequest& request, const SearchMatch& match,
+                                       int rating, juce::String& outError) const
+{
+    auto* body = new juce::DynamicObject();
+    body->setProperty("reference_path", request.file.getFullPathName());
+    body->setProperty("start_sec", request.hasRegion() ? juce::var(request.startSec) : juce::var());
+    body->setProperty("end_sec", request.hasRegion() ? juce::var(request.endSec) : juce::var());
+    body->setProperty("result_path", match.path);
+    body->setProperty("source", match.source);
+    body->setProperty("rating", rating);
+
+    juce::var response;
+    if (httpPostJson("/search-feedback", juce::var(body), response)
+        && static_cast<bool>(response.getProperty("ok", false)))
+        return true;
+
+    outError = detailFrom(response, "Could not save search feedback. Check that the backend is up to date.");
+    return false;
 }
 
 bool BackendClient::startIndexing(bool retryFailed, juce::String& outError) const

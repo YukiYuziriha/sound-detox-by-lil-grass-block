@@ -143,7 +143,18 @@ private:
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
     void seekAndPlayLoadedSample(double seekSec);
     void updatePlaybackIcons();
+    using UiState = SerumFinderAudioProcessor::UiState;
+    static SerumFinderAudioProcessorEditor* editorForState(const std::shared_ptr<UiState>& state);
     void runSearchForFile(const juce::File& file);
+    static void startSearch(std::shared_ptr<UiState> state, std::shared_ptr<BackendClient> client,
+                            SearchRequest request, juce::String action = {});
+    static bool startDeferredSearch(const std::shared_ptr<UiState>& state, const std::shared_ptr<BackendClient>& client);
+    void showResultMenu(const SearchMatch& match, juce::uint64 generation, juce::PopupMenu::Options options);
+    bool canActOnResult(juce::uint64 generation, const SearchMatch& match) const;
+    bool canTrashOriginal(const SearchMatch& match) const;
+    void saveResultRating(juce::uint64 generation, const SearchMatch& match, int rating);
+    void confirmTrashResult(juce::uint64 generation, const SearchMatch& match);
+    void trashResult(juce::uint64 generation, const SearchMatch& match);
     void searchFiltersChanged();
     bool hasEnabledSource() const;
     void setIndexRunning(bool running);
@@ -239,6 +250,8 @@ private:
     juce::TextEditor indexLogBox;
 
     std::unique_ptr<juce::FileChooser> fileChooser;
+    juce::ScopedMessageBox resultDialog;
+    std::unique_ptr<juce::AlertWindow> trashConfirmation;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SerumFinderAudioProcessorEditor)
 };

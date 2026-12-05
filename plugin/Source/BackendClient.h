@@ -11,6 +11,20 @@ struct BackendDiscovery
     juce::String serverScript;
 };
 
+struct SearchRequest
+{
+    juce::File file;
+    int topK { 7 };
+    bool includeSamples { true };
+    bool includePresets { true };
+    bool excludeArps { true };
+    double startSec { -1.0 };
+    double endSec { -1.0 };
+    juce::String rangeLabel;
+
+    bool hasRegion() const { return endSec > startSec && startSec >= 0.0; }
+};
+
 struct SearchMatch
 {
     int rank { 0 };
@@ -24,6 +38,7 @@ struct SearchMatch
     juce::String previewPath;
     juce::String alsoInText;
     int duplicateCount { 0 };
+    int rating { 0 };
 
     bool isSample() const { return source == "sample"; }
     const juce::String& auditionPath() const { return isSample() ? path : previewPath; }
@@ -44,16 +59,13 @@ public:
     bool detectPaths(juce::var& outJson) const;
     bool saveConfig(const juce::var& configJson, juce::String& outError) const;
 
-    bool searchAudioFile(const juce::File& audioFile,
-                         int topK,
-                         bool includeSamples,
-                         bool includePresets,
-                         bool excludeArps,
-                         double startSec,
-                         double endSec,
+    bool searchAudioFile(const SearchRequest& request,
                          juce::Array<SearchMatch>& outMatches,
                          int& outIndexedTotal,
                          juce::String& outError) const;
+
+    bool saveSearchFeedback(const SearchRequest& request, const SearchMatch& match,
+                            int rating, juce::String& outError) const;
 
     bool startIndexing(bool retryFailed, juce::String& outError) const;
     bool stopIndexing(juce::String& outError) const;
