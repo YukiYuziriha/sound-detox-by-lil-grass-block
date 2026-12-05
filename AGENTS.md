@@ -1,57 +1,36 @@
-# Agent rules for Serum Finder
+# Sound Detox development guidelines
 
-Instructions for any AI agent (Claude, Gemini, Codex, Cursor, ...) working in this repo.
-`CLAUDE.md` and `GEMINI.md` import this file; edit rules here only.
+Adapted from the sibling Heaven repository (`../plug1/AGENTS.md`). `CLAUDE.md` and `GEMINI.md` point here. Apply these rules to all work in this repository, including delegated tasks.
 
-## Build outputs never go into git
+## Product and interface
 
-- Installers and plugin bundles are built by GitHub Actions
-  ([.github/workflows/build-installers.yml](.github/workflows/build-installers.yml)) and published
-  to the `latest` GitHub Release. Do not commit them.
-- Never stage `SerumFinderSetup.exe`, `Serum Finder.vst3/`, `*.component/`, `*.app/`, `*.dmg`,
-  `payload.zip`, `dist/`, `plugin/build*/`. They are in `.gitignore`; never use `git add -f` on them.
-- The local `SerumFinderSetup.exe` and `Serum Finder.vst3/` in the project root are the owner's
-  local Windows test build. Leave them on disk; do not delete them and do not commit them.
-- Before every commit, run `git status --short` and check that no build output is staged.
+- Build a practical audio tool. Prefer obvious actions, useful defaults, and honest status. Do not make the user classify inputs the app can reliably identify. Reuse shared UI components and sizing tokens; check text fit with real fonts, narrow and wide layouts, and Windows DPI scaling.
+- Preserve host shortcuts. Ordinary controls should not take over transport keys; acquire focus only for deliberate input and release it on commit/cancel when applicable.
+- Ask only when a consequential design decision is unclear, especially destructive workflows, sonic goals, or major UI/architecture changes. A request for a plan is not permission to implement it.
+- Keep audio processing, host state and presentation separate. Do not allocate, lock, do I/O, or touch UI objects in the audio callback. Preserve identifiers, state recall and library settings unless a change explicitly requires migration.
+- Never overwrite or modify original samples or presets without explicit permission. Do not launch or terminate the user's DAW, overwrite a loaded bundle, or bypass a lock; ask the user to close the host when needed.
 
-## Rebuild before every push that touches the installer
+## Validate, commit and push without a reminder
 
-"Installer sources" = anything packed into the installers: `plugin/**`, `src/*.py`, `server.py`,
-`config.py`, `index_library.py`, `requirements.txt`, `models/timbre_encoder_v2.onnx`,
-plus `scripts/build_macos.sh` and the workflow file.
+- For completed changes, validate, commit, and push to the existing GitHub repository as part of delivery. Do not stop after editing or rebuilding and wait for a separate push request. Respect an explicit instruction to keep work local or not to commit. Do not stage unrelated user work, change remotes, or force-push.
+- Documentation and tooling-only changes still get relevant lightweight checks, a commit, and a push. Do not rebuild, repackage, install, or bump the release version unless the change warrants it.
+- For changes affecting the shipped plugin, backend, or installer, rebuild the affected Windows output and run focused tests before pushing. For installer-affecting changes the Windows build must end with `OK: SerumFinderSetup.exe ...`. Review macOS paths, platform guards and LF shell-script line endings; verify the Windows and macOS Actions jobs for the pushed commit. If CI has not finished, report its actual state and link rather than claiming success. Fix failures caused by the change.
+- Verify UI changes in the running UI where practical, not just by compiling. Verify user-visible metadata and installer contents against the actual artifact. Distinguish tests, GUI checks and tests in the user's DAW. If blocked, state what passed and what remains.
+- Never commit installers, plugin bundles, generated payloads, build trees, machine-local tools, private sounds or credentials. Check `git status --short` and staged paths before committing. Keep the existing pre-push check enabled (`git config core.hooksPath .githooks`); do not bypass it. GitHub Actions builds artifacts; public release publication is a separate manual step after validation and license review.
+- Windows payloads must not include macOS bundles or binaries; macOS payloads must not include Windows bundles or binaries. Keep the payload checks in the build scripts and CI.
 
-If the commits you are about to push change any of these:
+## Windows resource limits
 
-1. **Windows (local, before pushing):** rebuild and verify.
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
-   ```
-   It must end with `OK: SerumFinderSetup.exe ...`. A failing build blocks the push.
-2. **macOS (cannot be built on the owner's machine; there is no Mac):** read every change for
-   macOS impact before pushing: `#if JUCE_MAC` / `JUCE_WINDOWS` branches in
-   `plugin/Installer/Main.cpp` and `plugin/Source/`, the `elseif(APPLE)` block in
-   `plugin/CMakeLists.txt`, `scripts/build_macos.sh`, and macOS paths in `config.py` / `server.py`.
-   Windows-only code (registry, `.exe`, `\\` paths, PowerShell) must stay behind a Windows guard,
-   and macOS shell scripts must keep LF line endings.
-3. **After pushing:** confirm the "Build Installers (Windows & macOS)" Actions run for that commit
-   finished with `success` and that the `latest` release now has both `SerumFinderSetup.exe` and
-   `SerumFinderSetup-macOS.dmg`. Without `gh`:
-   ```
-   curl -s "https://api.github.com/repos/eternalyouthy/serum-finder/actions/runs?per_page=3"
-   ```
-   If the macOS job failed, fix it and push again; do not leave `main` with a broken macOS build.
+- All local Windows configure/build/test/benchmark commands, including subagents', must use Heaven's `tools/Invoke-HalfCpu.ps1` in a dedicated 64-bit PowerShell process. In this workspace it lives at `../plug1/tools/Invoke-HalfCpu.ps1` relative to the Sound Detox repo. If the sibling checkout is absent, obtain the wrapper from the [Heaven repo](https://github.com/YukiYuziriha/heaven-by-lil-grass-block) before running local builds or tests. If the wrapper refuses the topology, report it and stop; do not run unrestricted. Parallel agents use the same wrapper and CPU subset. Do not override job counts. The CPU affinity limits eligible logical processors, not the instantaneous Task Manager percentage.
 
-The pre-push hook in [.githooks/pre-push](.githooks/pre-push) enforces the "no build outputs" rule and,
-on Windows, blocks pushing installer changes while the local `SerumFinderSetup.exe` is older than
-those sources. Enable it once per clone: `git config core.hooksPath .githooks`. Never bypass it
-with `--no-verify`.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 uv run --no-project --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests
+```
 
-## Payload must match the platform
+## GUI testing and captures
 
-- The macOS `.dmg` must contain only macOS binaries (Universal `arm64` + `x86_64` VST3, AU, setup
-  app) plus the model and Python backend. No `x86_64-win`, `.exe`, `.dll`, `.ico`.
-- The Windows `.exe` must contain only the Windows VST3. No `.component`, `Contents/MacOS/`, `.icns`.
-- Both checks run in CI (`scripts/build_macos.sh` and the Windows job) and in `scripts/build_windows.ps1`.
-  Keep them when editing those files.
-- The macOS DMG is larger than the Windows exe because every macOS binary is Universal (two
-  architectures) and it ships both VST3 and AU. That is expected.
+- Always use the non-primary second monitor when available. At the start of each GUI test or capture session, enumerate the actual connected displays, primary flags, work areas, and DPI/scaling. Place only test windows on the selected display before interaction or capture, inside its work area; respect negative coordinates and keep owned dialogs and popups there too.
+- Never move the user's DAW or unrelated windows, change display settings, or assume a display number. If there is no second monitor, explicitly report primary-monitor fallback. Label offscreen snapshots and automated tests as such.
+
+Finish with what changed, what was actually verified, the pushed commit if applicable, and only the steps the user still needs to take.

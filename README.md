@@ -9,10 +9,10 @@ This is a fork of [Serum Finder at `9d0233f`](https://github.com/eternalyouthy/s
 Build from PowerShell in the repository root with Visual Studio C++ desktop tools, CMake, and Python available:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 ```
 
-Close your DAW before installing. Run `./SerumFinderSetup.exe`, then rescan and load **Sound Detox** as a VST3 instrument. Setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
+The CPU-limit wrapper is provided by the sibling Heaven checkout; see [development guidelines](AGENTS.md). Close your DAW before installing. Run `./SerumFinderSetup.exe`, then rescan and load **Sound Detox** as a VST3 instrument. Setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
 
 1. In setup or Sound Detox settings, use **Add folder**. Sound Detox checks subfolders and registers samples, Serum presets, or both based on the files it finds. To index presets, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
 2. Start indexing. The status shows scan and indexing progress while you use the plugin. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
@@ -35,7 +35,7 @@ The index uses Serum Finder's pretrained timbre ONNX encoder, pitch-shift-aware 
 See the [fork plan](SERUM_FINDER_FORK_PLAN.md) for milestones and release gates. The Windows build and payload verifier are in `scripts/build_windows.ps1`. Backend tests:
 
 ```powershell
-uv run --no-project --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests -v
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 uv run --no-project --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests -v
 ```
 
 ## License and attribution

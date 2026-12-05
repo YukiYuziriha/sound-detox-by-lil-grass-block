@@ -26,7 +26,8 @@ if (-not (Test-Path 'plugin/build/CMakeCache.txt')) {
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 }
 
-& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup --parallel
+# Respect CMAKE_BUILD_PARALLEL_LEVEL set by the documented HalfCpu wrapper.
+& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
 $py = Join-Path $repo '.venv/Scripts/python.exe'
