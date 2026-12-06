@@ -173,7 +173,7 @@ jobs:
             Automated Windows & macOS installers built from `${{ github.sha }}`:
 
             - **Windows (x64):** `SerumFinderSetup.exe`
-            - **macOS (Universal `arm64` + `x86_64`):** `SerumFinderSetup-macOS.dmg` (if Gatekeeper warns on first launch, right-click `SerumFinderSetup.app` -> **Open**, or run `xattr -cr /Applications/SerumFinderSetup.app`)
+            - **macOS (Universal `arm64` + `x86_64`):** `SerumFinderSetup-macOS.dmg` (the build is not notarized: after copying `SerumFinderSetup.app` to Applications, run `xattr -cr /Applications/SerumFinderSetup.app` in Terminal before the first launch; this is required on macOS 26 Tahoe, where right-click -> Open no longer works)
           files: |
             release-assets/SerumFinderSetup.exe
             release-assets/SerumFinderSetup-macOS.dmg

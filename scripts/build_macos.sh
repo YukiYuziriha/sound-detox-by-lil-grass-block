@@ -122,11 +122,34 @@ cat > "${DMG_STAGE}/README-macOS.txt" <<'TXT'
 Serum Finder for macOS
 ======================
 
-1. Drag SerumFinderSetup.app to your Applications folder (or run it directly).
-2. Because this open-source build is ad-hoc signed (not notarized with an Apple
-   Developer ID), macOS Gatekeeper may warn on first launch:
+1. Drag SerumFinderSetup.app to your Applications folder.
+2. This open-source build is ad-hoc signed (not notarized with an Apple
+   Developer ID), so macOS blocks the first launch. To allow it:
+
+   RECOMMENDED, any macOS version (required on macOS 26 Tahoe):
+   - Open Terminal (Applications -> Utilities -> Terminal), paste this line
+     and press Return:
+       xattr -cr /Applications/SerumFinderSetup.app && open /Applications/SerumFinderSetup.app
+   - This removes the "downloaded from the internet" flag. After that the
+     app opens with a normal double-click.
+   - On Tahoe the block often shows only "SerumFinderSetup can't be opened"
+     with an OK button, and there is no "Open Anyway" button in
+     Privacy & Security. Use the Terminal command above.
+
+   Without Terminal, macOS 15 Sequoia:
+   - Double-click SerumFinderSetup.app once and click "Done" on the warning.
+   - Within about an hour, open System Settings -> Privacy & Security and
+     scroll down to "Security".
+   - Click "Open Anyway" next to "SerumFinderSetup was blocked...",
+     then confirm with your password or Touch ID.
+   (Right-click -> Open no longer works on macOS 15 and later.)
+
+   Without Terminal, macOS 14 Sonoma and earlier:
    - Right-click (or Control-click) SerumFinderSetup.app -> Open -> Open
-   - Or run in Terminal: xattr -cr /Applications/SerumFinderSetup.app
+
+   If the app still does not start after the xattr command, run this in
+   Terminal and send the output with your bug report:
+     /Applications/SerumFinderSetup.app/Contents/MacOS/SerumFinderSetup
 3. Follow the setup wizard to install Python 3.12 (3.10-3.14 on Apple Silicon; 3.10-3.12 on Intel) dependencies, Serum Finder.vst3,
    Serum Finder.component (AU), and index your Serum 1 / Serum 2 presets.
 TXT
