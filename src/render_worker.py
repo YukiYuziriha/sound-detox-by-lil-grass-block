@@ -110,7 +110,18 @@ def _isolate_gui_desktop() -> None:
         pass
 
 
+def _lower_priority_posix() -> None:
+    """Yield CPU to the user's foreground apps (Windows gets BELOW_NORMAL from the indexer's Popen)."""
+    if sys.platform == "win32":
+        return
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _lower_priority_posix()
     _suppress_windows_crash_dialogs()
     _isolate_gui_desktop()
     _exit_when_parent_dies()
