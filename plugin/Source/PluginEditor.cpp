@@ -2766,6 +2766,23 @@ void SerumFinderAudioProcessorEditor::stopIndexingAsync()
     });
 }
 
+// "about 12 min left" from the backend's eta_seconds (void / missing: still measuring, 0: saving)
+static juce::String formatIndexEta(const juce::var& etaSeconds)
+{
+    if (etaSeconds.isVoid() || etaSeconds.isUndefined())
+        return "estimating time left...";
+    const int sec = static_cast<int>(etaSeconds);
+    if (sec <= 0)
+        return "almost done, saving the index...";
+    if (sec < 60)
+        return "less than a minute left";
+    const int minutes = (sec + 59) / 60;
+    if (minutes < 60)
+        return "about " + juce::String(minutes) + " min left";
+    const int h = minutes / 60, m = minutes % 60;
+    return "about " + juce::String(h) + " h" + (m > 0 ? " " + juce::String(m) + " min" : juce::String()) + " left";
+}
+
 void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
 {
     if (pollBusy->exchange(true))
@@ -2803,12 +2820,15 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
 
                 if (running)
                 {
+                    // time left first: the preset name at the end may get cut off
                     safeThis->indexStatsLabel.setText(
-                        "Indexing: " + cur + "  |  Indexed: " + juce::String(indexed)
+                        "Indexing: " + formatIndexEta(obj->getProperty("eta_seconds"))
+                            + "  |  Indexed: " + juce::String(indexed)
                             + " / " + juce::String(total)
                             + "  (Pending: " + juce::String(pending)
                             + ", Rendered: " + juce::String(rendered)
-                            + ", Failed: " + juce::String(failed) + ")",
+                            + ", Failed: " + juce::String(failed) + ")"
+                            + "  |  " + cur,
                         juce::dontSendNotification);
                 }
                 else if (total > 0)
