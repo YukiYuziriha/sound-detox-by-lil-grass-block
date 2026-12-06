@@ -31,6 +31,19 @@ from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
 
+# Render workers run in parallel (up to 8). Without these caps numpy/OpenBLAS/MKL/numba size
+# their thread pools to every core in *each* worker, so 8 workers oversubscribe the CPU many
+# times over and starve the user's foreground apps (users saw lost keystrokes system-wide
+# while indexing). One thread per worker keeps total load ~= worker count. Must be set via
+# the child's environment: the pools are sized when numpy/numba are first imported.
+_WORKER_THREAD_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "NUMBA_NUM_THREADS": "1",
+}
+
 
 def _safe_filename(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
@@ -562,6 +575,7 @@ class PresetIndexer:
                 stdin=subprocess.DEVNULL if sys.platform == "win32" else subprocess.PIPE,
                 env={
                     **os.environ,
+                    **_WORKER_THREAD_ENV,
                     "PYTHONUTF8": "1",
                     "PYTHONIOENCODING": "utf-8",
                     "SERUM_FINDER_PARENT_PID": str(os.getpid()),
@@ -572,6 +586,10 @@ class PresetIndexer:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                # Below-normal priority so indexing yields to the DAW and the rest of the desktop
+                # (it still uses all idle CPU). The venv launcher's child inherits this class.
+                # POSIX lowers its own priority via os.nice() in src/render_worker.py.
+                creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0),
             )
 
             line_queue: queue.Queue[str | None] = queue.Queue()
