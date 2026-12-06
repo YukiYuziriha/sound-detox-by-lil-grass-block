@@ -124,10 +124,15 @@ Contributors: enable the pre-push guard once per clone with `git config core.hoo
 Download [**`SerumFinderSetup-macOS.dmg`**](https://github.com/eternalyouthy/serum-finder/releases/latest/download/SerumFinderSetup-macOS.dmg) from [GitHub Releases](https://github.com/eternalyouthy/serum-finder/releases/latest) (or the latest GitHub Actions build artifact), open it, and launch **`SerumFinderSetup.app`**. It bundles the Universal (`arm64` + `x86_64`) **VST3** and **Audio Unit (AU)** plugins, the ONNX timbre model, and the Python backend into `~/Library/Application Support/SerumFinder`.
 
 - `SerumFinderSetup.exe` is the **Windows** installer and cannot run on a Mac. Use the `.dmg`.
-- Open-source CI builds are ad-hoc signed, not notarized by Apple, so macOS blocks the first launch ("“SerumFinderSetup” can't be opened" / "Apple could not verify…"). Copy `SerumFinderSetup.app` to **Applications**, then do one of these:
-  - **macOS 15 Sequoia / 26 Tahoe and later:** try to open the app once and click **Done**. Then go to **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway** next to "SerumFinderSetup was blocked…", and confirm with your password or Touch ID. (Right-click → Open no longer bypasses Gatekeeper on these versions.)
-  - **macOS 14 Sonoma and earlier:** right-click (Control-click) `SerumFinderSetup.app` → **Open** → **Open**.
-  - **Any version, from Terminal:** `xattr -cr /Applications/SerumFinderSetup.app`. After that, the app opens with a normal double-click.
+- Open-source CI builds are ad-hoc signed, not notarized by Apple, so macOS blocks the first launch of the downloaded app. Copy `SerumFinderSetup.app` to **Applications**, then:
+  - **Recommended on any macOS version, and required on 26 Tahoe:** open **Terminal** and run
+    ```
+    xattr -cr /Applications/SerumFinderSetup.app && open /Applications/SerumFinderSetup.app
+    ```
+    This removes the "downloaded from the internet" quarantine flag. After that the app opens with a normal double-click. On Tahoe the block often shows up only as "“SerumFinderSetup” can't be opened" with a single **OK** button, and no **Open Anyway** button appears in Privacy & Security.
+  - **Without Terminal, macOS 15 Sequoia:** try to open the app once and click **Done**. Then, within about an hour, go to **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway** next to "SerumFinderSetup was blocked…", and confirm with your password or Touch ID. Right-click → Open no longer bypasses Gatekeeper on macOS 15 and later.
+  - **Without Terminal, macOS 14 Sonoma and earlier:** right-click (Control-click) `SerumFinderSetup.app` → **Open** → **Open**.
+  - If the app still doesn't start after `xattr`, run `/Applications/SerumFinderSetup.app/Contents/MacOS/SerumFinderSetup` in Terminal and include its output in your bug report.
 - The setup wizard detects Python 3.10–3.14 (3.12 recommended; 3.10–3.12 on Intel Mac), installs `requirements.txt` into `.venv`, detects Serum 1 / Serum 2 and your preset folders, installs `Serum Finder.vst3` and `Serum Finder.component`, and indexes your presets.
 
 ## Build from source (macOS)
