@@ -1741,8 +1741,10 @@ public:
             }
         }
         emit("Installing components (numpy, librosa, torch, DawDreamer...). First time can take 5-15 minutes.");
+        // --prefer-binary: newest releases of llvmlite / numba / cbor2 ship arm64-only macOS wheels, so on
+        // Intel Macs pip would try (and fail) to compile them; take the newest version with a wheel instead.
         const int code = runStreaming({ venvPython().getFullPathName(), "-X", "utf8", "-m", "pip", "install", "--disable-pip-version-check",
-                                        "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() });
+                                        "--prefer-binary", "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() });
         if (threadShouldExit())
             return;
         const auto pipLastLine = lastLine;  // depsImport() emits its own status line

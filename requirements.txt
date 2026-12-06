@@ -10,8 +10,11 @@ python-dotenv>=1.0.0
 tqdm>=4.66.0
 
 # Audio Embeddings
+# Intel Macs: torch stops at 2.2.2, and transformers >= 4.52 refuses to load the CLAP
+# pytorch_model.bin with torch < 2.6, so keep transformers below 4.52 there.
 torch>=2.2.0
-transformers>=4.40.0
+transformers>=4.40.0,<4.52; sys_platform == "darwin" and platform_machine == "x86_64"
+transformers>=4.40.0; sys_platform != "darwin" or platform_machine != "x86_64"
 onnxruntime>=1.18.0
 
 # Local Backend API (for VST3 Plugin)

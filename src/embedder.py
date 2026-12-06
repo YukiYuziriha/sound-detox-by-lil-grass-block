@@ -244,11 +244,13 @@ class ClapEmbedder:
         self.load()
         assert self._processor is not None and self._model is not None
 
-        inputs = self._processor(
-            audio=waveforms,
+        # Call the feature extractor directly: ClapProcessor names the audio argument `audios` in
+        # transformers 4.x (still used on Intel Macs, see requirements.txt) and `audio` in 5.x.
+        # Default padding ("repeatpad") matches what the 5.x processor produced with padding=True.
+        inputs = self._processor.feature_extractor(
+            waveforms,
             sampling_rate=CLAP_SAMPLE_RATE,
             return_tensors="pt",
-            padding=True,
         )
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
