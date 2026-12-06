@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import json
 import os
 import re
@@ -39,6 +40,11 @@ from train.query_notes import BasicPitchONNX, analyze_query_notes
 _REAL_SHARD_RE = re.compile(r"^shard_(\d+)\.json$")
 
 
+def _fp_chunk_worker(clips: list[np.ndarray]) -> np.ndarray:
+    """Compute [N, FEATURE_DIM] fingerprints for a contiguous clip chunk."""
+    return np.stack([F.fingerprint(F.spectrogram(c)) for c in clips], axis=0).astype(np.float32)
+
+
 class UniversalOnnxEmbedder:
     """Runs any TimbreEncoder ONNX (v2 96-bin mono OR v3 104-bin/stereo_ms/harmonic_cqt) identically via AudioFrontend."""
 
@@ -52,12 +58,13 @@ class UniversalOnnxEmbedder:
     ) -> None:
         self.onnx_path = Path(onnx_path)
         self.stereo_ms = bool(stereo_ms)
+        self.device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         self.frontend = AudioFrontend(
             feature_type="cqt",
             n_bins=int(n_bins),
             stereo_ms=self.stereo_ms,
             harmonic_cqt=bool(harmonic_cqt),
-        ).eval()
+        ).to(self.device).eval()
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = int(threads)
@@ -86,7 +93,7 @@ class UniversalOnnxEmbedder:
                     batch_list.append(np.stack([ma, sa], axis=0))
                 else:
                     batch_list.append(align_and_pad_clip(mid_clips[i], CLIP_SAMPLES))
-            wav_t = torch.from_numpy(np.stack(batch_list, axis=0).astype(np.float32))
+            wav_t = torch.from_numpy(np.stack(batch_list, axis=0).astype(np.float32)).to(self.device)
             with torch.no_grad():
                 spec = self.frontend(wav_t).cpu().numpy().astype(np.float32)
             emb = self.sess.run(["emb"], {"spec": spec})[0]
@@ -140,6 +147,7 @@ def build_or_load_full_pool(
     k_anchors: int = 10,
     cache_dir: Path | None = None,
     fp_cache_path: Path | None = None,
+    fp_workers: int = 8,
 ) -> dict[str, Any]:
     """Build or load the unified ~14k non-arp gallery (timbre embeddings, fingerprints, metadata)."""
     if cache_dir is not None and (cache_dir / "pool_timbre.npy").is_file() and (cache_dir / "pool_meta.json").is_file():
@@ -171,62 +179,84 @@ def build_or_load_full_pool(
                 need_fp = True
 
     fp_offset = 0
-    for jp in shard_jsons:
-        npz_p = jp.with_suffix(".npz")
-        if not npz_p.is_file():
-            continue
-        rows = json.loads(jp.read_text(encoding="utf-8"))
-        by_pid: dict[str, list[tuple[int, dict[str, Any]]]] = collections.defaultdict(list)
-        for k, row in enumerate(rows):
-            if str(row.get("source", "")) != "real" or bool(row.get("is_arp", False)):
+    pool_ctx = (
+        concurrent.futures.ProcessPoolExecutor(max_workers=max(1, int(fp_workers)))
+        if (need_fp and int(fp_workers) > 1)
+        else None
+    )
+    try:
+        for si, jp in enumerate(shard_jsons):
+            npz_p = jp.with_suffix(".npz")
+            if not npz_p.is_file():
                 continue
-            by_pid[str(row["preset_id"])].append((k, row))
-        if not by_pid:
-            continue
-
-        with np.load(npz_p, allow_pickle=False) as d:
-            flat = np.asarray(d["audio_flat"], dtype=np.float16)
-            offs = np.asarray(d["offsets"], dtype=np.int64)
-            s_flat = np.asarray(d["side_flat"], dtype=np.float16) if (embedder.stereo_ms and "side_flat" in d.files) else None
-
-            m_batch: list[np.ndarray] = []
-            s_batch: list[np.ndarray | None] = []
-            for pid, p_rows in by_pid.items():
-                chosen_k = _select_pool_anchors_for_preset(p_rows, k_anchors=k_anchors)
-                if not chosen_k:
+            rows = json.loads(jp.read_text(encoding="utf-8"))
+            by_pid: dict[str, list[tuple[int, dict[str, Any]]]] = collections.defaultdict(list)
+            for k, row in enumerate(rows):
+                if str(row.get("source", "")) != "real" or bool(row.get("is_arp", False)):
                     continue
-                p_idx = len(presets)
-                first = p_rows[0][1]
-                presets.append(
-                    {
-                        "preset_id": pid,
-                        "preset_path": str(first["base_preset_path"]),
-                        "preset_name": str(first["preset_name"]),
-                        "synth": str(first["synth"]),
-                        "split": str(first["split"]),
-                        "domain": str(first.get("domain", "core")),
-                        "category": str(first.get("category", "other")),
-                        "group_id": int(first.get("group_id", p_idx)),
-                    }
-                )
-                for ki in chosen_k:
-                    s0, s1 = int(offs[ki]), int(offs[ki + 1])
-                    mc = flat[s0:s1].astype(np.float32)
-                    sc = s_flat[s0:s1].astype(np.float32) if s_flat is not None else None
-                    m_batch.append(mc)
-                    s_batch.append(sc)
-                    a2p_list.append(p_idx)
-                    anc_notes_list.append(int(rows[ki].get("note", 60)))
-                    if need_fp:
-                        fp_chunks.append(F.fingerprint(F.spectrogram(mc)))
-                    else:
-                        fp_cached_count += 1
+                by_pid[str(row["preset_id"])].append((k, row))
+            if not by_pid:
+                continue
 
-            if m_batch:
-                timbre_chunks.append(embedder.embed_clips(m_batch, s_batch, batch_size=64))
+            with np.load(npz_p, allow_pickle=False) as d:
+                flat = np.asarray(d["audio_flat"], dtype=np.float16)
+                offs = np.asarray(d["offsets"], dtype=np.int64)
+                s_flat = np.asarray(d["side_flat"], dtype=np.float16) if (embedder.stereo_ms and "side_flat" in d.files) else None
+
+                m_batch: list[np.ndarray] = []
+                s_batch: list[np.ndarray | None] = []
+                for pid, p_rows in by_pid.items():
+                    chosen_k = _select_pool_anchors_for_preset(p_rows, k_anchors=k_anchors)
+                    if not chosen_k:
+                        continue
+                    p_idx = len(presets)
+                    first = p_rows[0][1]
+                    presets.append(
+                        {
+                            "preset_id": pid,
+                            "preset_path": str(first["base_preset_path"]),
+                            "preset_name": str(first["preset_name"]),
+                            "synth": str(first["synth"]),
+                            "split": str(first["split"]),
+                            "domain": str(first.get("domain", "core")),
+                            "category": str(first.get("category", "other")),
+                            "group_id": int(first.get("group_id", p_idx)),
+                        }
+                    )
+                    for ki in chosen_k:
+                        s0, s1 = int(offs[ki]), int(offs[ki + 1])
+                        mc = flat[s0:s1].astype(np.float32)
+                        sc = s_flat[s0:s1].astype(np.float32) if s_flat is not None else None
+                        m_batch.append(mc)
+                        s_batch.append(sc)
+                        a2p_list.append(p_idx)
+                        anc_notes_list.append(int(rows[ki].get("note", 60)))
+                        if not need_fp:
+                            fp_cached_count += 1
+
+                if m_batch:
+                    timbre_chunks.append(embedder.embed_clips(m_batch, s_batch, batch_size=64))
+                    if need_fp:
+                        if pool_ctx is not None and len(m_batch) >= 8:
+                            n_chunks = min(len(m_batch), max(1, int(fp_workers)))
+                            chunk_sz = (len(m_batch) + n_chunks - 1) // n_chunks
+                            chunks = [m_batch[i : i + chunk_sz] for i in range(0, len(m_batch), chunk_sz)]
+                            shard_fps = np.vstack(list(pool_ctx.map(_fp_chunk_worker, chunks))).astype(np.float32)
+                            fp_chunks.append(shard_fps)
+                        else:
+                            fp_chunks.append(_fp_chunk_worker(m_batch))
+
+            if si == 0 or (si + 1) % 10 == 0 or (si + 1) == len(shard_jsons):
+                print(
+                    f"[pool {si + 1}/{len(shard_jsons)}] presets={len(presets)} anchors={len(a2p_list)} elapsed={time.monotonic() - t0:.1f}s",
+                    flush=True,
+                )
+    finally:
+        if pool_ctx is not None:
+            pool_ctx.shutdown(wait=True)
 
     timbre = np.vstack(timbre_chunks).astype(np.float32)
-    fps = np.stack(fp_chunks, axis=0).astype(np.float32) if need_fp else fp_cached  # type: ignore[assignment]
+    fps = np.vstack(fp_chunks).astype(np.float32) if need_fp else fp_cached  # type: ignore[assignment]
     assert fps is not None and fps.shape[0] == timbre.shape[0]
     a2p = np.asarray(a2p_list, dtype=np.int64)
     anc_notes = np.asarray(anc_notes_list, dtype=np.float32)
@@ -290,6 +320,7 @@ def main() -> int:
         k_anchors=args.k_anchors,
         cache_dir=args.cache_pool_dir,
         fp_cache_path=args.fp_cache,
+        fp_workers=args.threads,
     )
     presets = pool["presets"]
     gal_timbre = pool["timbre"]
@@ -343,6 +374,7 @@ def main() -> int:
         "n_presets": n_presets,
         "n_groups": n_groups,
         "n_anchors": int(gal_timbre.shape[0]),
+        "clap_covered": clap_cov,
         "config": vars(args),
         "suites": {},
     }
