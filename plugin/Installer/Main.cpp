@@ -2922,7 +2922,9 @@ public:
         }
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawText("New presets later? Run this setup again - only new ones get indexed.", r.removeFromTop(40),
+        g.drawText("New presets later? Run this setup again - only new ones get indexed.", r.removeFromTop(30),
+                   juce::Justification::centred);
+        g.drawText("News and updates: t.me/serumfinder (click the logo above)", r.removeFromTop(20),
                    juce::Justification::centred);
     }
 
@@ -3101,6 +3103,27 @@ private:
     juce::Rectangle<int> card, titleArea, messageArea;
 };
 
+// Transparent hit area over the header logo: opens the Telegram channel (news and updates).
+class LogoLink : public juce::Button
+{
+public:
+    LogoLink() : juce::Button("Serum Finder on Telegram")
+    {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        setTooltip("Serum Finder on Telegram: news and updates (t.me/serumfinder)");
+        onClick = [] { juce::URL(sf::kTelegramUrl).launchInDefaultBrowser(); };
+    }
+
+    void paintButton(juce::Graphics& g, bool highlighted, bool down) override
+    {
+        if (!highlighted && !down)
+            return;
+        const auto& p = paletteOf(*this);  // drawn over the logo: an outline only, so it never dims it
+        g.setColour(down ? p.accent : p.border);
+        g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 10.0f, 1.0f);
+    }
+};
+
 class InstallerContentComponent : public juce::Component
 {
 public:
@@ -3115,6 +3138,7 @@ public:
             repaint();
         };
         addAndMakeVisible(themeToggle);
+        addAndMakeVisible(logoLink);
         addAndMakeVisible(stepper);
 
         setup.onInstall = [this] { install(); };
@@ -3169,8 +3193,8 @@ public:
         g.setColour(p.border);
         g.fillRect(header.removeFromBottom(1));
 
-        // horizontal logo, left; the theme toggle sits on the right
-        logo->drawLockup(g, { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 80.0f, 54.0f }, p.dark);
+        // horizontal logo, left (a link to the Telegram channel); the theme toggle sits on the right
+        logo->drawLockup(g, logoArea(), p.dark);
 
         g.setColour(p.border);
         g.fillRect(0, kHeaderH + 52, getWidth(), 1);
@@ -3181,6 +3205,10 @@ public:
         auto r = getLocalBounds();
         auto header = r.removeFromTop(kHeaderH);
         themeToggle.setBounds(header.removeFromRight(64).withSizeKeepingCentre(34, 34));
+        // hit area = the drawn lockup (it is left-aligned at its height), not the whole header
+        const auto la = logoArea();
+        const float lockupW = juce::jmin(la.getWidth(), logo->lockupWidthForHeight(la.getHeight()));
+        logoLink.setBounds(la.withWidth(lockupW).expanded(8.0f, 6.0f).toNearestInt());
         stepper.setBounds(r.removeFromTop(52).reduced(28, 0));
         r.removeFromTop(1);
         for (auto* page : std::initializer_list<juce::Component*> { &setup, &indexPage, &done })
@@ -3396,7 +3424,10 @@ private:
     sf::LookAndFeel lf;
     static constexpr int kHeaderH = 80;
     juce::SharedResourcePointer<sf::Logo> logo;
+    juce::Rectangle<float> logoArea() const { return { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 80.0f, 54.0f }; }
     sf::ThemeToggle themeToggle;
+    LogoLink logoLink;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     Stepper stepper;
     SetupPage setup;
     IndexPage indexPage;

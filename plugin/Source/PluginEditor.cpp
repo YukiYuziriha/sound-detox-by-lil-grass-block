@@ -316,14 +316,14 @@ const juce::String kRepoUrl { "https://github.com/eternalyouthy/serum-finder" };
 const juce::String kPorterUrl { "https://github.com/eternalyouthy" };
 } // namespace
 
-// Compact logo (icon + SERUM FINDER) in the header; clicking it opens the About panel.
+// Compact logo (icon + SERUM FINDER) in the header; clicking it opens the Telegram channel.
 class SerumFinderAudioProcessorEditor::BrandButton : public juce::Button
 {
 public:
-    BrandButton() : juce::Button("About Serum Finder")
+    BrandButton() : juce::Button("Serum Finder on Telegram")
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        setTooltip("About Serum Finder");
+        setTooltip("Serum Finder on Telegram: news and updates (t.me/serumfinder)");
     }
 
     void paintButton(juce::Graphics& g, bool highlighted, bool down) override
@@ -345,7 +345,7 @@ private:
     juce::SharedResourcePointer<sf::Logo> logo;
 };
 
-// Modal-style card drawn over the whole editor: version, credits, GitHub link.
+// Modal-style card drawn over the whole editor: version, credits, GitHub and Telegram links.
 class SerumFinderAudioProcessorEditor::AboutOverlay : public juce::Component
 {
 public:
@@ -354,15 +354,18 @@ public:
         setWantsKeyboardFocus(true);
         githubBtn.getProperties().set(sf::kRole, sf::kPrimary);
         githubBtn.onClick = [] { juce::URL(kRepoUrl).launchInDefaultBrowser(); };
+        telegramBtn.getProperties().set(sf::kRole, sf::kPrimary);
+        telegramBtn.onClick = [] { juce::URL(sf::kTelegramUrl).launchInDefaultBrowser(); };
         closeBtn.getProperties().set(sf::kRole, sf::kGhost);
         closeBtn.onClick = [this] { owner.showAbout(false); };
         addAndMakeVisible(githubBtn);
+        addAndMakeVisible(telegramBtn);
         addAndMakeVisible(closeBtn);
     }
 
     juce::Rectangle<int> cardBounds() const
     {
-        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(436, getHeight() - 32));
+        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(456, getHeight() - 32));
     }
 
     void resized() override
@@ -370,7 +373,9 @@ public:
         auto buttons = cardBounds().reduced(24).removeFromBottom(34);
         closeBtn.setBounds(buttons.removeFromRight(90));
         buttons.removeFromRight(8);
-        githubBtn.setBounds(buttons.removeFromRight(170));
+        githubBtn.setBounds(buttons.removeFromRight(130));
+        buttons.removeFromRight(8);
+        telegramBtn.setBounds(buttons.removeFromRight(130));
     }
 
     void paint(juce::Graphics& g) override
@@ -426,7 +431,8 @@ public:
         g.setColour(gPal.muted);
         g.setFont(juce::Font(juce::FontOptions(13.0f)));
         g.drawFittedText("Works fully offline on your computer - it never goes online "
-                         "and doesn't update itself. New versions are posted on GitHub.\n\n"
+                         "and doesn't update itself. New versions are posted on GitHub; news and "
+                         "updates in the Telegram channel t.me/serumfinder (click the logo).\n\n"
                          "Added new presets or folders? Open the Libraries & Indexer tab to add folders "
                          "and index new presets right inside the plugin. For a new version, download and run "
                          "the setup from GitHub - your existing index is kept.\n\n"
@@ -472,7 +478,8 @@ public:
 
 private:
     SerumFinderAudioProcessorEditor& owner;
-    juce::TextButton githubBtn { "Open on GitHub" };
+    juce::TextButton githubBtn { "GitHub" };
+    juce::TextButton telegramBtn { "Telegram" };
     juce::TextButton closeBtn { "Close" };
     juce::Rectangle<float> porterLink;
     bool porterHover { false };
@@ -1149,8 +1156,10 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(themeToggle);
     // Must exist before setSize(): setSize() calls resized(), which lays out brandButton.
     brandButton = std::make_unique<BrandButton>();
-    brandButton->onClick = [this] { showAbout(true); };
+    brandButton->onClick = [] { juce::URL(sf::kTelegramUrl).launchInDefaultBrowser(); };
     addAndMakeVisible(*brandButton);
+    infoButton.onClick = [this] { showAbout(true); };
+    addAndMakeVisible(infoButton);
     setSize(juce::jlimit(680, 2200, uiState->editorWidth), juce::jlimit(480, 1200, uiState->editorHeight));
     setResizable(true, true);
     setResizeLimits(680, 480, 2200, 1200);
@@ -1570,6 +1579,8 @@ void SerumFinderAudioProcessorEditor::layoutHeader()
     if (brandButton != nullptr)
         brandButton->setBounds(header.removeFromLeft(brandButton->preferredWidth()));
     themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
+    header.removeFromRight(6);
+    infoButton.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
     header.removeFromRight(8);
     settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));
     searchTabBtn.setBounds(header.removeFromRight(88).reduced(2, 0));

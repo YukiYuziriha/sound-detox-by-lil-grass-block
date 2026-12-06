@@ -380,6 +380,34 @@ private:
 };
 
 // Small round sun/moon toggle used in both headers.
+// News and updates. The header logo in the plugin and in the setup opens it.
+inline const char* const kTelegramUrl = "https://t.me/serumfinder";
+
+// Round "i" button next to the theme toggle; opens the About panel.
+class InfoButton : public juce::Button
+{
+public:
+    InfoButton() : juce::Button("About") { setTooltip("About Serum Finder"); }
+
+    void paintButton(juce::Graphics& g, bool highlighted, bool) override
+    {
+        auto* lf = dynamic_cast<LookAndFeel*>(&getLookAndFeel());
+        const Palette p = lf != nullptr ? lf->palette() : makeDarkPalette();
+        auto r = getLocalBounds().toFloat().reduced(1.0f);
+        g.setColour(highlighted ? p.surfaceAlt.contrasting(0.05f) : p.surfaceAlt);
+        g.fillEllipse(r);
+        g.setColour(p.border);
+        g.drawEllipse(r.reduced(0.5f), 1.0f);
+
+        // "i": a dot over a short stem
+        const auto c = r.getCentre();
+        const float s = r.getWidth() * 0.2f;
+        g.setColour(p.text);
+        g.fillEllipse(c.x - s * 0.32f, c.y - s * 1.45f, s * 0.64f, s * 0.64f);
+        g.fillRoundedRectangle(c.x - s * 0.27f, c.y - s * 0.55f, s * 0.54f, s * 1.9f, s * 0.2f);
+    }
+};
+
 class ThemeToggle : public juce::Button
 {
 public:
