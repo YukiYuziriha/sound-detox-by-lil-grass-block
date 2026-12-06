@@ -14,6 +14,8 @@ on:
       - "index_library.py"
       - "requirements.txt"
       - "scripts/build_macos.sh"
+      - "scripts/validate_macos_plugins.sh"
+      - "scripts/smoke_backend.sh"
       - ".github/workflows/build-installers.yml"
     tags:
       - "v*"
@@ -27,6 +29,8 @@ on:
       - "index_library.py"
       - "requirements.txt"
       - "scripts/build_macos.sh"
+      - "scripts/validate_macos_plugins.sh"
+      - "scripts/smoke_backend.sh"
       - ".github/workflows/build-installers.yml"
   release:
     types: [published]
@@ -98,6 +102,24 @@ jobs:
 
       - name: Build Universal macOS VST3, AU, and DMG installer
         run: bash scripts/build_macos.sh
+
+      # There is no Mac to test on locally, so CI loads the plugins like a DAW would.
+      # A failure here also blocks publish-release, so a broken macOS build never reaches `latest`.
+      - name: Validate AU & VST3 (auval + pluginval, native and x86_64 via Rosetta)
+        timeout-minutes: 30
+        run: bash scripts/validate_macos_plugins.sh dist/macos
+
+      - name: Backend smoke test (Intel wheels, pip install, imports, /health)
+        timeout-minutes: 30
+        run: bash scripts/smoke_backend.sh
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerumFinder-macOS-validation-logs
+          path: dist/validation-logs
+          if-no-files-found: ignore
 
       - name: Upload macOS DMG & bundles artifact
         uses: actions/upload-artifact@v4
