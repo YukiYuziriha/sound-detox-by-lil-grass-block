@@ -33,6 +33,11 @@ If the commits you are about to push change any of these:
    `plugin/CMakeLists.txt`, `scripts/build_macos.sh`, and macOS paths in `config.py` / `server.py`.
    Windows-only code (registry, `.exe`, `\\` paths, PowerShell) must stay behind a Windows guard,
    and macOS shell scripts must keep LF line endings.
+   The macOS CI job then runs `scripts/validate_macos_plugins.sh` (auval + pluginval on the AU and
+   VST3, natively and as x86_64 under Rosetta) and `scripts/smoke_backend.sh` (Intel-Mac wheel check,
+   pip install, imports, `/health`). Treat a failure there as a real macOS bug, not CI noise; its
+   logs are in the `SerumFinder-macOS-validation-logs` artifact. `scripts/smoke_backend.sh` also runs
+   on Windows (Git Bash); `SMOKE_VENV_PYTHON=.venv/Scripts/python.exe` reuses the local venv.
 3. **After pushing:** confirm the "Build Installers (Windows & macOS)" Actions run for that commit
    finished with `success` and that the `latest` release now has both `SerumFinderSetup.exe` and
    `SerumFinderSetup-macOS.dmg`. Without `gh`:

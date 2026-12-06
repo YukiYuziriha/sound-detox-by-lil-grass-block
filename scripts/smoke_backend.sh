@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Smoke-test the Python backend the way the installer sets it up:
+#   1. Intel-Mac wheel check: every requirement resolves to a binary wheel for macOS x86_64
+#      on each Python the installer accepts there (no compiling on users' machines).
+#   2. Fresh venv + `pip install --prefer-binary -r requirements.txt` (same flags as the installer).
+#   3. The installer's own import check, plus loading the bundled ONNX timbre model.
+#   4. Start server.py and wait for GET /health to answer {"status": "ok"}.
+# The server runs with a throwaway HOME/APPDATA so the real backend.json is never overwritten.
+# It still reads the repo's config.json/index if present (read-only for /health); in CI there is none.
+#
+# Usage: bash scripts/smoke_backend.sh
+# Env:   PYTHON (default python3), SMOKE_VENV_PYTHON (reuse an existing venv, skips steps 1-2),
+#        INTEL_PYTHONS (default "3.10 3.11 3.12", empty to skip step 1), SMOKE_PORT (default 18765).
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+PYTHON="${PYTHON:-python3}"
+INTEL_PYTHONS="${INTEL_PYTHONS-3.10 3.11 3.12}"
+PORT="${SMOKE_PORT:-18765}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sf-smoke.XXXXXX")"
+SERVER_PID=""
+cleanup() {
+    if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" >/dev/null 2>&1 || true; fi
+    rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+if [[ -n "${SMOKE_VENV_PYTHON:-}" ]]; then
+    VENV_PY="$SMOKE_VENV_PYTHON"
+    echo "==> Reusing ${VENV_PY} (skipping wheel check and pip install)"
+else
+    if [[ -n "$INTEL_PYTHONS" ]]; then
+        echo "==> Intel Mac wheel check (Python ${INTEL_PYTHONS})"
+        # pip evaluates environment markers for the *running* interpreter even with --platform,
+        # so resolve requirements.txt's markers for darwin/x86_64 first.
+        "$PYTHON" - requirements.txt "${WORK_DIR}/req-intel.txt" <<'PY'
+import sys
+from pip._vendor.packaging.requirements import Requirement
+
+env = {"sys_platform": "darwin", "platform_system": "Darwin", "platform_machine": "x86_64", "os_name": "posix"}
+out = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.split("#", 1)[0].strip()
+    if not line:
+        continue
+    req = Requirement(line)
+    if req.marker is None or req.marker.evaluate(env):
+        req.marker = None
+        out.append(str(req))
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(out) + "\n")
+print("    " + ", ".join(out))
+PY
+        for pyver in $INTEL_PYTHONS; do
+            echo "    Python ${pyver} / macosx_11_0_x86_64"
+            if ! "$PYTHON" -m pip install --dry-run --quiet --disable-pip-version-check --ignore-installed \
+                --target "${WORK_DIR}/intel-target" --only-binary=:all: \
+                --platform macosx_11_0_x86_64 --platform macosx_10_15_x86_64 --platform macosx_10_9_x86_64 \
+                --python-version "$pyver" --implementation cp -r "${WORK_DIR}/req-intel.txt"; then
+                echo "Error: requirements.txt has no complete set of x86_64 macOS wheels for Python ${pyver}." >&2
+                exit 1
+            fi
+        done
+    fi
+
+    echo "==> Creating venv and installing requirements.txt"
+    "$PYTHON" -m venv "${WORK_DIR}/venv"
+    if [[ -x "${WORK_DIR}/venv/bin/python" ]]; then
+        VENV_PY="${WORK_DIR}/venv/bin/python"
+    else
+        VENV_PY="${WORK_DIR}/venv/Scripts/python.exe"
+    fi
+    "$VENV_PY" -X utf8 -m pip install --disable-pip-version-check --prefer-binary -r requirements.txt
+fi
+
+echo "==> Import check (same modules as the installer)"
+"$VENV_PY" -X utf8 -c "import numpy, librosa, soundfile, torch, transformers, onnxruntime, dawdreamer, pedalboard, fastapi, uvicorn, serum2_preset_loader, dotenv, multipart; print('ok')"
+
+echo "==> Loading models/timbre_encoder_v2.onnx"
+"$VENV_PY" -X utf8 -c "
+import onnxruntime as ort
+s = ort.InferenceSession('models/timbre_encoder_v2.onnx', providers=['CPUExecutionProvider'])
+print('    inputs:', [(i.name, i.shape) for i in s.get_inputs()])
+"
+
+echo "==> Starting server.py on 127.0.0.1:${PORT}"
+SMOKE_HOME="${WORK_DIR}/home"
+mkdir -p "$SMOKE_HOME"
+HOME="$SMOKE_HOME" APPDATA="$SMOKE_HOME" SERUM_FINDER_HOST=127.0.0.1 SERUM_FINDER_PORT="$PORT" \
+    "$VENV_PY" -X utf8 server.py >"${WORK_DIR}/server.log" 2>&1 &
+SERVER_PID=$!
+
+health=""
+for _ in $(seq 1 180); do
+    if health="$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" 2>/dev/null)"; then
+        break
+    fi
+    health=""
+    if ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+        echo "Error: server.py exited during startup. Log:" >&2
+        cat "${WORK_DIR}/server.log" >&2
+        exit 1
+    fi
+    sleep 1
+done
+if [[ "$health" != *'"status":"ok"'* ]]; then
+    echo "Error: /health did not report ok within 180 s (got: '${health}'). Log:" >&2
+    cat "${WORK_DIR}/server.log" >&2
+    exit 1
+fi
+echo "    /health -> ${health}"
+echo "==> Backend smoke test passed"
