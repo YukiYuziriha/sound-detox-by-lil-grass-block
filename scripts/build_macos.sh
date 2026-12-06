@@ -117,11 +117,22 @@ cat > "${DMG_STAGE}/README-macOS.txt" <<'TXT'
 Serum Finder for macOS
 ======================
 
-1. Drag SerumFinderSetup.app to your Applications folder (or run it directly).
-2. Because this open-source build is ad-hoc signed (not notarized with an Apple
-   Developer ID), macOS Gatekeeper may warn on first launch:
+1. Drag SerumFinderSetup.app to your Applications folder.
+2. This open-source build is ad-hoc signed (not notarized with an Apple
+   Developer ID), so macOS blocks the first launch. To allow it:
+
+   macOS 15 Sequoia / 26 Tahoe and later:
+   - Double-click SerumFinderSetup.app once and click "Done" on the warning.
+   - Open System Settings -> Privacy & Security, scroll down to "Security".
+   - Click "Open Anyway" next to "SerumFinderSetup was blocked...",
+     then confirm with your password or Touch ID.
+   (Right-click -> Open no longer works on these versions.)
+
+   macOS 14 Sonoma and earlier:
    - Right-click (or Control-click) SerumFinderSetup.app -> Open -> Open
-   - Or run in Terminal: xattr -cr /Applications/SerumFinderSetup.app
+
+   Any version, from Terminal (then just double-click the app):
+     xattr -cr /Applications/SerumFinderSetup.app
 3. Follow the setup wizard to install Python 3.12 (3.10-3.14 on Apple Silicon; 3.10-3.12 on Intel) dependencies, Serum Finder.vst3,
    Serum Finder.component (AU), and index your Serum 1 / Serum 2 presets.
 TXT
