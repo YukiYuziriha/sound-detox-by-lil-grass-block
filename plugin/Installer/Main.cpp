@@ -3101,7 +3101,7 @@ public:
         g.setFont(uiFont(13.0f));
         g.drawText("New presets later? Run this setup again - only new ones get indexed.", r.removeFromTop(30),
                    juce::Justification::centred);
-        g.drawText("News and updates: t.me/serumfinder (click the logo above)", r.removeFromTop(20),
+        g.drawText("News and updates: the Serum Finder Telegram channel - click the logo at the top.", r.removeFromTop(20),
                    juce::Justification::centred);
     }
 
@@ -3287,7 +3287,7 @@ public:
     LogoLink() : juce::Button("Serum Finder on Telegram")
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        setTooltip("Serum Finder on Telegram: news and updates (t.me/serumfinder)");
+        setTooltip("Open the Serum Finder Telegram channel (news and updates)");
         onClick = [] { juce::URL(sf::kTelegramUrl).launchInDefaultBrowser(); };
     }
 

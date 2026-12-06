@@ -99,8 +99,8 @@ on an Instrument track) alongside Serum or Serum 2.
   Applications on macOS), for searching without opening a DAW. Previews play through the audio
   output chosen under *Options*.
 - Dark and light themes (moon / sun button). The plugin opens dark and remembers your choice; setup
-  opens light. Click the logo for the Telegram channel (news and updates), and the *i* button for
-  the About panel.
+  opens light. The logo (or the *i* button) opens the About panel with links to the Telegram channel
+  (news and updates) and GitHub.
 
 ## Build from source
 

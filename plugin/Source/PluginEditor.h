@@ -174,7 +174,7 @@ private:
     std::shared_ptr<std::atomic<bool>> restartBusy { std::make_shared<std::atomic<bool>>(false) };
     sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
     sf::ThemeToggle themeToggle;
-    sf::InfoButton infoButton;  // opens the About panel (the logo opens Telegram)
+    sf::InfoButton infoButton;  // opens the About panel, like the logo
     juce::TooltipWindow tooltipWindow { this, 500 };
 
     bool isDragOver { false };
@@ -187,7 +187,7 @@ private:
     int tickCounter { 0 };
     juce::AudioFormatManager queryFormatManager;
 
-    // Header (logo + title is a button that opens the Telegram channel)
+    // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
     std::unique_ptr<AboutOverlay> aboutOverlay;
     struct ClickListener : juce::MouseListener

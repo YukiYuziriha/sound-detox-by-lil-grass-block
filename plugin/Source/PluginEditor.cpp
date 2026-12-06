@@ -316,14 +316,15 @@ const juce::String kRepoUrl { "https://github.com/eternalyouthy/serum-finder" };
 const juce::String kPorterUrl { "https://github.com/eternalyouthy" };
 } // namespace
 
-// Compact logo (icon + SERUM FINDER) in the header; clicking it opens the Telegram channel.
+// Compact logo (icon + SERUM FINDER) in the header; clicking it opens the About panel
+// (version, credits, Telegram channel and GitHub links).
 class SerumFinderAudioProcessorEditor::BrandButton : public juce::Button
 {
 public:
-    BrandButton() : juce::Button("Serum Finder on Telegram")
+    BrandButton() : juce::Button("About Serum Finder")
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        setTooltip("Serum Finder on Telegram: news and updates (t.me/serumfinder)");
+        setTooltip("About Serum Finder");
     }
 
     void paintButton(juce::Graphics& g, bool highlighted, bool down) override
@@ -363,19 +364,52 @@ public:
         addAndMakeVisible(closeBtn);
     }
 
+    // Card height follows the text, so the buttons sit right under it at any width.
+    static constexpr float kPad = 24.0f, kHeaderH = 44.0f, kRowH = 22.0f, kButtonsH = 34.0f, kGapAboveButtons = 18.0f;
+    static constexpr float kBodyFont = 13.0f;
+
+    static juce::String bodyText()
+    {
+        return "Works fully offline on your computer - it never goes online and doesn't update itself. "
+               "New versions are posted on GitHub, news and updates in the Telegram channel "
+               "(buttons below)."
+               "\n\n"
+               "Added new presets or folders? Open the Libraries & Indexer tab to add folders and index new "
+               "presets right inside the plugin. For a new version, download and run the setup from GitHub - "
+               "your existing index is kept."
+               "\n\n"
+               "Found a bug or know a fix? Open an issue or a pull request on GitHub, or write in the Telegram "
+               "channel. It is run in Russian, but messages in any language are welcome.";
+    }
+
+    static juce::TextLayout bodyLayout(float width)
+    {
+        juce::AttributedString s;
+        s.append(bodyText(), juce::Font(juce::FontOptions(kBodyFont)), gPal.muted);
+        s.setWordWrap(juce::AttributedString::byWord);
+        juce::TextLayout layout;
+        layout.createLayout(s, width);
+        return layout;
+    }
+
+    // header + gap + 3 credit rows + divider block, then the text, then the buttons
+    static float contentAboveText() { return kHeaderH + 18.0f + 3.0f * kRowH + 14.0f + 1.0f + 12.0f; }
+
     juce::Rectangle<int> cardBounds() const
     {
-        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(456, getHeight() - 32));
+        const int w = juce::jmin(440, getWidth() - 32);
+        const float textH = bodyLayout((float) w - 2.0f * kPad).getHeight();
+        const int h = (int) std::ceil(2.0f * kPad + contentAboveText() + textH + kGapAboveButtons + kButtonsH);
+        return getLocalBounds().withSizeKeepingCentre(w, juce::jmin(h, getHeight() - 32));
     }
 
     void resized() override
     {
-        auto buttons = cardBounds().reduced(24).removeFromBottom(34);
+        // GitHub bottom-left, Telegram Channel centred, Close bottom-right
+        auto buttons = cardBounds().reduced((int) kPad).removeFromBottom((int) kButtonsH);
+        githubBtn.setBounds(buttons.removeFromLeft(96));
         closeBtn.setBounds(buttons.removeFromRight(90));
-        buttons.removeFromRight(8);
-        githubBtn.setBounds(buttons.removeFromRight(130));
-        buttons.removeFromRight(8);
-        telegramBtn.setBounds(buttons.removeFromRight(130));
+        telegramBtn.setBounds(cardBounds().withSizeKeepingCentre(160, (int) kButtonsH).withY(buttons.getY()));
     }
 
     void paint(juce::Graphics& g) override
@@ -388,8 +422,8 @@ public:
         g.setColour(gPal.border);
         g.drawRoundedRectangle(card, 12.0f, 1.0f);
 
-        auto r = card.reduced(24.0f);
-        auto top = r.removeFromTop(44.0f);
+        auto r = card.reduced(kPad);
+        auto top = r.removeFromTop(kHeaderH);
         sf::Logo::drawAppIcon(g, top.removeFromLeft(44.0f));
         top.removeFromLeft(14.0f);
         g.setColour(gPal.text);
@@ -400,11 +434,17 @@ public:
         g.drawText("Version " + juce::String(JucePlugin_VersionString), top.toNearestInt(), juce::Justification::centredLeft);
 
         r.removeFromTop(18.0f);
-        const float labelW = 92.0f;
+        // label column = longest label + a small gap, so short labels do not sit far from their values
+        const auto labelFont = juce::Font(juce::FontOptions(13.0f));
+        const juce::StringArray labels { "Idea", "Built by", "AI training & upkeep" };
+        float labelW = 0.0f;
+        for (const auto& l : labels)
+            labelW = juce::jmax(labelW, juce::GlyphArrangement::getStringWidth(labelFont, l));
+        labelW = std::ceil(labelW) + 14.0f;
         auto creditRow = [&](const juce::String& label, const juce::String& value, juce::Rectangle<float>* linkOut) {
-            auto row = r.removeFromTop(22.0f);
+            auto row = r.removeFromTop(kRowH);
             g.setColour(gPal.muted);
-            g.setFont(juce::Font(juce::FontOptions(13.0f)));
+            g.setFont(labelFont);
             g.drawText(label, row.removeFromLeft(labelW).toNearestInt(), juce::Justification::centredLeft);
             const auto font = juce::Font(juce::FontOptions(13.5f, juce::Font::bold));
             g.setFont(font);
@@ -418,26 +458,17 @@ public:
                     g.fillRect(row.getX(), row.getCentreY() + 8.0f, w, 1.0f);
             }
         };
-        creditRow("Idea", "iBenji", nullptr);
-        creditRow("Built by", "Claude & Gemini", nullptr);
-        creditRow("Port & upkeep", "eternalyouthy", &porterLink);
+        creditRow(labels[0], "iBenji", nullptr);
+        creditRow(labels[1], "Claude & Gemini", nullptr);
+        creditRow(labels[2], "eternalyouthy", &porterLink);
 
         r.removeFromTop(14.0f);
         g.setColour(gPal.border);
         g.fillRect(r.removeFromTop(1.0f));
         r.removeFromTop(12.0f);
 
-        r.removeFromBottom(46.0f);  // buttons
-        g.setColour(gPal.muted);
-        g.setFont(juce::Font(juce::FontOptions(13.0f)));
-        g.drawFittedText("Works fully offline on your computer - it never goes online "
-                         "and doesn't update itself. New versions are posted on GitHub; news and "
-                         "updates in the Telegram channel t.me/serumfinder (click the logo).\n\n"
-                         "Added new presets or folders? Open the Libraries & Indexer tab to add folders "
-                         "and index new presets right inside the plugin. For a new version, download and run "
-                         "the setup from GitHub - your existing index is kept.\n\n"
-                         "Found a bug or know a fix? Open an issue or a pull request there.",
-                         r.toNearestInt(), juce::Justification::topLeft, 10, 1.0f);
+        r.removeFromBottom(kGapAboveButtons + kButtonsH);
+        bodyLayout(r.getWidth()).draw(g, r);
     }
 
     void mouseMove(const juce::MouseEvent& e) override
@@ -479,7 +510,7 @@ public:
 private:
     SerumFinderAudioProcessorEditor& owner;
     juce::TextButton githubBtn { "GitHub" };
-    juce::TextButton telegramBtn { "Telegram" };
+    juce::TextButton telegramBtn { "Telegram Channel" };
     juce::TextButton closeBtn { "Close" };
     juce::Rectangle<float> porterLink;
     bool porterHover { false };
@@ -1156,7 +1187,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(themeToggle);
     // Must exist before setSize(): setSize() calls resized(), which lays out brandButton.
     brandButton = std::make_unique<BrandButton>();
-    brandButton->onClick = [] { juce::URL(sf::kTelegramUrl).launchInDefaultBrowser(); };
+    brandButton->onClick = [this] { showAbout(true); };
     addAndMakeVisible(*brandButton);
     infoButton.onClick = [this] { showAbout(true); };
     addAndMakeVisible(infoButton);
