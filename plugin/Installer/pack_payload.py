@@ -1,4 +1,4 @@
-"""Bundle Sound Detox's plugin, ONNX model, and Python backend (no converter binaries)."""
+"""Bundle Sound Detox's plugin, ONNX model, Python backend and local Windows tools."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import argparse
 import hashlib
 import os
 import stat
+import struct
+import sys
 from pathlib import Path
 import zipfile
 
@@ -45,6 +47,7 @@ def main() -> int:
     ap.add_argument("--au-dir", type=Path, default=None)
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
+    ap.add_argument("--local-fxp-build-dir", type=Path, default=None)
     args = ap.parse_args()
 
     repo = args.repo_root.resolve()
@@ -77,6 +80,25 @@ def main() -> int:
         if p.name == "preprocess.py":
             continue  # opt-in research/eval module, unused by runtime backend
         entries.append((f"src/{p.name}", p.read_bytes(), 0o644))
+
+    if args.local_fxp_build_dir is not None:
+        if args.out_rc is None or args.au_dir is not None or os.environ.get("GITHUB_ACTIONS") == "true":
+            ap.error("The FXP converter may only be bundled into a local Windows installer")
+        sys.path.insert(0, str(repo))
+        from src.legacy_converter import CONVERTER_REVISION
+
+        build = args.local_fxp_build_dir / "fxp-converter"
+        converter = build / "cargo-target/x86_64-pc-windows-msvc/release/flp-extract-fxp.exe"
+        binary = converter.read_bytes()
+        pe_offset, = struct.unpack_from("<I", binary, 0x3C)
+        if binary[:2] != b"MZ" or binary[pe_offset:pe_offset + 6] != b"PE\0\0\x64\x86":
+            raise ValueError(f"Expected a Windows x64 converter: {converter}")
+        entries.append(("tools/flp-extract-fxp.exe", binary, 0o755))
+        entries.append(("tools/flp-extract-fxp-LICENSE.txt", (build / CONVERTER_REVISION / "LICENSE").read_bytes(), 0o644))
+        entries.append(("tools/flp-extract-fxp-SOURCE.txt", (
+            f"https://github.com/pycabbage/flp-extract-fxp/tree/{CONVERTER_REVISION}\n"
+            "Built from the pinned source for local use; not cleared for redistribution.\n"
+        ).encode("utf-8"), 0o644))
 
     hasher = hashlib.sha256()
     for arcname, data, _mode in sorted(entries, key=lambda x: x[0]):

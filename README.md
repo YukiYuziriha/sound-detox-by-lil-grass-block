@@ -28,9 +28,15 @@ The installer may download Python dependencies, and the backend may download the
 
 ## Enable legacy `.fxp` rendering
 
-Native `.SerumPreset` files go directly to Serum 2. Legacy `.fxp` files are opt-in: the backend uses [flp-extract-fxp at `4398d17`](https://github.com/pycabbage/flp-extract-fxp/tree/4398d17ee578ec488a808e83b90e61cf1c719f4d) to create a disposable native preset, then renders it with the same Serum 2 VST3. Originals are not modified. Conversion or render failures are reported per file; they do not stop the queue.
+Native `.SerumPreset` files go directly to Serum 2. For legacy `.fxp` files, the backend uses [flp-extract-fxp at `4398d17`](https://github.com/pycabbage/flp-extract-fxp/tree/4398d17ee578ec488a808e83b90e61cf1c719f4d) to create a disposable native preset, then renders it with the same Serum 2 VST3. Originals are not modified. Conversion or render failures are reported per file; they do not stop the queue.
 
-Build the pinned converter in a separate checkout with `cargo build --locked --release`. For development, place the executable at `tools/flp-extract-fxp.exe`. For an installed copy, place it in `%LOCALAPPDATA%\SerumFinder\tools\flp-extract-fxp.exe`, or set `SOUND_DETOX_FXP_CONVERTER` to the executable's absolute path in the environment inherited by the backend. Restart the backend before reindexing after changing the converter. The installer does not bundle it.
+To build a self-contained **local Windows x64** installer, install Rust with the `x86_64-pc-windows-msvc` target and run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1 -KeepInstallerInBuildDirectory -BundleLocalFxp
+```
+
+This builds the pinned converter from source and embeds it at `tools/flp-extract-fxp.exe`. Run `plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe`; a standalone install extracts and uses the converter automatically. Do not redistribute that local build: the converter code is MIT, but its embedded Serum 2-derived data has not been cleared for redistribution. Public CI installers do not include it. For development or non-bundled installs, the backend also accepts an absolute executable path in `SOUND_DETOX_FXP_CONVERTER`. Restart the backend before reindexing after changing the converter.
 
 On Windows with Serum 2.1.5, five real FXPs from three packs rendered without opening a plugin editor, and the input hashes were unchanged. A corrupt FXP was skipped and the queue continued. The converter reported a routing assumption on the tested FXPs; no matching Xfer importer references were available to verify exact fidelity. Broader external-asset support and legacy preset handoff into Serum 2 remain unverified.
 

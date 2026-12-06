@@ -156,6 +156,8 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         && installedVersionFile.existsAsFile()
         && installedVersionFile.loadFileAsString().trim() == embeddedVersion
         && isRepoRoot(targetDir)
+        && (zip.getIndexOfFileName("tools/flp-extract-fxp.exe") < 0
+            || targetDir.getChildFile("tools/flp-extract-fxp.exe").existsAsFile())
         && targetDir.getChildFile("Sound Detox.vst3").isDirectory()
         && (!zipHasAu || targetDir.getChildFile("Sound Detox.component").isDirectory());
     if (alreadyUpToDate)

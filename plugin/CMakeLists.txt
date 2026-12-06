@@ -147,6 +147,20 @@ if(WIN32)
         )
     endif()
 
+    option(SF_BUNDLE_LOCAL_FXP "Build and bundle the FXP converter for local Windows use" OFF)
+    if(SF_BUNDLE_LOCAL_FXP)
+        if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+            message(FATAL_ERROR "The converter bundle is not cleared for redistribution")
+        endif()
+        add_custom_target(SerumFinderLocalFxp
+            COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build_fxp_converter.py"
+                "${CMAKE_CURRENT_BINARY_DIR}"
+            COMMENT "Building the pinned Serum FXP converter for local use"
+            VERBATIM)
+        set(SF_LOCAL_FXP_ARGS --local-fxp-build-dir "${CMAKE_CURRENT_BINARY_DIR}")
+        set(SF_LOCAL_FXP_TARGET SerumFinderLocalFxp)
+    endif()
+
     file(GLOB SF_PY_SRC_INPUTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../src/*.py")
     add_custom_target(SerumFinderPayload
         COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
@@ -154,8 +168,10 @@ if(WIN32)
             --vst3-dir "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
             --out-zip "${SF_PAYLOAD_ZIP}"
             --out-rc "${SF_PAYLOAD_RC}"
+            ${SF_LOCAL_FXP_ARGS}
         DEPENDS
             SerumFinder_VST3
+            ${SF_LOCAL_FXP_TARGET}
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"

@@ -2,7 +2,7 @@
 # Outputs land in the project root (git-ignored) for local testing only; GitHub Actions builds the released installers.
 #
 # Use -KeepInstallerInBuildDirectory if the repo-root installer is open.
-param([switch]$KeepInstallerInBuildDirectory)
+param([switch]$KeepInstallerInBuildDirectory, [switch]$BundleLocalFxp)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -24,15 +24,16 @@ if (-not $cmake) { throw 'cmake not found (install CMake or the Visual Studio C+
 
 $cache = 'plugin/build/CMakeCache.txt'
 $copySetup = if ($KeepInstallerInBuildDirectory) { 'OFF' } else { 'ON' }
+$bundleFxp = if ($BundleLocalFxp) { 'ON' } else { 'OFF' }
 $setup = if ($KeepInstallerInBuildDirectory) {
     'plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe'
 } else { 'SerumFinderSetup.exe' }
 
 if (-not (Test-Path $cache)) {
-    & $cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps" "-DSF_COPY_SETUP_TO_ROOT=$copySetup"
+    & $cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps" "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
-} elseif ($KeepInstallerInBuildDirectory -or (Select-String -Quiet -Path $cache -Pattern '^SF_COPY_SETUP_TO_ROOT:BOOL=OFF$')) {
-    & $cmake -S plugin -B plugin/build "-DSF_COPY_SETUP_TO_ROOT=$copySetup"
+} else {
+    & $cmake -S plugin -B plugin/build "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 }
 
@@ -90,8 +91,15 @@ for req in ("payload_version.txt", "models/timbre_encoder_v2.onnx", "server.py",
     assert req in names, f"payload.zip missing {req}"
 mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
 assert not mac, f"macOS artifacts in Windows payload: {mac[:10]}"
-assert not any("flp-extract-fxp" in n.lower() for n in names), "Converter binary leaked into payload"
+converter = "tools/flp-extract-fxp.exe"
+if sys.argv[2] == "ON":
+    assert {converter, "tools/flp-extract-fxp-LICENSE.txt", "tools/flp-extract-fxp-SOURCE.txt"} <= names
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        built = Path("plugin/build/fxp-converter/cargo-target/x86_64-pc-windows-msvc/release/flp-extract-fxp.exe")
+        assert zf.read(converter) == built.read_bytes(), "Embedded converter differs from pinned build"
+else:
+    assert not any("flp-extract-fxp" in n.lower() for n in names), "Converter files leaked into payload"
 print(f"OK: SerumFinderSetup.exe {exe.stat().st_size / 1048576:.2f} MB, payload {len(names)} entries")
 '@
-$check | & $py -I - $setup
+$check | & $py -I - $setup $bundleFxp
 if ($LASTEXITCODE -ne 0) { throw 'Payload verification failed' }
