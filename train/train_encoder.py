@@ -226,7 +226,11 @@ def evaluate_val_split(
     metrics = {
         "val_real": _run_subset(real_non_arp, bass_low_only=False),
         "val_core": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain", "core") == "core", bass_low_only=False),
-        "val_complex": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain") == "complex_new", bass_low_only=False),
+        "val_complex_v2": _run_subset(
+            lambda pr: real_non_arp(pr) and pr.get("domain") in ("complex_v2", "complex_new"),
+            bass_low_only=False,
+        ),
+        "val_new_v3": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain") == "new_v3", bass_low_only=False),
         "val_bass_low": _run_subset(lambda pr: real_non_arp(pr) and pr["is_bass"], bass_low_only=True),
         "val_random": _run_subset(lambda pr: pr["source"] == "random_s1", bass_low_only=False),
     }
@@ -491,7 +495,8 @@ def main() -> int:
 
         vr = val_metrics["val_real"]
         vc = val_metrics["val_core"]
-        vx = val_metrics["val_complex"]
+        vx = val_metrics["val_complex_v2"]
+        vn = val_metrics["val_new_v3"]
         vb = val_metrics["val_bass_low"]
         vrand = val_metrics["val_random"]
         rand_str = f" | rand(n={vrand['n']})={vrand['top1']:.1%}" if vrand["n"] > 0 else ""
@@ -499,7 +504,8 @@ def main() -> int:
             f"Ep {epoch:02d}/{args.epochs} | loss={train_loss:.4f} ({rec['elapsed_sec']:.1f}s) | "
             f"val_real(n={vr['n']})={vr['top1']:.1%}/{vr['top5']:.1%} | "
             f"core(n={vc['n']})={vc['top1']:.1%} | "
-            f"complex(n={vx['n']})={vx['top1']:.1%} | "
+            f"cpx_v2(n={vx['n']})={vx['top1']:.1%} | "
+            f"new_v3(n={vn['n']})={vn['top1']:.1%} | "
             f"bass_low(n={vb['n']})={vb['top1']:.1%}/{vb['top5']:.1%}"
             + rand_str
             + (" *BEST*" if improved else ""),

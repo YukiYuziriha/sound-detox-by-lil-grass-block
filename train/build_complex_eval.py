@@ -416,7 +416,7 @@ def main() -> int:
     splits_data = json.loads(args.splits.read_text(encoding="utf-8"))
     candidates_by_split: dict[str, list[dict[str, Any]]] = {"val": [], "test": []}
     for rec in splits_data["presets"].values():
-        if rec.get("domain") == "complex_new" and rec.get("split") in ("val", "test") and not rec.get("is_arp", False):
+        if rec.get("domain") in ("complex_v2", "complex_new") and rec.get("split") in ("val", "test") and not rec.get("is_arp", False):
             candidates_by_split[rec["split"]].append(rec)
 
     out_dir = args.out.resolve()

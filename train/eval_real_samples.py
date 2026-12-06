@@ -1,8 +1,10 @@
 """Evaluate Serum Finder matching on the user's real-world samples in data/eval/real_samples/.
 
-Supports both:
-- Baseline (FEATURE_VERSION=3) under `.venv\\Scripts\\python.exe -m train.eval_real_samples`
-- Trained TimbreEncoder + blend under `.venv-train\\Scripts\\python.exe -m train.eval_real_samples --ckpt ...`
+Supports:
+- Dynamic manifest generation from `info about samples.txt` (`--parse-manifest`)
+- Baseline / live index evaluation (`.venv\\Scripts\\python.exe -m train.eval_real_samples`)
+- Trained TimbreEncoder checkpoint evaluation (`.venv-train\\Scripts\\python.exe -m train.eval_real_samples --ckpt ...`)
+- Exported ONNX evaluation against a dataset directory (`--onnx ... --dataset-dir ...`)
 """
 
 from __future__ import annotations
@@ -30,7 +32,20 @@ _ARP_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit mapping from real_samples/*.wav to (expected_preset_name, category_tag, notes)
+# Known typos / naming differences between free-form `info about samples.txt` and disk files
+_NAME_ALIASES: dict[str, str] = {
+    "jd - just dance": "LD - Just Dance",
+    "pad & gliding vox": "PAD - Gliding Vox",
+    "pluck - witches": "PLUCK - Witches",
+    "tsp_s2ph_lead_hype]": "TSP_S2PH_Lead_hype",
+    "[am] legendary synth upd 23.02.2025 1": "[AM] Legendary Synth UPD 03.02.2025 1",
+    "ba - reese`s pieces": "BA - Reese's Pieces",
+    "lite cruel breeze": "Cruel Breeze",
+}
+
+_CYRILLIC_TO_LATIN_NOTE = str.maketrans({"С": "C", "с": "c", "А": "A", "а": "a", "В": "B", "Е": "E", "е": "e"})
+
+# Legacy hardcoded fallback when manifest.json / info about samples.txt are unavailable
 SAMPLE_SPECS: list[tuple[str, str, str, str]] = [
     ("1.wav", "[AM] Legendary Brass UPD 03.02.2025 2", "reese", "note F"),
     ("2.wav", "PD - Detuned & Sad ", "pad", "note D#"),
@@ -84,15 +99,14 @@ SAMPLE_SPECS_V2_EXTRA: list[tuple[str, str, str, str]] = [
 
 SAMPLE_SPECS_45: list[tuple[str, str, str, str]] = SAMPLE_SPECS + SAMPLE_SPECS_V2_EXTRA
 
-PATH_HINTS: dict[str, str] = {
-    "21.wav": "IBENJI PRIVATE PACK 6",
-}
-
 SAMPLE8_CANDIDATES = (
     "[AM] Legendary Synth UPD 03.02.2025 1",
     "[AM] Legendary Synth UPD 10.02.2025 1",
     "[AM] Legendary Synth UPD 27.01.2025 1",
 )
+
+_ENTRY_HDR_RE = re.compile(r"^(\d+(?:\s*v\d+)?)\s*:\s*(.+)$", re.IGNORECASE)
+_NOTE_TOKEN_RE = re.compile(r"\b([A-G][#b]?\d?)\b")
 
 
 def _is_arp_preset(item: dict[str, Any]) -> bool:
@@ -125,11 +139,273 @@ def _load_splits_by_path(samples_dir: Path) -> dict[str, dict[str, Any]]:
     if manifest_path.is_file():
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         return {
-            str(Path(it["preset_path"]).resolve()): {"split": it.get("split", "unknown")}
+            str(Path(it["preset_path"]).resolve()): {"split": it.get("split", "unknown"), "domain": it.get("domain", "core")}
             for it in data.get("items", [])
             if it.get("preset_path")
         }
     return {}
+
+
+def _norm_note_text(raw: str) -> str:
+    return raw.translate(_CYRILLIC_TO_LATIN_NOTE).strip()
+
+
+def _parse_notes_list(raw: str) -> list[str]:
+    clean = _norm_note_text(raw)
+    # Remove parenthetical comments before token extraction if primary note precedes '('
+    head = clean.split("(", 1)[0].strip()
+    tokens = _NOTE_TOKEN_RE.findall(head)
+    if not tokens:
+        tokens = _NOTE_TOKEN_RE.findall(clean)
+    return tokens
+
+
+def _parse_yes_no(val: str) -> bool:
+    return val.strip().lower() in ("yes", "true", "1", "y", "да")
+
+
+def parse_info_about_samples(txt_path: Path) -> list[dict[str, Any]]:
+    """Parse free-form `info about samples.txt` entries dynamically."""
+    if not txt_path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    for raw_line in txt_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _ENTRY_HDR_RE.match(line)
+        if m:
+            if cur is not None:
+                entries.append(cur)
+            cur = {
+                "entry_id": re.sub(r"\s+", " ", m.group(1).strip().lower()),
+                "kind": m.group(2).strip().lower(),
+                "pack_hint": "",
+                "preset_name": "",
+                "note_raw": "",
+                "type": "single",
+                "notes": [],
+                "bpm": None,
+                "drums": False,
+                "fx": False,
+            }
+            continue
+        if cur is None:
+            continue
+
+        if ":" in line:
+            key, val = line.split(":", 1)
+            kl = key.strip().lower()
+            v = val.strip()
+            if kl in ("presets pack", "preset pack", "pack"):
+                cur["pack_hint"] = v
+            elif kl in ("presets name", "preset name", "name"):
+                cur["preset_name"] = v
+            elif kl == "note":
+                cur["note_raw"] = _norm_note_text(v)
+                if not cur["notes"]:
+                    cur["notes"] = _parse_notes_list(v)
+            elif kl == "notes":
+                cur["note_raw"] = _norm_note_text(v)
+                cur["notes"] = _parse_notes_list(v)
+            elif kl == "type":
+                t = v.lower()
+                cur["type"] = t if t in ("single", "chord", "loop") else "single"
+            elif kl == "bpm":
+                try:
+                    cur["bpm"] = float(v)
+                except ValueError:
+                    pass
+            elif kl == "drums":
+                cur["drums"] = _parse_yes_no(v)
+            elif kl == "fx":
+                cur["fx"] = _parse_yes_no(v)
+
+    if cur is not None:
+        entries.append(cur)
+    return entries
+
+
+def _match_wavs_to_entries(samples_dir: Path, entries: list[dict[str, Any]]) -> list[tuple[Path, dict[str, Any]]]:
+    """Associate every .wav file in samples_dir with its parsed entry (supporting v1/v2 variants)."""
+    by_id: dict[str, dict[str, Any]] = {e["entry_id"]: e for e in entries}
+    by_num: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        num = e["entry_id"].split()[0]
+        by_num.setdefault(num, e)
+
+    wavs = sorted(samples_dir.glob("*.wav"), key=lambda p: (int(m.group(1)) if (m := re.match(r"^(\d+)", p.stem)) else 999999, p.name.lower()))
+    matched: list[tuple[Path, dict[str, Any]]] = []
+    for wp in wavs:
+        stem = wp.stem.strip()
+        m_var = re.match(r"^(\d+)\s*(v\d+)\b(.*)$", stem, re.IGNORECASE)
+        m_num = re.match(r"^(\d+)\b(.*)$", stem)
+        entry: dict[str, Any] | None = None
+        note_override: list[str] = []
+        if m_var:
+            eid = f"{m_var.group(1)} {m_var.group(2).lower()}"
+            entry = by_id.get(eid) or by_num.get(m_var.group(1))
+            tail = m_var.group(3)
+            m_fn_note = re.search(r"\bnote\s+([A-Ga-g][#b]?\d?)", tail, re.IGNORECASE)
+            if m_fn_note:
+                note_override = [_norm_note_text(m_fn_note.group(1)).upper()]
+        elif m_num:
+            entry = by_id.get(m_num.group(1)) or by_num.get(m_num.group(1))
+
+        if entry is None:
+            print(f"  [unresolved sample entry] No text entry matched WAV: {wp.name}", file=sys.stderr)
+            continue
+
+        row = dict(entry)
+        if note_override:
+            row["notes"] = note_override
+            row["note_raw"] = f"note {note_override[0]}"
+        matched.append((wp, row))
+    return matched
+
+
+def _report_bucket(item: dict[str, Any]) -> str:
+    t = str(item.get("type", "single"))
+    drums = bool(item.get("drums", False))
+    fx = bool(item.get("fx", False))
+    if t == "loop" and drums:
+        return "loop+drums"
+    if t == "loop":
+        return "loop"
+    if t == "chord":
+        return "chord"
+    if fx:
+        return "fx"
+    return "single"
+
+
+def build_manifest_from_txt(
+    samples_dir: Path = REAL_SAMPLES_DIR,
+    splits_path: Path = SPLITS_PATH,
+    metadata_path: Path | None = None,
+    save: bool = True,
+) -> dict[str, Any]:
+    """Re-parse info about samples.txt, resolve every WAV against splits.json, and write manifest.json."""
+    if not splits_path.is_file():
+        raise FileNotFoundError(f"Missing splits file: {splits_path}")
+    splits_data = json.loads(splits_path.read_text(encoding="utf-8"))
+    presets_by_path: dict[str, dict[str, Any]] = splits_data["presets"]
+    all_recs = list(presets_by_path.values())
+
+    # Optional live metadata lookup for exact group_id continuity
+    meta_gid_by_norm: dict[str, int] = {}
+    if metadata_path is not None and metadata_path.is_file():
+        meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+        for idx, p in enumerate(meta.get("presets", [])):
+            norm = os.path.normcase(str(Path(str(p["preset_path"])).resolve()))
+            meta_gid_by_norm[norm] = int(p.get("group_id", idx))
+
+    by_exact: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_lower: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_clean: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in all_recs:
+        pn = str(rec.get("preset_name", ""))
+        by_exact[pn].append(rec)
+        by_lower[pn.strip().lower()].append(rec)
+        clean = pn.replace("`", "'").strip().lower()
+        by_clean[clean].append(rec)
+
+    entries = parse_info_about_samples(samples_dir / "info about samples.txt")
+    wav_pairs = _match_wavs_to_entries(samples_dir, entries)
+
+    items: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+
+    for wp, entry in wav_pairs:
+        raw_name = str(entry["preset_name"]).strip()
+        cand_name = _NAME_ALIASES.get(raw_name.lower(), raw_name)
+        matches = (
+            by_exact.get(cand_name)
+            or by_lower.get(cand_name.lower())
+            or by_clean.get(cand_name.replace("`", "'").lower())
+        )
+        if not matches:
+            # Fuzzy fallback: remove punctuation/spaces
+            slug = re.sub(r"[^a-z0-9]+", "", cand_name.lower())
+            matches = [r for r in all_recs if re.sub(r"[^a-z0-9]+", "", str(r.get("preset_name", "")).lower()) == slug]
+
+        if not matches:
+            unresolved.append({"file": wp.name, "preset_name": raw_name, "pack_hint": entry["pack_hint"]})
+            print(f"  [unresolved] {wp.name}: preset {raw_name!r} (pack={entry['pack_hint']!r})", file=sys.stderr)
+            continue
+
+        chosen = matches[0]
+        hint = str(entry.get("pack_hint") or "").strip()
+        if not hint and wp.name == "21.wav":
+            hint = "IBENJI PRIVATE PACK 6"
+        if hint and len(matches) > 1:
+            hint_norm = re.sub(r"\s+", " ", hint.replace("\\", "/").lower()).strip()
+            # Try full normalized hint, then leaf segment (handles S1/S2 folder moves)
+            hinted = [
+                m for m in matches
+                if hint_norm in re.sub(r"\s+", " ", str(m["preset_path"]).replace("\\", "/").lower())
+            ]
+            if not hinted:
+                leaf = hint_norm.split("/")[-1].strip()
+                hinted = [
+                    m for m in matches
+                    if leaf in re.sub(r"\s+", " ", str(m["preset_path"]).replace("\\", "/").lower())
+                ]
+            if hinted:
+                chosen = hinted[0]
+                if len(hinted) > 1:
+                    ambiguous.append({"file": wp.name, "preset_name": raw_name, "n_matches": len(hinted), "chosen": chosen["preset_path"]})
+            else:
+                ambiguous.append({"file": wp.name, "preset_name": raw_name, "n_matches": len(matches), "note": "pack_hint_miss", "chosen": chosen["preset_path"]})
+        elif len(matches) > 1:
+            ambiguous.append({"file": wp.name, "preset_name": raw_name, "n_matches": len(matches), "chosen": chosen["preset_path"]})
+
+        norm_chosen = os.path.normcase(str(Path(chosen["preset_path"]).resolve()))
+        gid = meta_gid_by_norm.get(norm_chosen, int(chosen.get("group_id", 0)))
+        s2_tags = chosen.get("s2_tags", [])
+        item = {
+            "file": wp.name,
+            "entry_id": entry["entry_id"],
+            "preset_path": chosen["preset_path"],
+            "preset_name": chosen["preset_name"],
+            "synth": chosen["synth"],
+            "split": chosen["split"],
+            "domain": chosen.get("domain", "core"),
+            "pack_id": chosen.get("pack_id", ""),
+            "group_id": gid,
+            "kind": entry["kind"],
+            "type": entry["type"],
+            "notes": entry["notes"],
+            "note_raw": entry["note_raw"],
+            "bpm": entry["bpm"],
+            "drums": bool(entry["drums"]),
+            "fx": bool(entry["fx"]),
+            "report_bucket": _report_bucket(entry),
+            "is_clip_tagged": "Clip" in s2_tags,
+            "s2_tags": s2_tags,
+        }
+        items.append(item)
+
+    payload = {
+        "source_txt": str(samples_dir / "info about samples.txt"),
+        "splits_file": str(splits_path),
+        "total_wavs": len(list(samples_dir.glob("*.wav"))),
+        "resolved_count": len(items),
+        "unresolved": unresolved,
+        "ambiguous": ambiguous,
+        "items": items,
+    }
+    if save:
+        manifest_path = samples_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(
+            f"Saved manifest ({len(items)}/{payload['total_wavs']} resolved, "
+            f"unresolved={len(unresolved)}, ambiguous={len(ambiguous)}) to {manifest_path}"
+        )
+    return payload
 
 
 def resolve_manifest(
@@ -137,17 +413,60 @@ def resolve_manifest(
     presets: list[dict[str, Any]],
     splits_by_path: dict[str, dict[str, Any]],
     specs: list[tuple[str, str, str, str]] | None = None,
+    use_manifest_json: bool = True,
 ) -> list[dict[str, Any]]:
-    """Resolve SAMPLE_SPECS against indexed metadata.json and splits.json."""
+    """Resolve real_samples against indexed gallery metadata.json + manifest.json + splits.json."""
+    by_norm_idx: dict[str, int] = {}
     by_name: dict[str, list[int]] = defaultdict(list)
     by_name_stripped: dict[str, list[int]] = defaultdict(list)
     for idx, p in enumerate(presets):
+        pp = str(p.get("preset_path", ""))
+        if pp:
+            by_norm_idx[os.path.normcase(str(Path(pp).resolve()))] = idx
         raw_n = str(p.get("preset_name", ""))
         by_name[raw_n].append(idx)
         by_name_stripped[raw_n.strip().lower()].append(idx)
 
+    manifest_path = samples_dir / "manifest.json"
+    if use_manifest_json and specs is None and manifest_path.is_file():
+        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        items: list[dict[str, Any]] = []
+        for it in mdata.get("items", []):
+            fpath = samples_dir / it["file"]
+            if not fpath.is_file():
+                continue
+            rp = str(Path(it["preset_path"]).resolve())
+            norm = os.path.normcase(rp)
+            pidx = by_norm_idx.get(norm)
+            if pidx is None:
+                cands = by_name.get(it["preset_name"]) or by_name_stripped.get(it["preset_name"].strip().lower())
+                pidx = cands[0] if cands else None
+            if pidx is None:
+                continue
+            p = presets[pidx]
+            sp_entry = splits_by_path.get(rp)
+            if sp_entry is None:
+                rp_low = rp.lower()
+                sp_entry = next((v for k, v in splits_by_path.items() if k.lower() == rp_low), {})
+            sp = sp_entry.get("split", it.get("split", p.get("split", "unknown")))
+            dom = sp_entry.get("domain", it.get("domain", p.get("domain", "core")))
+            items.append(
+                {
+                    **it,
+                    "preset_path": p["preset_path"],
+                    "preset_name": p["preset_name"],
+                    "synth": p.get("synth", it.get("synth", "serum1")),
+                    "split": sp,
+                    "domain": dom,
+                    "group_id": int(p.get("group_id", pidx)),
+                    "report_bucket": it.get("report_bucket", _report_bucket(it)),
+                }
+            )
+        if items:
+            return items
+
     active_specs = SAMPLE_SPECS if specs is None else specs
-    items: list[dict[str, Any]] = []
+    items = []
     for fname, preset_name, kind, note_desc in active_specs:
         fpath = samples_dir / fname
         if not fpath.is_file():
@@ -160,16 +479,14 @@ def resolve_manifest(
         if not matches:
             raise KeyError(f"Preset not found in gallery: {preset_name!r} (for {fname})")
         pidx = matches[0]
-        hint = PATH_HINTS.get(fname)
-        if hint and len(matches) > 1:
-            hinted = [m for m in matches if hint.lower() in str(presets[m].get("preset_path", "")).lower()]
+        if fname == "21.wav" and len(matches) > 1:
+            hinted = [m for m in matches if "ibenji private pack 6" in str(presets[m].get("preset_path", "")).lower()]
             if hinted:
                 pidx = hinted[0]
         p = presets[pidx]
         rp = str(Path(p["preset_path"]).resolve())
         sp_entry = splits_by_path.get(rp)
         if sp_entry is None:
-            # Case-insensitive fallback on Windows paths
             rp_low = rp.lower()
             sp_entry = next((v for k, v in splits_by_path.items() if k.lower() == rp_low), {})
         sp = sp_entry.get("split", p.get("split", "unknown"))
@@ -184,7 +501,9 @@ def resolve_manifest(
                 "domain": dom,
                 "group_id": int(p.get("group_id", pidx)),
                 "kind": kind,
+                "type": "single",
                 "notes": note_desc,
+                "report_bucket": "single",
             }
         )
     return items
@@ -233,6 +552,44 @@ def _summary(ranks: list[int]) -> str:
     )
 
 
+def _print_full_summary(rows_out: list[dict[str, Any]], rank_key: str, header: str) -> dict[str, Any]:
+    all_r = [int(r[rank_key]) for r in rows_out]
+    in_r = [int(r[rank_key]) for r in rows_out if r["split"] == "train"]
+    ho_r = [int(r[rank_key]) for r in rows_out if r["split"] in ("val", "test")]
+    print(f"\n{header}:")
+    print(f"  Overall         : {_summary(all_r)}")
+    print(f"  In-dist (train) : {_summary(in_r)}")
+    print(f"  Held-out (v+t)  : {_summary(ho_r)}")
+    for dom in ("core", "complex_v2", "new_v3"):
+        dr = [int(r[rank_key]) for r in rows_out if r.get("domain") == dom]
+        if dr:
+            print(f"  Domain {dom:10s}: {_summary(dr)}")
+    buckets: dict[str, list[int]] = defaultdict(list)
+    for r in rows_out:
+        buckets[str(r.get("report_bucket", "single"))].append(int(r[rank_key]))
+    for b in ("single", "chord", "loop", "loop+drums", "fx"):
+        if buckets[b]:
+            print(f"  Type {b:12s}: {_summary(buckets[b])}")
+    r_arr = np.asarray(all_r, dtype=np.int64) if all_r else np.zeros(0, dtype=np.int64)
+    return {
+        "n": len(all_r),
+        "top1": float(np.mean(r_arr == 1)) if r_arr.size else 0.0,
+        "top5": float(np.mean(r_arr <= 5)) if r_arr.size else 0.0,
+        "top7": float(np.mean(r_arr <= 7)) if r_arr.size else 0.0,
+        "median_rank": int(np.median(r_arr)) if r_arr.size else 0,
+        "train_n": len(in_r),
+        "held_out_n": len(ho_r),
+    }
+
+
+def _select_specs(args: argparse.Namespace) -> list[tuple[str, str, str, str]] | None:
+    if args.suite == "all":
+        return None
+    if args.suite == "22":
+        return SAMPLE_SPECS
+    return SAMPLE_SPECS_45
+
+
 def _run_baseline(args: argparse.Namespace) -> int:
     from config import load_config
     from src.search import PresetSearchEngine
@@ -245,13 +602,8 @@ def _run_baseline(args: argparse.Namespace) -> int:
 
     presets = engine._presets
     splits_by_path = _load_splits_by_path(args.samples_dir)
-    specs = SAMPLE_SPECS_45 if int(args.suite) == 45 else SAMPLE_SPECS
+    specs = _select_specs(args)
     items = resolve_manifest(args.samples_dir, presets, splits_by_path, specs=specs)
-
-    if args.save_manifest and int(args.suite) == 22 and not args.truncate_sec:
-        manifest_path = args.samples_dir / "manifest.json"
-        manifest_path.write_text(json.dumps({"items": items}, indent=2), encoding="utf-8")
-        print(f"Saved manifest ({len(items)} samples) to {manifest_path}")
 
     valid = np.asarray([i for i, p in enumerate(presets) if not _is_arp_preset(p)], dtype=np.int64)
     pool_gids = (
@@ -283,11 +635,9 @@ def _run_baseline(args: argparse.Namespace) -> int:
             try:
                 sf.write(str(tmp_path), y_short, F.FEATURE_SR)
                 scores = engine.score_all(tmp_path)
-                scores_target_path = tmp_path
                 scores_pool = scores[valid]
-                cq_path = tmp_path
                 if args.cache_clap:
-                    cq = engine.embedder.embed_file(cq_path, apply_dereverb=False).astype(np.float32)
+                    cq = engine.embedder.embed_file(tmp_path, apply_dereverb=False).astype(np.float32)
             finally:
                 tmp_path.unlink(missing_ok=True)
         else:
@@ -333,40 +683,23 @@ def _run_baseline(args: argparse.Namespace) -> int:
         )
         print(f"\nSaved CLAP cache ({len(clap_files)} embeddings) to {cache_path}")
 
-    all_ranks = [r["rank"] for r in results_rows]
-    in_ranks = [r["rank"] for r in results_rows if r["split"] == "train"]
-    ho_ranks = [r["rank"] for r in results_rows if r["split"] in ("val", "test")]
-    orig22 = {f for f, *_ in SAMPLE_SPECS}
-    orig_ranks = [r["rank"] for r in results_rows if r["file"] in orig22]
-    new_ranks = [r["rank"] for r in results_rows if r["file"] not in orig22]
-    print(f"\nSummary (live v{F.FEATURE_VERSION}, suite={args.suite}{trunc_tag}):")
-    print(f"  Overall         : {_summary(all_ranks)}")
-    print(f"  In-dist (train) : {_summary(in_ranks)}")
-    print(f"  Held-out (v+t)  : {_summary(ho_ranks)}")
-    if new_ranks:
-        print(f"  Orig 22         : {_summary(orig_ranks)}")
-        print(f"  New 23          : {_summary(new_ranks)}")
+    summary_stats = _print_full_summary(results_rows, "rank", f"Summary (live v{F.FEATURE_VERSION}, suite={args.suite}{trunc_tag})")
 
     if args.json:
-        r_arr = np.asarray(all_ranks, dtype=np.int64)
         payload = {
-            "n": len(results_rows),
-            "top1": float(np.mean(r_arr == 1)),
-            "top5": float(np.mean(r_arr <= 5)),
-            "top7": float(np.mean(r_arr <= 7)),
-            "median_rank": int(np.median(r_arr)),
-            "in_dist": in_ranks,
-            "held_out": ho_ranks,
+            **summary_stats,
+            "pool_size": int(valid.size),
+            "in_dist": [r["rank"] for r in results_rows if r["split"] == "train"],
+            "held_out": [r["rank"] for r in results_rows if r["split"] in ("val", "test")],
             "samples": results_rows,
         }
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        args.json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return 0
 
 
 def _run_ckpt(args: argparse.Namespace) -> int:
     import statistics
-    import time
     import torch
 
     from src.preprocess import clean_query_for_matching, weighted_segment_aggregate
@@ -383,7 +716,7 @@ def _run_ckpt(args: argparse.Namespace) -> int:
     a2p_fp = np.asarray(raw_meta["anchor_to_preset"], dtype=np.int64)
     splits_by_path = _load_splits_by_path(args.samples_dir)
 
-    items = resolve_manifest(args.samples_dir, presets, splits_by_path)
+    items = resolve_manifest(args.samples_dir, presets, splits_by_path, specs=_select_specs(args))
     valid = np.asarray([i for i, p in enumerate(presets) if not _is_arp_preset(p)], dtype=np.int64)
     pool_gids = np.asarray([int(presets[i].get("group_id", i)) for i in valid.tolist()], dtype=np.int64)
 
@@ -450,8 +783,6 @@ def _run_ckpt(args: argparse.Namespace) -> int:
     print(f"{'File':20s} | {'Target':34s} | {'Split':5s} | {'Base':>4s} | {'Mod':>4s} | {'Blend':>5s} | Blend Top-1")
     print("-" * 115)
 
-    r_base_list, r_mod_list, r_blend_list = [], [], []
-    in_b, ho_b, in_m, ho_m, in_bl, ho_bl = [], [], [], [], [], []
     rows_out: list[dict[str, Any]] = []
     prep_ms: list[float] = []
 
@@ -475,7 +806,6 @@ def _run_ckpt(args: argparse.Namespace) -> int:
             wav_t = torch.from_numpy(np.stack(seg_clips)).to(device)
             seg_embs = encoder(frontend(wav_t)).cpu().numpy()
 
-        # Confidence-weighted average across preprocessed segments
         m_per_seg = []
         for q_emb in seg_embs:
             m_anc = gal_vecs @ q_emb
@@ -511,14 +841,6 @@ def _run_ckpt(args: argparse.Namespace) -> int:
         rbl, best_loc, _ = _group_rank(blend_sc[valid], pool_gids, it["group_id"])
         pred_name = presets[int(valid[best_loc])]["preset_name"]
 
-        r_base_list.append(rb)
-        r_mod_list.append(rm)
-        r_blend_list.append(rbl)
-        if it["split"] == "train":
-            in_b.append(rb); in_m.append(rm); in_bl.append(rbl)
-        else:
-            ho_b.append(rb); ho_m.append(rm); ho_bl.append(rbl)
-
         rows_out.append({**it, "rank_base": rb, "rank_model": rm, "rank_blend": rbl, "blend_top1": pred_name})
         print(
             f"{it['file']:20s} | {it['preset_name'][:34]:34s} | {it['split']:5s} | "
@@ -526,26 +848,25 @@ def _run_ckpt(args: argparse.Namespace) -> int:
         )
 
     med_prep = statistics.median(prep_ms) if prep_ms else 0.0
-    print(f"\nSummary (prep median={med_prep:.1f}ms):" if args.use_preprocess else "\nSummary:")
-    print(f"  Baseline  Overall : {_summary(r_base_list)}   | In-dist: {_summary(in_b)} | Held-out: {_summary(ho_b)}")
-    print(f"  Model     Overall : {_summary(r_mod_list)}   | In-dist: {_summary(in_m)} | Held-out: {_summary(ho_m)}")
-    print(f"  Blended   Overall : {_summary(r_blend_list)}   | In-dist: {_summary(in_bl)} | Held-out: {_summary(ho_bl)}")
+    _print_full_summary(rows_out, "rank_base", f"Baseline (prep median={med_prep:.1f}ms)" if args.use_preprocess else "Baseline")
+    _print_full_summary(rows_out, "rank_model", "Model-only")
+    _print_full_summary(rows_out, "rank_blend", "Blended")
 
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps({"ckpt": str(args.ckpt), "samples": rows_out}, indent=2), encoding="utf-8")
+        args.json.write_text(json.dumps({"ckpt": str(args.ckpt), "samples": rows_out}, indent=2, ensure_ascii=False), encoding="utf-8")
     return 0
 
 
 def _run_onnx(args: argparse.Namespace) -> int:
-    """Evaluate an ONNX timbre encoder (model-only) over all real presets in dataset_v2."""
+    """Evaluate an ONNX timbre encoder (model-only) over all real presets in dataset_dir."""
     from src.preprocess import clean_query_for_matching, weighted_segment_aggregate
     from src.timbre import TIMBRE_SR, TimbreEmbedder
     from train.eval_complex import _aggregate_anchor_scores, _build_slots, _select_anchor_indices
 
     splits_by_path = _load_splits_by_path(args.samples_dir)
     if not splits_by_path:
-        raise RuntimeError(f"Missing {SPLITS_PATH}; needed for --onnx dataset_v2 evaluation.")
+        raise RuntimeError(f"Missing {SPLITS_PATH}; needed for --onnx dataset evaluation.")
 
     dataset_dir = Path(args.dataset_dir)
     by_preset_id: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
@@ -591,8 +912,7 @@ def _run_onnx(args: argparse.Namespace) -> int:
             a2p_list.append(p_idx)
     all_clips.clear()
 
-    specs = SAMPLE_SPECS_45 if int(args.suite) == 45 else SAMPLE_SPECS
-    items = resolve_manifest(args.samples_dir, presets, splits_by_path, specs=specs)
+    items = resolve_manifest(args.samples_dir, presets, splits_by_path, specs=_select_specs(args))
     valid = np.asarray([i for i, p in enumerate(presets) if not _is_arp_preset(p)], dtype=np.int64)
     pool_gids = np.asarray([int(presets[i].get("group_id", i)) for i in valid.tolist()], dtype=np.int64)
 
@@ -618,8 +938,8 @@ def _run_onnx(args: argparse.Namespace) -> int:
             f"\nEvaluating {len(items)} real samples (suite={args.suite}{trunc_tag}, model-only ONNX {args.onnx.name}) "
             f"against {valid.size} non-arp presets:"
         )
-        print(f"{'File':20s} | {'Target':34s} | {'Dom':7s} | {'Split':5s} | {'Rank':>5s} | {'Score':>6s} | Top-1 Prediction")
-        print("-" * 120)
+        print(f"{'File':20s} | {'Target':34s} | {'Dom':10s} | {'Split':5s} | {'Rank':>5s} | {'Score':>6s} | Top-1 Prediction")
+        print("-" * 124)
 
         rows_out: list[dict[str, Any]] = []
         for it in items:
@@ -648,48 +968,29 @@ def _run_onnx(args: argparse.Namespace) -> int:
             pred_name = presets[int(valid[best_loc])]["preset_name"]
             rows_out.append({**it, "rank": rk, "own_score": float(own_sc), "top1_pred": pred_name})
             print(
-                f"{it['file']:20s} | {it['preset_name'][:34]:34s} | {it['domain'][:7]:7s} | "
+                f"{it['file']:20s} | {it['preset_name'][:34]:34s} | {str(it['domain'])[:10]:10s} | "
                 f"{it['split']:5s} | {rk:5d} | {own_sc:>6s} | {pred_name}"
             )
 
-        orig22 = {f for f, *_ in SAMPLE_SPECS}
-        all_r = [r["rank"] for r in rows_out]
-        in_r = [r["rank"] for r in rows_out if r["split"] == "train"]
-        ho_r = [r["rank"] for r in rows_out if r["split"] in ("val", "test")]
-        core_r = [r["rank"] for r in rows_out if r["domain"] == "core"]
-        cpx_r = [r["rank"] for r in rows_out if r["domain"] == "complex_new"]
-        orig_r = [r["rank"] for r in rows_out if r["file"] in orig22]
-        new_r = [r["rank"] for r in rows_out if r["file"] not in orig22]
-
-        print(f"\nSummary (ONNX {args.onnx.name}, suite={args.suite}{trunc_tag}, preprocess={args.use_preprocess}):")
-        print(f"  Overall         : {_summary(all_r)}")
-        print(f"  In-dist (train) : {_summary(in_r)}")
-        print(f"  Held-out (v+t)  : {_summary(ho_r)}")
-        print(f"  Core domain     : {_summary(core_r)}")
-        print(f"  Complex domain  : {_summary(cpx_r)}")
-        if new_r:
-            print(f"  Orig 22         : {_summary(orig_r)}")
-            print(f"  New 23          : {_summary(new_r)}")
-
-        r_arr = np.asarray(all_r, dtype=np.int64)
+        summary_stats = _print_full_summary(
+            rows_out,
+            "rank",
+            f"Summary (ONNX {args.onnx.name}, suite={args.suite}{trunc_tag}, preprocess={args.use_preprocess})",
+        )
         all_payloads[run_key] = {
             "onnx": str(args.onnx),
-            "suite": int(args.suite),
+            "suite": str(args.suite),
             "truncate_sec": trunc_sec,
             "use_preprocess": bool(args.use_preprocess),
             "pool_size": int(valid.size),
-            "n": len(rows_out),
-            "top1": float(np.mean(r_arr == 1)),
-            "top5": float(np.mean(r_arr <= 5)),
-            "top7": float(np.mean(r_arr <= 7)),
-            "median_rank": int(np.median(r_arr)),
+            **summary_stats,
             "samples": rows_out,
         }
 
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         out_obj = all_payloads[next(iter(all_payloads))] if len(all_payloads) == 1 else all_payloads
-        args.json.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
+        args.json.write_text(json.dumps(out_obj, indent=2, ensure_ascii=False), encoding="utf-8")
     return 0
 
 
@@ -700,12 +1001,14 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--samples-dir", type=Path, default=REAL_SAMPLES_DIR)
+    ap.add_argument("--splits", type=Path, default=SPLITS_PATH)
+    ap.add_argument("--parse-manifest", action="store_true", help="Re-parse info about samples.txt and write manifest.json.")
     ap.add_argument("--save-manifest", action="store_true")
     ap.add_argument("--cache-clap", action="store_true", help="Save clap_cache.npz for fast .venv-train blending.")
     ap.add_argument("--ckpt", type=Path, default=None, help="Evaluate a trained TimbreEncoder checkpoint.")
     ap.add_argument("--onnx", type=Path, default=None, help="Evaluate an exported ONNX encoder against dataset_dir.")
     ap.add_argument("--dataset-dir", type=Path, default=PROJECT_ROOT / "data" / "train" / "dataset")
-    ap.add_argument("--suite", type=int, choices=[22, 45], default=22)
+    ap.add_argument("--suite", choices=("all", "22", "45"), default="all")
     ap.add_argument("--truncate-sec", type=float, default=None, help="Trim query to first N seconds after onset.")
     ap.add_argument("--also-short", type=float, default=None, help="Also evaluate truncated to N seconds in the same ONNX gallery pass.")
     ap.add_argument("--anchors", type=int, default=10)
@@ -714,6 +1017,12 @@ def main() -> int:
     ap.add_argument("--use-preprocess", action="store_true")
     ap.add_argument("--json", type=Path, default=None)
     args = ap.parse_args()
+
+    if args.parse_manifest or args.save_manifest:
+        idx_meta = _resolve_index_dir() / "metadata.json"
+        build_manifest_from_txt(args.samples_dir, args.splits, metadata_path=idx_meta, save=True)
+        if args.parse_manifest and args.ckpt is None and args.onnx is None and not args.cache_clap and args.json is None:
+            return 0
 
     if args.onnx is not None:
         return _run_onnx(args)
