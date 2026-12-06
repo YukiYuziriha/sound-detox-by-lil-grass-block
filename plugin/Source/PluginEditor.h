@@ -135,7 +135,10 @@ private:
     void onSelectionChanged(bool isFinal);
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
-    void updateBackendHealthAsync(bool autoStartIfDown);
+    void updateBackendHealthAsync();
+    void applyBackendStatus(const BackendStatus& st);
+    void restartBackendAsync();
+    void layoutHeader();
     void loadSampleFile(const juce::File& file, bool autoSearch);
     void clearLoadedSample();
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
@@ -168,21 +171,38 @@ private:
     // One health check / status poll in flight at a time (the timer would otherwise pile them up)
     std::shared_ptr<std::atomic<bool>> healthBusy { std::make_shared<std::atomic<bool>>(false) };
     std::shared_ptr<std::atomic<bool>> pollBusy { std::make_shared<std::atomic<bool>>(false) };
+    std::shared_ptr<std::atomic<bool>> restartBusy { std::make_shared<std::atomic<bool>>(false) };
     sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
     sf::ThemeToggle themeToggle;
+    juce::TooltipWindow tooltipWindow { this, 500 };
 
     bool isDragOver { false };
     bool isIndexing { false };
     bool isDraggingOut { false };
     bool configLoaded { false };
     bool indexStatusLoaded { false };
+    bool backendOnline { false };
+    bool backendFailed { false };  // Error state: shows "Error (reason) ->" and the Restart button
     int tickCounter { 0 };
     juce::AudioFormatManager queryFormatManager;
 
     // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
     std::unique_ptr<AboutOverlay> aboutOverlay;
+    struct ClickListener : juce::MouseListener
+    {
+        std::function<void()> onClick;
+        void mouseUp(const juce::MouseEvent& e) override
+        {
+            if (onClick && e.mouseWasClicked())
+                onClick();
+        }
+    };
+
     juce::Label statusLabel;
+    ClickListener statusClickListener;      // Error state: click the message to reveal server.log
+    juce::Rectangle<int> statusArrowArea;   // between the error text and the Restart button
+    juce::TextButton restartBackendBtn { "Restart" };
     juce::TextButton searchTabBtn { "Search" };
     juce::TextButton settingsTabBtn { "Libraries & Indexer" };
 

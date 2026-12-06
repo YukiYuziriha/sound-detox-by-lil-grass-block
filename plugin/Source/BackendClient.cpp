@@ -2,20 +2,169 @@
 
 #include <mutex>
 
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
+#else
+ #include <cerrno>
+ #include <signal.h>
+ #if JUCE_MAC
+  #include <libproc.h>
+ #endif
+#endif
+
 namespace
 {
-// The backend server is one per machine, so the process handle and the lock that guards
-// spawning it are shared by every plugin instance and every background thread.
-std::mutex& serverSpawnMutex()
+constexpr int kMaxAutoStarts = 3;                // automatic launches before we ask the user
+constexpr int kAutoStartBackoffMs[] = { 0, 3000, 10000 };
+constexpr double kStartupTimeoutSec = 300.0;     // a cold first start on macOS can take minutes
+constexpr juce::int64 kNotRespondingMs = 30000;  // process up but /health silent this long
+
+// The backend server is one per machine, so its process handle and the supervision state are
+// shared by every plugin instance and every background thread in this DAW process.
+struct Supervisor
 {
-    static std::mutex m;
-    return m;
+    std::mutex mutex;  // guards everything below
+    std::unique_ptr<juce::ChildProcess> proc;
+    int autoStarts { 0 };
+    juce::int64 lastSpawnMs { 0 };
+    juce::String spawnError;        // short cause when we could not even launch the process
+    juce::String spawnErrorDetail;
+    bool spawnErrorFatal { false };  // retrying cannot help (not installed): skip auto-restarts
+    juce::int64 notRespondingSinceMs { 0 };
+};
+
+Supervisor& supervisor()
+{
+    static Supervisor s;
+    return s;
 }
 
-std::unique_ptr<juce::ChildProcess>& serverProcess()
+juce::int64 nowMs() { return juce::Time::currentTimeMillis(); }
+
+// Written by server.py while it starts (see _write_startup_status) and by us right before launch.
+struct StartupInfo
 {
-    static std::unique_ptr<juce::ChildProcess> p;
-    return p;
+    bool exists { false };
+    int pid { 0 };
+    juce::String stage;
+    juce::String error;
+    double startedSec { 0.0 };
+    double updatedSec { 0.0 };
+};
+
+juce::File startupFile() { return BackendClient::getAppDataDir().getChildFile("startup.json"); }
+
+StartupInfo readStartupInfo()
+{
+    StartupInfo info;
+    auto f = startupFile();
+    if (!f.existsAsFile())
+        return info;
+    auto parsed = juce::JSON::parse(f.loadFileAsString());
+    if (auto* obj = parsed.getDynamicObject())
+    {
+        info.exists = true;
+        info.pid = static_cast<int>(obj->getProperty("pid"));
+        info.stage = obj->getProperty("stage").toString();
+        info.error = obj->getProperty("error").toString();
+        info.startedSec = static_cast<double>(obj->getProperty("started"));
+        info.updatedSec = static_cast<double>(obj->getProperty("updated"));
+    }
+    return info;
+}
+
+void writeLaunchMarker()
+{
+    // Lets other DAW processes see a launch in progress before Python has written anything.
+    const double now = static_cast<double>(nowMs()) / 1000.0;
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("pid", 0);
+    obj->setProperty("stage", "launching");
+    obj->setProperty("error", "");
+    obj->setProperty("started", now);
+    obj->setProperty("updated", now);
+    auto f = startupFile();
+    f.getParentDirectory().createDirectory();
+    f.replaceWithText(juce::JSON::toString(juce::var(obj), true));
+}
+
+juce::String stageLabel(const juce::String& stage)
+{
+    if (stage == "launching") return "launching Python";
+    if (stage == "importing") return "loading libraries";
+    if (stage == "loading")   return "loading index";
+    if (stage == "binding")   return "opening port";
+    if (stage == "ready")     return "connecting";
+    return stage.isNotEmpty() ? stage : "launching Python";
+}
+
+// True only for a live process that looks like our Python backend, so a recycled PID that
+// now belongs to some other program is never reported alive (and never killed).
+bool isBackendPidAlive(int pid, bool requirePythonImage = false)
+{
+    if (pid <= 0)
+        return false;
+#if JUCE_WINDOWS
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (h == nullptr)
+        return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    if (alive)
+    {
+        wchar_t buf[1024] = {};
+        DWORD len = static_cast<DWORD>(std::size(buf));
+        if (QueryFullProcessImageNameW(h, 0, buf, &len))
+            alive = juce::String(buf).toLowerCase().contains("python");
+        else
+            alive = !requirePythonImage;
+    }
+    CloseHandle(h);
+    return alive;
+#else
+    if (::kill(static_cast<pid_t>(pid), 0) != 0)
+        return false;  // gone, or not ours (EPERM)
+   #if JUCE_MAC
+    char path[PROC_PIDPATHINFO_MAXSIZE] = {};
+    if (proc_pidpath(pid, path, sizeof(path)) <= 0)
+        return !requirePythonImage;  // exists but unreadable (sandboxed host, e.g. AU in Logic)
+    return juce::String(path).toLowerCase().contains("python");
+   #else
+    return !requirePythonImage;
+   #endif
+#endif
+}
+
+void killBackendPid(int pid)
+{
+    // Only ever kill a process we can positively identify as Python.
+    if (!isBackendPidAlive(pid, true))
+        return;
+#if JUCE_WINDOWS
+    if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)))
+    {
+        TerminateProcess(h, 1);
+        WaitForSingleObject(h, 3000);
+        CloseHandle(h);
+    }
+#else
+    ::kill(static_cast<pid_t>(pid), SIGTERM);
+    for (int i = 0; i < 20 && isBackendPidAlive(pid); ++i)
+        juce::Thread::sleep(100);
+    if (isBackendPidAlive(pid))
+        ::kill(static_cast<pid_t>(pid), SIGKILL);
+#endif
+}
+
+juce::String formatLogHint()
+{
+    return "Log: " + BackendClient::getLogFile().getFullPathName() + "\nClick the message to show the log file.";
 }
 
 juce::String detailFrom(const juce::var& resp, const juce::String& fallback)
@@ -34,14 +183,24 @@ juce::String detailFrom(const juce::var& resp, const juce::String& fallback)
 
 BackendClient::BackendClient() = default;
 
-BackendDiscovery BackendClient::loadDiscovery() const
+juce::File BackendClient::getAppDataDir()
 {
-    BackendDiscovery info;
     auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
 #if JUCE_MAC
     appData = appData.getChildFile("Application Support");
 #endif
-    auto discoveryFile = appData.getChildFile("SerumFinder").getChildFile("backend.json");
+    return appData.getChildFile("SerumFinder");
+}
+
+juce::File BackendClient::getLogFile()
+{
+    return getAppDataDir().getChildFile("server.log");
+}
+
+BackendDiscovery BackendClient::loadDiscovery() const
+{
+    BackendDiscovery info;
+    auto discoveryFile = getAppDataDir().getChildFile("backend.json");
 
     if (discoveryFile.existsAsFile())
     {
@@ -109,62 +268,239 @@ bool BackendClient::checkHealth(juce::var& outJson) const
     return httpGetJson("/health", outJson, 1500);
 }
 
-bool BackendClient::ensureBackendStarted()
+BackendStatus BackendClient::pollStatus()
 {
-    juce::var health;
-    if (checkHealth(health))
-        return true;
+    BackendStatus st;
+    auto& sv = supervisor();
+    if (checkHealth(st.health))
+    {
+        std::lock_guard<std::mutex> lock(sv.mutex);
+        sv.autoStarts = 0;
+        sv.spawnError.clear();
+        sv.spawnErrorFatal = false;
+        sv.notRespondingSinceMs = 0;
+        st.state = BackendStatus::State::Online;
+        return st;
+    }
+    std::lock_guard<std::mutex> lock(sv.mutex);
+    return evaluateOfflineLocked(true);
+}
 
-    // Serialise both within this process and across bridged/separate DAW processes
-    std::lock_guard<std::mutex> lock(serverSpawnMutex());
+BackendStatus BackendClient::evaluateOfflineLocked(bool allowAutoStart)
+{
+    using State = BackendStatus::State;
+    auto& sv = supervisor();
+    BackendStatus st;
+    const auto now = nowMs();
+    const double nowSec = static_cast<double>(now) / 1000.0;
+    const auto info = readStartupInfo();
+    const bool ourAlive = sv.proc != nullptr && sv.proc->isRunning();
+    const bool pidAlive = isBackendPidAlive(info.pid);
+    // A fresh launch marker means some plugin is launching Python right now, unless the marker
+    // is our own and our process is already dead (Python failed before writing anything).
+    const bool ourMarker = sv.lastSpawnMs > 0
+                           && std::abs(info.updatedSec * 1000.0 - static_cast<double>(sv.lastSpawnMs)) < 5000.0;
+    const bool launchInProgress = info.stage == "launching" && nowSec - info.updatedSec < 60.0
+                                  && (ourAlive || !ourMarker);
+
+    if ((ourAlive || pidAlive || launchInProgress) && info.stage != "error")
+    {
+        // A backend process exists: wait for it, never start a second one.
+        if (info.stage == "ready" && pidAlive)
+        {
+            // Loaded and listening, but /health timed out: busy (e.g. heavy indexing) or hung.
+            if (sv.notRespondingSinceMs == 0)
+                sv.notRespondingSinceMs = now;
+            if (now - sv.notRespondingSinceMs > kNotRespondingMs)
+            {
+                st.state = State::Error;
+                st.reason = "not responding";
+                st.detail = "The backend process is running but has not answered for over 30 s.\n"
+                            "Press Restart to kill it and start a fresh one.\n" + formatLogHint();
+                return st;
+            }
+        }
+        else
+        {
+            sv.notRespondingSinceMs = 0;
+        }
+
+        double startedSec = info.startedSec > 0.0 ? info.startedSec : nowSec;
+        if (ourAlive && sv.lastSpawnMs > 0)
+            startedSec = static_cast<double>(sv.lastSpawnMs) / 1000.0;
+        st.elapsedSec = juce::jmax(0, static_cast<int>(nowSec - startedSec));
+
+        if (info.stage != "ready" && st.elapsedSec > kStartupTimeoutSec)
+        {
+            st.state = State::Error;
+            st.reason = "startup timed out";
+            st.detail = "The backend has been starting for over " + juce::String(static_cast<int>(kStartupTimeoutSec / 60))
+                        + " minutes (stuck while " + stageLabel(info.stage) + ").\n"
+                        + "Press Restart to try again.\n" + formatLogHint();
+            return st;
+        }
+        st.state = State::Starting;
+        st.reason = stageLabel(info.stage);
+        st.detail = "The backend is starting (" + st.reason + "). The first start after installing can take a few minutes.";
+        return st;
+    }
+
+    // Nothing is running. Work out why, for the message.
+    sv.notRespondingSinceMs = 0;
+    juce::String reason, detail;
+    if (sv.spawnError.isNotEmpty())
+    {
+        reason = sv.spawnError;
+        detail = sv.spawnErrorDetail;
+    }
+    else if (info.stage == "error" && info.error.isNotEmpty())
+    {
+        reason = info.error;
+        detail = "The backend stopped during startup: " + info.error + "\n" + formatLogHint();
+    }
+    else if (sv.proc != nullptr)
+    {
+        const auto code = sv.proc->getExitCode();
+        const bool duringStartup = info.stage.isNotEmpty() && info.stage != "ready";
+        reason = duringStartup ? "crashed while " + stageLabel(info.stage)
+                               : "backend exited (code " + juce::String(static_cast<int>(code)) + ")";
+        detail = "The backend process exited with code " + juce::String(static_cast<int>(code)) + ".\n" + formatLogHint();
+    }
+    else
+    {
+        reason = "backend not running";
+        detail = "The backend is not running.\n" + formatLogHint();
+    }
+
+    if (allowAutoStart && !sv.spawnErrorFatal && sv.autoStarts < kMaxAutoStarts)
+    {
+        if (now - sv.lastSpawnMs >= kAutoStartBackoffMs[sv.autoStarts])
+        {
+            ++sv.autoStarts;
+            if (launchServerLocked())
+            {
+                st.state = State::Starting;
+                st.reason = stageLabel("launching");
+                st.detail = "Starting the backend.";
+                return st;
+            }
+            if (!sv.spawnErrorFatal && sv.autoStarts < kMaxAutoStarts)
+            {
+                st.state = State::Starting;
+                st.retrying = true;
+                st.reason = sv.spawnError;
+                st.detail = sv.spawnErrorDetail;
+                return st;
+            }
+            st.state = State::Error;
+            st.reason = sv.spawnError;
+            st.detail = sv.spawnErrorDetail;
+            return st;
+        }
+        // Waiting out the back-off before the next automatic attempt
+        st.state = State::Starting;
+        st.retrying = true;
+        st.reason = reason;
+        st.detail = "Last attempt failed (" + reason + "). Retrying automatically.\n" + detail;
+        return st;
+    }
+
+    st.state = State::Error;
+    st.reason = reason;
+    st.detail = detail;
+    return st;
+}
+
+bool BackendClient::launchServerLocked()
+{
+    auto& sv = supervisor();
+    sv.spawnError.clear();
+    sv.spawnErrorDetail.clear();
+    sv.spawnErrorFatal = false;
+
+    auto fail = [&sv](const juce::String& reason, const juce::String& detail, bool fatal) {
+        sv.spawnError = reason;
+        sv.spawnErrorDetail = detail;
+        sv.spawnErrorFatal = fatal;
+        return false;
+    };
+
+    const auto discoveryFile = getAppDataDir().getChildFile("backend.json");
+    if (!discoveryFile.existsAsFile())
+        return fail("backend not installed",
+                    "Missing " + discoveryFile.getFullPathName() + ".\nRun the Serum Finder installer again.", true);
+
+    auto disc = loadDiscovery();
+    const juce::String exe = disc.pythonwExe.isNotEmpty() ? disc.pythonwExe : disc.pythonExe;
+    if (exe.isEmpty() || !juce::File(exe).existsAsFile())
+        return fail("Python not found",
+                    "Python was not found at \"" + exe + "\".\nRun the Serum Finder installer again.", true);
+    if (disc.serverScript.isEmpty() || !juce::File(disc.serverScript).existsAsFile())
+        return fail("server.py not found",
+                    "The backend script was not found at \"" + disc.serverScript + "\".\nRun the Serum Finder installer again.", true);
+
+    // Serialise launches across bridged/separate DAW processes too.
     juce::InterProcessLock ipcLock("SerumFinderServerSpawn");
     struct ScopedIpcUnlock
     {
         juce::InterProcessLock& l;
         bool locked;
         ~ScopedIpcUnlock() { if (locked) l.exit(); }
-    } ipcGuard { ipcLock, ipcLock.enter(45000) };
+    } ipcGuard { ipcLock, ipcLock.enter(5000) };
 
-    if (checkHealth(health))
-        return true;  // started by another caller or process while we waited for the lock
+    // Another DAW process may have launched one while we waited for the lock.
+    juce::var health;
+    const auto info = readStartupInfo();
+    if (checkHealth(health) || (isBackendPidAlive(info.pid) && info.stage != "error"))
+        return true;
 
-    auto& proc = serverProcess();
-    if (proc == nullptr || !proc->isRunning())
+    startupFile().deleteFile();  // never show a previous run's error for this launch
+    writeLaunchMarker();
+    sv.lastSpawnMs = nowMs();
+
+    juce::StringArray args { exe, "-X", "utf8", disc.serverScript, "--log-to-file" };
+    sv.proc = std::make_unique<juce::ChildProcess>();
+    if (!sv.proc->start(args, 0))
     {
-        auto disc = loadDiscovery();
-        juce::String exe = disc.pythonwExe.isNotEmpty() ? disc.pythonwExe : disc.pythonExe;
-        if (exe.isEmpty() || disc.serverScript.isEmpty())
-            return false;
-
-        if (!juce::File(exe).existsAsFile() || !juce::File(disc.serverScript).existsAsFile())
-            return false;
-
-        proc = std::make_unique<juce::ChildProcess>();
-        juce::StringArray args;
-        args.add(exe);
-        args.add("-X");
-        args.add("utf8");
-        args.add(disc.serverScript);
-
-        if (!proc->start(args, 0))
-        {
-            proc.reset();
-            return false;
-        }
+        sv.proc.reset();
+        startupFile().deleteFile();
+        return fail("could not launch Python",
+                    "Starting \"" + exe + "\" failed.\nCheck that your antivirus / Gatekeeper is not blocking it.", false);
     }
+    return true;
+}
 
-    // A cold start (importing PyTorch + loading the CLAP model) can take well over 5 s.
-    // Bound by wall-clock time so Windows loopback connect timeouts (~1-2 s) don't turn this into minutes.
-    const double deadlineMs = juce::Time::getMillisecondCounterHiRes() + 45000.0;
-    while (juce::Time::getMillisecondCounterHiRes() < deadlineMs)
+bool BackendClient::ensureBackendStarted()
+{
+    // Bounded by wall-clock time; each pollStatus() costs at most one /health timeout.
+    const auto deadline = nowMs() + static_cast<juce::int64>(kStartupTimeoutSec * 1000.0) + 10000;
+    for (;;)
     {
-        juce::Thread::sleep(250);
-        if (checkHealth(health))
+        const auto st = pollStatus();
+        if (st.state == BackendStatus::State::Online)
             return true;
-        if (!proc->isRunning())
-            return checkHealth(health);  // another process may have won the port race
+        if (st.state == BackendStatus::State::Error || nowMs() > deadline)
+            return false;
+        juce::Thread::sleep(500);
     }
-    return checkHealth(health);
+}
+
+void BackendClient::forceRestart()
+{
+    auto& sv = supervisor();
+    std::lock_guard<std::mutex> lock(sv.mutex);
+
+    const auto info = readStartupInfo();
+    if (sv.proc != nullptr && sv.proc->isRunning())
+        sv.proc->kill();
+    killBackendPid(info.pid);  // started by another plugin instance / DAW, or the real interpreter behind a venv launcher
+    sv.proc.reset();
+    juce::Thread::sleep(300);  // let the OS release the listening port
+
+    startupFile().deleteFile();
+    sv.autoStarts = 1;
+    sv.notRespondingSinceMs = 0;
+    launchServerLocked();
 }
 
 bool BackendClient::getConfig(juce::var& outJson) const

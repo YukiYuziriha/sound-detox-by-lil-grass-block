@@ -1160,7 +1160,23 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     statusLabel.setText(uiState->statusText, juce::dontSendNotification);
     statusLabel.setColour(juce::Label::textColourId, colourForTone(uiState->statusTone));
     statusLabel.setJustificationType(juce::Justification::centredLeft);
+    statusLabel.setMinimumHorizontalScale(1.0f);  // truncate with "..." rather than squash
     addAndMakeVisible(statusLabel);
+    statusClickListener.onClick = [this] {
+        if (!backendFailed)
+            return;
+        auto log = BackendClient::getLogFile();
+        if (log.existsAsFile())
+            log.revealToUser();
+        else
+            BackendClient::getAppDataDir().revealToUser();
+    };
+    statusLabel.addMouseListener(&statusClickListener, false);
+
+    restartBackendBtn.getProperties().set(sf::kRole, sf::kDanger);
+    restartBackendBtn.setTooltip("Force-restart the Serum Finder backend");
+    restartBackendBtn.onClick = [this] { restartBackendAsync(); };
+    addChildComponent(restartBackendBtn);
 
     searchTabBtn.onClick = [this] { switchTab(ActiveTab::Search); };
     settingsTabBtn.onClick = [this] { switchTab(ActiveTab::Settings); };
@@ -1333,7 +1349,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     }
     syncSearchControlsFromState();
     switchTab(uiState->activeTab == 1 ? ActiveTab::Settings : ActiveTab::Search);
-    updateBackendHealthAsync(true);
+    updateBackendHealthAsync();
     loadConfigAsync();
     startTimerHz(30);
 }
@@ -1458,6 +1474,22 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(gPal.border);
     g.fillRect(0, 48, getWidth(), 1);
 
+    if (backendFailed && statusArrowArea.getWidth() >= 12)
+    {
+        // "Error (reason) ---->" pointing at the Restart button
+        const auto a = statusArrowArea.toFloat();
+        const float y = a.getCentreY();
+        const float x0 = a.getX() + 2.0f;
+        const float x1 = a.getRight() - 3.0f;
+        g.setColour(gPal.danger);
+        g.drawLine(x0, y, x1 - 1.0f, y, 1.6f);
+        juce::Path head;
+        head.startNewSubPath(x1 - 5.0f, y - 4.5f);
+        head.lineTo(x1, y);
+        head.lineTo(x1 - 5.0f, y + 4.5f);
+        g.strokePath(head, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
     if (uiState != nullptr && uiState->activeTab == 0)
     {
         auto dropZone = juce::Rectangle<float>(14.0f, 58.0f, static_cast<float>(getWidth() - 28),
@@ -1532,6 +1564,41 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
     }
 }
 
+void SerumFinderAudioProcessorEditor::layoutHeader()
+{
+    auto header = getLocalBounds().removeFromTop(48).reduced(12, 8);
+    if (brandButton != nullptr)
+        brandButton->setBounds(header.removeFromLeft(brandButton->preferredWidth()));
+    themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
+    header.removeFromRight(8);
+    settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));
+    searchTabBtn.setBounds(header.removeFromRight(88).reduced(2, 0));
+
+    const auto oldArrow = statusArrowArea;
+    statusArrowArea = {};
+    restartBackendBtn.setVisible(backendFailed);
+    if (backendFailed)
+    {
+        restartBackendBtn.setBounds(header.removeFromRight(80).reduced(2, 0));
+        // "Error (reason)" hugs its text; the rest of the gap becomes an arrow to the button.
+        auto statusArea = header.reduced(6, 0);
+        constexpr int minArrow = 22;
+        const auto border = statusLabel.getBorderSize();
+        const int textW = static_cast<int>(std::ceil(juce::GlyphArrangement::getStringWidth(
+                              getLookAndFeel().getLabelFont(statusLabel), statusLabel.getText())))
+                          + border.getLeftAndRight() + 2;
+        const int labelW = juce::jlimit(0, juce::jmax(0, statusArea.getWidth() - minArrow), textW);
+        statusLabel.setBounds(statusArea.removeFromLeft(labelW));
+        statusArrowArea = statusArea;
+    }
+    else
+    {
+        statusLabel.setBounds(header.reduced(6, 0));
+    }
+    if (oldArrow != statusArrowArea)
+        repaint(0, 0, getWidth(), 48);
+}
+
 void SerumFinderAudioProcessorEditor::resized()
 {
     if (uiState != nullptr && getWidth() >= 680 && getHeight() >= 480)
@@ -1541,16 +1608,10 @@ void SerumFinderAudioProcessorEditor::resized()
     }
 
     auto area = getLocalBounds();
-    auto header = area.removeFromTop(48).reduced(12, 8);
-    if (brandButton != nullptr)
-        brandButton->setBounds(header.removeFromLeft(brandButton->preferredWidth()));
+    area.removeFromTop(48);
+    layoutHeader();
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds(getLocalBounds());
-    themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
-    header.removeFromRight(8);
-    settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));
-    searchTabBtn.setBounds(header.removeFromRight(88).reduced(2, 0));
-    statusLabel.setBounds(header.reduced(6, 0));
 
     auto content = area.reduced(14, 10);
 
@@ -1883,54 +1944,109 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 
     if (isIndexing && (tickCounter % 18 == 0))
         pollIndexStatusAsync();
-    else if (tickCounter % 150 == 0)
-        updateBackendHealthAsync(false);
+    // Every 5 s while online; every second otherwise, so the startup timer ticks and a crash
+    // is noticed (and auto-restarted) quickly.
+    if (tickCounter % (backendOnline ? 150 : 30) == 0)
+        updateBackendHealthAsync();
 }
 
-void SerumFinderAudioProcessorEditor::updateBackendHealthAsync(bool autoStartIfDown)
+void SerumFinderAudioProcessorEditor::updateBackendHealthAsync()
 {
     if (healthBusy->exchange(true))
         return;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, state = uiState, client = backend, busy = healthBusy, autoStartIfDown] {
-        juce::var health;
-        bool ok = client->checkHealth(health);
-        if (!ok && autoStartIfDown)
-            ok = client->ensureBackendStarted() && client->checkHealth(health);
+    juce::Thread::launch([safeThis, client = backend, busy = healthBusy, restarting = restartBusy] {
+        const auto st = client->pollStatus();
         busy->store(false);
+        juce::MessageManager::callAsync([safeThis, st, restarting] {
+            // A poll that raced with a manual restart must not flash the old error back up.
+            if (safeThis != nullptr && !restarting->load())
+                safeThis->applyBackendStatus(st);
+        });
+    });
+}
 
-        juce::MessageManager::callAsync([safeThis, state, ok, health] {
-            using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
-            if (!ok)
-            {
-                state->statusText = "Backend offline (run server.py)";
-                state->statusTone = Tone::Danger;
-                if (safeThis != nullptr)
-                    safeThis->setStatusInfo(state->statusText, state->statusTone);
-                return;
-            }
-            if (auto* obj = health.getDynamicObject())
-            {
-                int total = static_cast<int>(obj->getProperty("indexed_count"));
-                int s1 = static_cast<int>(obj->getProperty("serum1_count"));
-                int s2 = static_cast<int>(obj->getProperty("serum2_count"));
-                bool indexing = static_cast<bool>(obj->getProperty("indexing"));
-                state->statusText = "Online  |  Indexed: " + juce::String(total)
-                                    + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")";
-                state->statusTone = Tone::Success;
-                if (safeThis != nullptr)
-                {
-                    safeThis->isIndexing = indexing;
-                    safeThis->startIndexBtn.setEnabled(!indexing);
-                    safeThis->stopIndexBtn.setEnabled(indexing);
-                    safeThis->retryFailedToggle.setEnabled(!indexing);
-                    safeThis->setStatusInfo(state->statusText, state->statusTone);
-                    if (!safeThis->configLoaded)
-                        safeThis->loadConfigAsync();
-                    if (safeThis->uiState != nullptr && safeThis->uiState->activeTab == 1 && !safeThis->indexStatusLoaded)
-                        safeThis->pollIndexStatusAsync();
-                }
-            }
+void SerumFinderAudioProcessorEditor::applyBackendStatus(const BackendStatus& st)
+{
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    using State = BackendStatus::State;
+
+    const bool wasFailed = backendFailed;
+    backendOnline = st.state == State::Online;
+    backendFailed = st.state == State::Error;
+
+    if (st.state == State::Online)
+    {
+        statusLabel.setTooltip({});
+        statusLabel.setMouseCursor(juce::MouseCursor::NormalCursor);
+        if (auto* obj = st.health.getDynamicObject())
+        {
+            int total = static_cast<int>(obj->getProperty("indexed_count"));
+            int s1 = static_cast<int>(obj->getProperty("serum1_count"));
+            int s2 = static_cast<int>(obj->getProperty("serum2_count"));
+            bool indexing = static_cast<bool>(obj->getProperty("indexing"));
+            isIndexing = indexing;
+            startIndexBtn.setEnabled(!indexing);
+            stopIndexBtn.setEnabled(indexing);
+            retryFailedToggle.setEnabled(!indexing);
+            setStatusInfo("Online  |  Indexed: " + juce::String(total)
+                              + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")",
+                          Tone::Success);
+        }
+        if (!configLoaded)
+            loadConfigAsync();
+        if (uiState != nullptr && uiState->activeTab == 1 && !indexStatusLoaded)
+            pollIndexStatusAsync();
+    }
+    else if (st.state == State::Starting)
+    {
+        const int m = st.elapsedSec / 60;
+        const int s = st.elapsedSec % 60;
+        setStatusInfo(st.retrying ? "Retrying... (" + st.reason + ")"
+                                  : "Starting... " + juce::String(m) + ":" + juce::String(s).paddedLeft('0', 2)
+                                        + " (" + st.reason + ")",
+                      Tone::Warning);
+        statusLabel.setTooltip(st.detail);
+        statusLabel.setMouseCursor(juce::MouseCursor::NormalCursor);
+    }
+    else
+    {
+        // The backend is gone, so nothing is being indexed any more.
+        isIndexing = false;
+        startIndexBtn.setEnabled(true);
+        stopIndexBtn.setEnabled(false);
+        retryFailedToggle.setEnabled(true);
+        setStatusInfo("Error (" + st.reason + ")", Tone::Danger);
+        statusLabel.setTooltip(st.detail);
+        statusLabel.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    }
+
+    restartBackendBtn.setEnabled(true);
+    if (wasFailed != backendFailed || backendFailed)
+        layoutHeader();  // the label hugs the error text, so its width follows the message
+}
+
+void SerumFinderAudioProcessorEditor::restartBackendAsync()
+{
+    if (restartBusy->exchange(true))
+        return;
+    // Hide the button straight away so it cannot be hammered; it only comes back if the
+    // fresh backend fails too (after the automatic retries).
+    backendFailed = false;
+    backendOnline = false;
+    restartBackendBtn.setEnabled(false);
+    statusLabel.setTooltip({});
+    statusLabel.setMouseCursor(juce::MouseCursor::NormalCursor);
+    setStatusInfo("Restarting backend...", SerumFinderAudioProcessor::UiState::InfoTone::Warning);
+    layoutHeader();
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    juce::Thread::launch([safeThis, client = backend, restarting = restartBusy] {
+        client->forceRestart();
+        restarting->store(false);
+        juce::MessageManager::callAsync([safeThis] {
+            if (safeThis != nullptr)
+                safeThis->updateBackendHealthAsync();
         });
     });
 }
@@ -2714,7 +2830,7 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                 }
 
                 if (wasIndexing && !running)
-                    safeThis->updateBackendHealthAsync(false);
+                    safeThis->updateBackendHealthAsync();
             }
         });
     });

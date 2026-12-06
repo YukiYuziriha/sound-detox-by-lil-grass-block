@@ -22,9 +22,37 @@ def _app_data_dir() -> Path:
 _MAX_SERVER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
-def _ensure_stdio_for_pythonw() -> None:
-    """Redirect None stdout/stderr (from Windows pythonw.exe) to a rotated log file."""
-    if sys.stdout is not None and sys.stderr is not None:
+def _is_tty(stream) -> bool:
+    try:
+        return stream is not None and stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _stdio_is_discarded() -> bool:
+    """True when output would be lost: None (Windows pythonw.exe) or the null device."""
+    if sys.stdout is None or sys.stderr is None:
+        return True
+    if sys.platform == "win32":
+        return False
+    try:
+        null = os.stat(os.devnull)
+        return any(
+            (os.fstat(fd).st_ino, os.fstat(fd).st_dev) == (null.st_ino, null.st_dev) for fd in (1, 2)
+        )
+    except OSError:
+        return False
+
+
+def _redirect_stdio_to_log() -> None:
+    """Send all output to a rotated server.log when nobody else is capturing it.
+
+    Started by the plugin, stdout/stderr are None (Windows pythonw.exe) or /dev/null (macOS),
+    so without this a crash during startup leaves no trace. The plugin also passes
+    --log-to-file explicitly. The OS-level fds 1/2 are redirected too, so native libraries
+    (torch, onnxruntime) and faulthandler also land in the log.
+    """
+    if "--log-to-file" not in sys.argv[1:] and not _stdio_is_discarded():
         return
     log_dir = _app_data_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -35,13 +63,110 @@ def _ensure_stdio_for_pythonw() -> None:
     except OSError:
         pass
     log_file = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
-    if sys.stdout is None:
-        sys.stdout = log_file
-    if sys.stderr is None:
-        sys.stderr = log_file
+    for fd in (1, 2):
+        try:
+            os.dup2(log_file.fileno(), fd)
+        except OSError:
+            pass
+    sys.stdout = log_file
+    sys.stderr = log_file
+    try:
+        import faulthandler
+
+        faulthandler.enable(file=log_file)
+    except Exception:
+        pass
 
 
-_ensure_stdio_for_pythonw()
+_redirect_stdio_to_log()
+
+
+# ---------------------------------------------------------------------------
+# Startup status file: lets the plugin show what the server is doing while it is not
+# answering HTTP yet (heavy imports + model loading can take a minute on a cold start)
+# and why it died if it never comes up.
+# ---------------------------------------------------------------------------
+import time as _time
+
+_STARTUP_STARTED = _time.time()
+
+
+def _write_startup_status(stage: str, error: str = "") -> None:
+    """Write startup.json atomically. Never raises: status reporting must not kill the server."""
+    try:
+        import json as _json
+
+        base_dir = _app_data_dir()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "stage": stage,
+            "error": error,
+            "started": _STARTUP_STARTED,
+            "updated": _time.time(),
+        }
+        target = base_dir / "startup.json"
+        tmp = base_dir / f"startup.json.{os.getpid()}.tmp"
+        tmp.write_text(_json.dumps(payload), encoding="utf-8")
+        for _attempt in range(20):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:  # plugin reading it at this exact moment (Windows)
+                _time.sleep(0.05)
+        tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _short_error(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}".strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    return text[:300]
+
+
+def _startup_excepthook(exc_type, exc, tb) -> None:
+    _write_startup_status("error", _short_error(exc))
+    sys.__excepthook__(exc_type, exc, tb)
+
+
+def _port_is_free(host: str, port: int) -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if sys.platform == "win32":
+            # Without this Windows lets a second socket share a port that is already listening
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # same as uvicorn
+        try:
+            s.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
+def _exit_if_port_taken(host: str, port: int) -> None:
+    if _port_is_free(host, port):
+        return
+    msg = f"port {port} is in use"
+    print(f"Startup failed: {msg} (another backend or app is listening on it)", flush=True)
+    _write_startup_status("error", msg)
+    sys.exit(1)
+
+
+sys.excepthook = _startup_excepthook
+print(
+    f"\n=== Serum Finder backend starting: pid {os.getpid()}, "
+    f"{_time.strftime('%Y-%m-%d %H:%M:%S')}, Python {sys.version.split()[0]}, {sys.platform} ===",
+    flush=True,
+)
+if __name__ == "__main__":
+    # Fail in a second, not after the heavy imports below, when the port is already taken.
+    from config import load_config as _load_config_early
+
+    _early_cfg = _load_config_early()
+    _exit_if_port_taken(_early_cfg.backend_host, _early_cfg.backend_port)
+_write_startup_status("importing")
 for _stream in (sys.stdout, sys.stderr):
     if _stream is not None and hasattr(_stream, "reconfigure"):
         try:
@@ -97,6 +222,7 @@ _refresh_gen: int = 0
 _refresh_completed_gen: int = 0
 _refresh_worker_active: bool = False
 _refresh_thread: threading.Thread | None = None
+_write_startup_status("loading")
 _config: AppConfig = load_config()
 _embedder: ClapEmbedder = ClapEmbedder(model_name=_config.clap_model)
 _timbre: TimbreEmbedder = TimbreEmbedder()
@@ -118,6 +244,7 @@ _index_status: dict[str, Any] = {
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     write_backend_discovery_file(_config)
+    _write_startup_status("ready")
     yield
 
 
@@ -548,7 +675,9 @@ def reveal_in_explorer(req: RevealRequest) -> dict[str, Any]:
 
 def main() -> None:
     cfg = load_config()
-    has_tty = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    _write_startup_status("binding")
+    _exit_if_port_taken(cfg.backend_host, cfg.backend_port)  # taken while we were importing?
+    has_tty = _is_tty(sys.stderr)
     uvicorn.run(
         app,
         host=cfg.backend_host,
