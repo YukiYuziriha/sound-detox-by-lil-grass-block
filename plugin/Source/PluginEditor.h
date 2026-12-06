@@ -28,7 +28,8 @@ public:
         auto b = getLocalBounds().toFloat().reduced(1.0f);
         auto* lf = dynamic_cast<sf::LookAndFeel*>(&getLookAndFeel());
         const sf::Palette pal = lf != nullptr ? lf->palette() : sf::makeDarkPalette();
-        juce::Colour bg = playing ? pal.accent : pal.surfaceAlt.overlaidWith(pal.border.withAlpha(0.5f));
+        const auto signal = playing ? pal.secondary : pal.border;
+        auto bg = playing ? pal.surfaceAlt.interpolatedWith(pal.secondary, 0.13f) : pal.surfaceAlt;
         if (!isEnabled())
             bg = pal.surfaceAlt;
         else if (shouldDrawButtonAsDown)
@@ -37,9 +38,11 @@ public:
             bg = bg.brighter(0.15f);
 
         g.setColour(bg);
-        g.fillRoundedRectangle(b, 5.0f);
+        g.fillRect(b);
+        g.setColour(hasKeyboardFocus(false) ? pal.accent : isEnabled() ? signal : pal.border);
+        g.drawRect(b, 1.0f);
 
-        g.setColour(!isEnabled() ? pal.faint : (playing ? pal.accentText : pal.text));
+        g.setColour(!isEnabled() ? pal.faint : (playing ? pal.secondary : pal.text));
         const float cx = b.getCentreX();
         const float cy = b.getCentreY();
         const float r = juce::jmin(b.getWidth(), b.getHeight()) * 0.28f;
@@ -135,7 +138,7 @@ private:
     void analyzeLoadedSampleFile(const juce::File& file, bool resetSelection = true);
     void syncSearchControlsFromState();
     bool shouldShowLongAudioHint() const;
-    int getDropZoneHeight() const;
+    juce::Rectangle<int> getDropZoneBounds() const;
     juce::Rectangle<int> getDropZoneTitleBounds() const;
     void onSelectionChanged(bool isFinal);
     void switchTab(ActiveTab tab);
@@ -235,8 +238,14 @@ private:
     juce::Label scanStatusLabel;
     double ongoingProgress { 0.0 };
     juce::ProgressBar ongoingProgressBar { ongoingProgress };
-    juce::TextButton searchTabBtn { "Search" };
-    juce::TextButton settingsTabBtn { "Libraries & Indexer" };
+    class TabButton : public juce::TextButton
+    {
+    public:
+        using juce::TextButton::TextButton;
+        void paintButton(juce::Graphics&, bool highlighted, bool down) override;
+    };
+    TabButton searchTabBtn { "Search" };
+    TabButton settingsTabBtn { "Libraries & Indexer" };
 
     // Search view controls
     juce::TextButton recordButton { "Record" };

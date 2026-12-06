@@ -1,14 +1,13 @@
 #include "PluginEditor.h"
 #include "LibraryFolderScan.h"
 #include "ResultTrash.h"
+#include "SFLogo.h"
 #include <algorithm>
 #include <cmath>
 #include <map>
 
 namespace
 {
-// Active palette, shared by every row component in this file. Switched by the header toggle
-// and persisted in %APPDATA%/SerumFinder/ui.json (same setting as SoundDetoxSetup.exe).
 // Process-wide palette shared by every open editor. The saved preference is read when the
 // first editor opens (not at DLL load: no file I/O during static initialisation).
 sf::Palette gPal = sf::makeDarkPalette();
@@ -25,19 +24,33 @@ juce::Array<SerumFinderAudioProcessorEditor*>& liveEditors()
 #define kBgDark      (gPal.bg)
 #define kPanelBg     (gPal.surface)
 #define kRowBg       (gPal.surfaceAlt)
-#define kRowSelected (gPal.surfaceAlt.overlaidWith(gPal.accent.withAlpha(0.18f)))
+#define kRowSelected (gPal.surface.interpolatedWith(gPal.accent, 0.10f))
 #define kAccent      (gPal.accent)
-#define kAccentGreen (gPal.success)
+#define kSecondary   (gPal.secondary)
 #define kTextMain    (gPal.text)
 #define kTextMuted   (gPal.muted)
 
-constexpr int kHeaderHeight = 48;
-constexpr int kStatusHeight = 28;
-constexpr int kPanelInset = 12;
-constexpr int kGap = 8;
-constexpr int kCaptureRowHeight = 34;
-constexpr int kSourceBadgeWidth = 56;
-constexpr int kResultActionsWidth = 180 + 54;
+constexpr int kHeaderHeight = 40;
+constexpr int kTabHeight = 28;
+constexpr int kStatusHeight = 24;
+constexpr int kPanelInset = 10;
+constexpr int kGap = 6;
+constexpr int kTitleHeight = 26;
+constexpr int kWaveHeight = 64;
+constexpr int kToolsHeight = 30;
+constexpr int kCaptureRowHeight = 26;
+constexpr int kHintHeight = 20;
+constexpr int kFilterHeight = 30;
+constexpr int kQueryHeight = 24;
+constexpr int kSourceWidth = 66;
+constexpr int kScoreWidth = 68;
+constexpr int kRankWidth = 30;
+constexpr int kPlayWidth = 34;
+constexpr int kFeedbackWidth = 52;
+constexpr int kFolderWidth = 58;
+constexpr int kDragWidth = 58;
+constexpr int kActionsWidth = kFeedbackWidth + kFolderWidth + kDragWidth;
+
 #if JUCE_WINDOWS
 constexpr auto kTrashName = "Recycle Bin";
 #else
@@ -80,33 +93,64 @@ public:
 private:
     bool primaryDown { false };
 };
-constexpr float kRadius = 6.0f;
 
-void drawSourceBadge(juce::Graphics& g, juce::Rectangle<int> bounds, bool sample)
+
+void drawSource(juce::Graphics& g, juce::Rectangle<int> bounds, bool sample)
 {
-    const auto colour = sample ? gPal.success : gPal.accent;
-    auto pill = bounds.withSizeKeepingCentre(kSourceBadgeWidth - 8, 20);
-    g.setColour(colour.withAlpha(0.13f));
-    g.fillRoundedRectangle(pill.toFloat(), 4.0f);
-    g.setColour(colour);
-    g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
-    g.drawText(sample ? "Sample" : "Preset", pill, juce::Justification::centred);
+    g.setColour(kTextMuted);
+    g.setFont(sf::font(11.5f));
+    g.drawText(sample ? "Sample" : "Preset", bounds, juce::Justification::centred);
 }
+
+struct ResultColumns
+{
+    explicit ResultColumns(juce::Rectangle<int> bounds)
+    {
+        bounds = bounds.reduced(4, 0);
+        rank = bounds.removeFromLeft(kRankWidth);
+        play = bounds.removeFromLeft(kPlayWidth);
+        drag = bounds.removeFromRight(kDragWidth);
+        folder = bounds.removeFromRight(kFolderWidth);
+        feedback = bounds.removeFromRight(kFeedbackWidth);
+        score = bounds.removeFromRight(kScoreWidth);
+        source = bounds.removeFromRight(kSourceWidth);
+        name = bounds.reduced(8, 0);
+    }
+
+    juce::Rectangle<int> rank, play, name, source, score, feedback, folder, drag;
+};
+
+class ResultsHeader : public juce::Component
+{
+public:
+    explicit ResultsHeader(juce::ListBox& listRef) : list(listRef)
+    {
+        setInterceptsMouseClicks(false, false);
+        setSize(1, 23);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(kPanelBg);
+        g.setColour(gPal.border);
+        g.fillRect(getLocalBounds().removeFromBottom(1));
+        const ResultColumns col(getLocalBounds().withWidth(list.getViewport()->getMaximumVisibleWidth()));
+        g.setColour(kTextMuted);
+        g.setFont(sf::font(11.0f));
+        g.drawText("#", col.rank, juce::Justification::centred);
+        g.drawText("Match", col.name, juce::Justification::centredLeft);
+        g.drawText("Source", col.source, juce::Justification::centred);
+        g.drawText("Score", col.score.reduced(6, 0), juce::Justification::centredRight);
+        g.drawText("Actions", col.feedback.withWidth(kActionsWidth), juce::Justification::centred);
+    }
+
+private:
+    juce::ListBox& list;
+};
 
 void drawDetoxMark(juce::Graphics& g, juce::Rectangle<float> bounds)
 {
-    g.setColour(kRowSelected);
-    g.fillRoundedRectangle(bounds, kRadius);
-    juce::Path wave;
-    const float x = bounds.getX(), y = bounds.getCentreY(), w = bounds.getWidth();
-    wave.startNewSubPath(x + w * 0.18f, y);
-    wave.lineTo(x + w * 0.32f, y);
-    wave.lineTo(x + w * 0.44f, y - w * 0.25f);
-    wave.lineTo(x + w * 0.57f, y + w * 0.24f);
-    wave.lineTo(x + w * 0.69f, y);
-    wave.lineTo(x + w * 0.82f, y);
-    g.setColour(kAccent);
-    g.strokePath(wave, juce::PathStrokeType(1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    sf::Logo::drawAppIcon(g, bounds);
 }
 
 constexpr double kDefaultSelectionSec = 2.0;
@@ -181,10 +225,13 @@ public:
         void paint(juce::Graphics& g) override
         {
             auto b = getLocalBounds().toFloat().reduced(1.0f);
-            g.setColour(isHovered ? gPal.accent : gPal.surface.overlaidWith(gPal.border.withAlpha(0.6f)));
-            g.fillRoundedRectangle(b, 4.0f);
-            g.setColour(isHovered ? gPal.accentText : gPal.text);
-            g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            const bool active = isEnabled() && isHovered;
+            g.setColour(active ? kRowSelected : kRowBg);
+            g.fillRect(b);
+            g.setColour(active ? kAccent : gPal.border);
+            g.drawRect(b, 1.0f);
+            g.setColour(!isEnabled() ? gPal.faint : active ? kAccent : kTextMain);
+            g.setFont(sf::font(11.5f, true));
             g.drawText(":: Drag", getLocalBounds(), juce::Justification::centred);
         }
 
@@ -247,51 +294,51 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        auto bounds = getLocalBounds().reduced(2, 1);
-        g.setColour(isSelected ? kRowSelected : (isMouseOver(true) ? kRowBg : kPanelBg));
-        g.fillRoundedRectangle(bounds.toFloat(), kRadius);
+        auto bounds = getLocalBounds();
+        g.fillAll(isSelected ? kRowSelected : (isMouseOver(true) ? kRowBg : (rowIndex % 2 == 0 ? kBgDark : kPanelBg)));
+        g.setColour(gPal.border);
+        g.fillRect(bounds.removeFromBottom(1));
+        if (isSelected)
+        {
+            g.setColour(kAccent);
+            g.fillRect(bounds.withWidth(2));
+        }
 
-        auto rankArea = bounds.removeFromLeft(36);
+        const ResultColumns col(bounds);
         const int rankNum = currentMatch.rank > 0 ? currentMatch.rank : (rowIndex + 1);
         g.setColour(kTextMuted);
-        g.setFont(juce::Font(juce::FontOptions(12.0f)));
-        g.drawText(juce::String(rankNum), rankArea, juce::Justification::centred);
-        drawSourceBadge(g, bounds.removeFromLeft(kSourceBadgeWidth), currentMatch.isSample());
+        g.setFont(sf::font(11.5f));
+        g.drawText(juce::String(rankNum), col.rank, juce::Justification::centred);
+        drawSource(g, col.source, currentMatch.isSample());
 
-        auto scoreArea = bounds.removeFromRight(68).reduced(4, 6);
-        bounds.removeFromRight(kResultActionsWidth);
-
+        auto scoreArea = col.score.reduced(6, 6);
         const float pctFrac = juce::jlimit(0.0f, 1.0f, static_cast<float>(currentMatch.scorePct / 100.0));
-        g.setColour(rankNum == 1 ? kAccentGreen : (rankNum <= 3 ? kAccent : kTextMain));
-        g.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
-        g.drawText(juce::String(currentMatch.scorePct, 1) + "%",
-                   scoreArea.removeFromTop(20), juce::Justification::centredRight);
+        auto bar = scoreArea.removeFromBottom(1).toFloat();
+        g.setColour(gPal.border);
+        g.fillRect(bar);
+        g.setColour(kSecondary);
+        g.fillRect(bar.withWidth(bar.getWidth() * pctFrac));
+        g.setFont(sf::font(12.5f, true));
+        g.drawText(juce::String(currentMatch.scorePct, 1) + "%", scoreArea, juce::Justification::centredRight);
 
-        auto barBg = scoreArea.removeFromBottom(6).toFloat();
-        g.setColour(gPal.bg.overlaidWith(gPal.border.withAlpha(0.5f)));
-        g.fillRoundedRectangle(barBg, 3.0f);
-        g.setColour(rankNum == 1 ? kAccentGreen : kAccent);
-        g.fillRoundedRectangle(barBg.withWidth(barBg.getWidth() * pctFrac), 3.0f);
-
-        auto textArea = bounds.reduced(6, 4);
-        auto titleRow = textArea.removeFromTop(19);
+        auto textArea = col.name.reduced(0, 3);
+        auto titleRow = textArea.removeFromTop(16);
         if (currentMatch.duplicateCount > 0)
         {
             const juce::String dupText = "+" + juce::String(currentMatch.duplicateCount);
-            auto dupPill = titleRow.removeFromRight(30).reduced(0, 2);
-            g.setColour(gPal.accent.withAlpha(0.18f));
-            g.fillRoundedRectangle(dupPill.toFloat(), 4.0f);
-            g.setColour(gPal.accent);
-            g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
-            g.drawText(dupText, dupPill, juce::Justification::centred);
-            titleRow.removeFromRight(4);
+            const auto font = sf::font(10.5f, true);
+            const int width = juce::roundToInt(juce::GlyphArrangement::getStringWidth(font, dupText)) + 8;
+            auto dupBounds = titleRow.removeFromRight(width);
+            g.setColour(kAccent);
+            g.setFont(font);
+            g.drawText(dupText, dupBounds, juce::Justification::centred);
         }
         g.setColour(kTextMain);
-        g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
+        g.setFont(sf::font(13.0f, true));
         g.drawText(currentMatch.presetName, titleRow, juce::Justification::centredLeft, true);
 
         g.setColour(kTextMuted);
-        g.setFont(11.5f);
+        g.setFont(sf::font(11.0f));
         const juce::String subText = currentMatch.alsoInText.isNotEmpty()
                                          ? ("also in: " + currentMatch.alsoInText + "  |  " + currentMatch.libraryName + "  |  " + currentMatch.path)
                                          : (currentMatch.libraryName + "  |  " + currentMatch.path);
@@ -300,12 +347,11 @@ public:
 
     void resized() override
     {
-        auto area = getLocalBounds().reduced(6, 8);
-        area.removeFromRight(72); // space for score text + bar
-        dragHandle.setBounds(area.removeFromRight(60).reduced(2, 0));
-        folderBtn.setBounds(area.removeFromRight(56).reduced(2, 0));
-        playPauseBtn.setBounds(area.removeFromRight(42).reduced(2, 0));
-        feedbackBtn.setBounds(area.removeFromRight(54).reduced(2, 0));
+        const ResultColumns col(getLocalBounds());
+        playPauseBtn.setBounds(col.play.reduced(2, 5));
+        feedbackBtn.setBounds(col.feedback.reduced(2, 5));
+        folderBtn.setBounds(col.folder.reduced(2, 5));
+        dragHandle.setBounds(col.drag.reduced(2, 5));
     }
 
     void mouseEnter(const juce::MouseEvent&) override { repaint(); }
@@ -379,15 +425,16 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        auto b = getLocalBounds().reduced(2, 1);
-        g.setColour(kRowBg);
-        g.fillRoundedRectangle(b.toFloat(), 4.0f);
+        auto b = getLocalBounds();
+        g.fillAll(rowIndex % 2 == 0 ? kBgDark : kPanelBg);
+        g.setColour(gPal.border);
+        g.fillRect(b.removeFromBottom(1));
 
-        b.removeFromLeft(30);
-        drawSourceBadge(g, b.removeFromLeft(kSourceBadgeWidth), current.source == "sample");
-        auto textArea = b.withTrimmedRight(72).reduced(6, 2);
+        b.removeFromLeft(32);
+        drawSource(g, b.removeFromLeft(kSourceWidth), current.source == "sample");
+        auto textArea = b.withTrimmedRight(84).reduced(6, 2);
         g.setColour(current.enabled ? kTextMain : kTextMuted);
-        g.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        g.setFont(sf::font(12.0f));
         g.drawText(current.name + "  |  " + current.path, textArea, juce::Justification::centredLeft, true);
     }
 
@@ -395,7 +442,7 @@ public:
     {
         auto area = getLocalBounds().reduced(6, 4);
         enabledToggle.setBounds(area.removeFromLeft(26));
-        removeBtn.setBounds(area.removeFromRight(66).reduced(1, 1));
+        removeBtn.setBounds(area.removeFromRight(76).reduced(1, 1));
     }
 
 private:
@@ -460,17 +507,17 @@ public:
         if (highlighted || down)
         {
             g.setColour(gPal.surfaceAlt.withAlpha(down ? 1.0f : 0.8f));
-            g.fillRoundedRectangle(b, 7.0f);
+            g.fillRect(b);
         }
         auto content = b.reduced(4.0f);
-        drawDetoxMark(g, content.removeFromLeft(28.0f).withSizeKeepingCentre(26.0f, 26.0f));
+        drawDetoxMark(g, content.removeFromLeft(22.0f).withSizeKeepingCentre(20.0f, 20.0f));
         content.removeFromLeft(8.0f);
         g.setColour(kTextMain);
-        g.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
+        g.setFont(sf::font(16.0f, true));
         g.drawText("Sound Detox", content, juce::Justification::centredLeft);
     }
 
-    int preferredWidth() const { return 158; }
+    int preferredWidth() const { return 152; }
 };
 
 // Modal-style card drawn over the whole editor: version, credits, GitHub link.
@@ -490,7 +537,7 @@ public:
 
     juce::Rectangle<int> cardBounds() const
     {
-        return getLocalBounds().withSizeKeepingCentre(juce::jmin(440, getWidth() - 32), juce::jmin(436, getHeight() - 32));
+        return getLocalBounds().withSizeKeepingCentre(juce::jmin(464, getWidth() - 32), juce::jmin(436, getHeight() - 32));
     }
 
     void resized() override
@@ -507,19 +554,19 @@ public:
 
         auto card = cardBounds().toFloat();
         g.setColour(gPal.surface);
-        g.fillRoundedRectangle(card, 12.0f);
+        g.fillRect(card);
         g.setColour(gPal.border);
-        g.drawRoundedRectangle(card, 12.0f, 1.0f);
+        g.drawRect(card, 1.0f);
 
         auto r = card.reduced(24.0f);
         auto top = r.removeFromTop(44.0f);
         drawDetoxMark(g, top.removeFromLeft(44.0f));
         top.removeFromLeft(14.0f);
         g.setColour(gPal.text);
-        g.setFont(juce::Font(juce::FontOptions(21.0f, juce::Font::bold)));
+        g.setFont(sf::font(20.0f, true));
         g.drawText("Sound Detox", top.removeFromTop(24.0f).toNearestInt(), juce::Justification::centredLeft);
         g.setColour(gPal.muted);
-        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        g.setFont(sf::font(13.0f));
         g.drawText("Version " + juce::String(JucePlugin_VersionString), top.toNearestInt(), juce::Justification::centredLeft);
 
         r.removeFromTop(18.0f);
@@ -527,9 +574,9 @@ public:
         auto creditRow = [&](const juce::String& label, const juce::String& value, juce::Rectangle<float>* linkOut) {
             auto row = r.removeFromTop(22.0f);
             g.setColour(gPal.muted);
-            g.setFont(juce::Font(juce::FontOptions(13.0f)));
+            g.setFont(sf::font(13.0f));
             g.drawText(label, row.removeFromLeft(labelW).toNearestInt(), juce::Justification::centredLeft);
-            const auto font = juce::Font(juce::FontOptions(13.5f, juce::Font::bold));
+            const auto font = sf::font(13.5f, true);
             g.setFont(font);
             g.setColour(linkOut != nullptr ? gPal.accent : gPal.text);
             g.drawText(value, row.toNearestInt(), juce::Justification::centredLeft);
@@ -553,7 +600,7 @@ public:
 
         r.removeFromBottom(46.0f);  // buttons
         g.setColour(gPal.muted);
-        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        g.setFont(sf::font(13.0f));
         g.drawFittedText("Search local samples and Serum presets from a single audio reference. "
                          "Audition the matches, then drag a sample into your DAW or a preset into Serum 2.\n\n"
                          "Manage folders and watch scan progress in Libraries & Indexer. "
@@ -649,9 +696,9 @@ public:
         g.fillAll(owner.isDragOver ? kRowSelected : kPanelBg);
         const auto waveBox = waveBoxBounds();
         g.setColour(gPal.surfaceAlt);
-        g.fillRoundedRectangle(waveBox, 6.0f);
+        g.fillRect(waveBox);
         g.setColour(gPal.border);
-        g.drawRoundedRectangle(waveBox.reduced(0.5f), 6.0f, 1.0f);
+        g.drawRect(waveBox, 1.0f);
 
         const auto track = trackBounds();
         if (track.getWidth() <= 4.0f)
@@ -669,7 +716,7 @@ public:
 
             const int nBars = static_cast<int>(peaks.size());
             const float barW = track.getWidth() / static_cast<float>(nBars);
-            const float rectW = juce::jmin(barW, juce::jlimit(1.2f, 8.0f, barW - 1.2f));
+            const float rectW = juce::jlimit(1.0f, 2.0f, barW * 0.4f);
             const float midY = track.getCentreY();
             const float halfH = juce::jmax(4.0f, track.getHeight() * 0.43f);
 
@@ -730,7 +777,7 @@ public:
             if (hasDraftSpan)
             {
                 g.setColour(draftCol.withAlpha(0.18f));
-                g.fillRoundedRectangle(draftRect, 3.0f);
+                g.fillRect(draftRect);
             }
 
             drawWaveformBars(draftX1, draftX2, hasDraftSpan, draftCol);
@@ -743,15 +790,15 @@ public:
                 const juce::String badge = draftValid
                     ? formatTimeRange(draftStartSec, draftEndSec, dur)
                     : (formatTimeRange(draftStartSec, draftEndSec, dur) + "  (min " + juce::String(minLen, 1) + "s)");
-                const auto font = juce::Font(juce::FontOptions(11.0f, juce::Font::bold));
+                const auto font = sf::font(11.0f, true);
                 const float tw = juce::GlyphArrangement::getStringWidth(font, badge) + 12.0f;
                 const float targetCx = (draftX1 + draftX2) * 0.5f;
                 const float cx = juce::jlimit(track.getX() + tw * 0.5f, track.getRight() - tw * 0.5f, targetCx);
                 auto pill = juce::Rectangle<float>(cx - tw * 0.5f, track.getY() + 2.0f, tw, 17.0f);
                 g.setColour(gPal.bg.withAlpha(0.88f));
-                g.fillRoundedRectangle(pill, 4.0f);
+                g.fillRoundedRectangle(pill, 1.0f);
                 g.setColour(draftValid ? gPal.border : gPal.warning.withAlpha(0.8f));
-                g.drawRoundedRectangle(pill, 4.0f, 1.0f);
+                g.drawRoundedRectangle(pill, 1.0f, 1.0f);
                 g.setColour(gPal.text);
                 g.setFont(font);
                 g.drawText(badge, pill.toNearestInt(), juce::Justification::centred);
@@ -772,11 +819,11 @@ public:
 
         // Selected region background highlight
         auto selRect = juce::Rectangle<float>(selX1, track.getY(), selX2 - selX1, track.getHeight());
-        g.setColour(gPal.accent.withAlpha(0.16f));
-        g.fillRoundedRectangle(selRect, 3.0f);
+        g.setColour(gPal.secondary.withAlpha(0.10f));
+        g.fillRect(selRect);
 
         // Waveform bars batched into two RectangleLists (brighter inside selected fragment)
-        drawWaveformBars(selX1, selX2, true, gPal.accent);
+        drawWaveformBars(selX1, selX2, true, gPal.secondary);
 
         // Selection frame + external grip handles (outer tabs stay distinct even on narrow fragments)
         const bool isSelectingNew = (dragMode == DragMode::ClickOrSelect && dragMovedEnough);
@@ -788,7 +835,7 @@ public:
                                     ? 0.95f
                                     : 0.78f;
         g.setColour(gPal.accent.withAlpha(lineAlpha));
-        g.drawRect(selRect, 1.4f);
+        g.drawRect(selRect, 1.0f);
 
         constexpr float handleW = 7.0f;
         auto leftHandle = juce::Rectangle<float>(selX1 - handleW, track.getY(), handleW, track.getHeight());
@@ -796,10 +843,8 @@ public:
 
         auto drawHandle = [&](juce::Rectangle<float> hr, bool active, bool leftSide) {
             g.setColour(active ? gPal.accent.brighter(0.18f) : gPal.accent);
-            g.fillRoundedRectangle(hr, 2.5f);
-            g.setColour(gPal.accentText);
-            const float gx = hr.getCentreX() + (leftSide ? -0.3f : 0.3f);
-            g.fillRect(gx - 0.6f, hr.getCentreY() - 6.0f, 1.2f, 12.0f);
+            g.fillRect(hr.withSizeKeepingCentre(2.0f, hr.getHeight())
+                         .translated(leftSide ? 1.5f : -1.5f, 0.0f));
         };
 
         drawHandle(leftHandle, dragMode == DragMode::ResizeLeft || hoverZone == HitZone::LeftHandle, true);
@@ -813,7 +858,7 @@ public:
         g.fillRect(stemX - 1.0f, topHandle.getBottom(), 2.0f, juce::jmax(0.0f, track.getY() - topHandle.getBottom()));
 
         g.setColour(topActive ? gPal.accent.brighter(0.18f) : gPal.accent);
-        g.fillRoundedRectangle(topHandle, 4.0f);
+        g.fillRect(topHandle);
 
         g.setColour(gPal.accentText);
         const float thCx = topHandle.getCentreX();
@@ -866,15 +911,15 @@ public:
             const juce::String badge = isScrub
                                            ? formatTimeSec(scrubTimeSec, dur >= 60.0)
                                            : formatTimeRange(selStart, selEnd, dur);
-            const auto font = juce::Font(juce::FontOptions(11.0f, juce::Font::bold));
+            const auto font = sf::font(11.0f, true);
             const float tw = juce::GlyphArrangement::getStringWidth(font, badge) + 12.0f;
             const float targetCx = isScrub ? xForTime(scrubTimeSec, dur, track) : (selX1 + selX2) * 0.5f;
             const float cx = juce::jlimit(track.getX() + tw * 0.5f, track.getRight() - tw * 0.5f, targetCx);
             auto pill = juce::Rectangle<float>(cx - tw * 0.5f, track.getY() + 2.0f, tw, 17.0f);
             g.setColour(gPal.bg.withAlpha(0.88f));
-            g.fillRoundedRectangle(pill, 4.0f);
+            g.fillRoundedRectangle(pill, 1.0f);
             g.setColour(gPal.border);
-            g.drawRoundedRectangle(pill, 4.0f, 1.0f);
+            g.drawRoundedRectangle(pill, 1.0f, 1.0f);
             g.setColour(gPal.text);
             g.setFont(font);
             g.drawText(badge, pill.toNearestInt(), juce::Justification::centred);
@@ -1326,9 +1371,9 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     statusLabel.setText(uiState->statusText, juce::dontSendNotification);
     statusLabel.setColour(juce::Label::textColourId, colourForTone(uiState->statusTone));
     statusLabel.setJustificationType(juce::Justification::centredLeft);
-    statusLabel.setFont(juce::Font(juce::FontOptions(12.0f)));
+    statusLabel.setFont(sf::font(12.0f));
     addAndMakeVisible(statusLabel);
-    scanStatusLabel.setFont(juce::Font(juce::FontOptions(12.0f)));
+    scanStatusLabel.setFont(sf::font(12.0f));
     scanStatusLabel.setJustificationType(juce::Justification::centredRight);
     addChildComponent(scanStatusLabel);
     ongoingProgressBar.setPercentageDisplay(false);
@@ -1343,7 +1388,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     recordButton.setMouseClickGrabsKeyboardFocus(false);
     recordButton.onClick = [this] { toggleCapture(); };
     addAndMakeVisible(recordButton);
-    captureErrorLabel.setFont(juce::Font(juce::FontOptions(12.0f)));
+    captureErrorLabel.setFont(sf::font(12.0f));
     captureErrorLabel.setJustificationType(juce::Justification::centredLeft);
     addChildComponent(captureErrorLabel);
 #if JUCE_WINDOWS
@@ -1389,7 +1434,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     longAudioHintLabel.setText(
         "Tip: Audio is over 1 min - stretch the plugin window wider to select your fragment more easily.",
         juce::dontSendNotification);
-    longAudioHintLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+    longAudioHintLabel.setFont(sf::font(11.5f));
     longAudioHintLabel.setJustificationType(juce::Justification::centredLeft);
     longAudioHintLabel.setMinimumHorizontalScale(0.75f);
     addChildComponent(longAudioHintLabel);
@@ -1398,6 +1443,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     clearInputBtn.setEnabled(false);
     addAndMakeVisible(clearInputBtn);
 
+    volumeLabel.setFont(sf::font(12.0f));
     volumeLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(volumeLabel);
 
@@ -1419,6 +1465,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         addAndMakeVisible(*toggle);
     excludeArpsToggle.setTooltip("Exclude arpeggiator presets. Does not affect samples.");
 
+    topKLabel.setFont(sf::font(12.0f));
     topKLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(topKLabel);
 
@@ -1444,17 +1491,19 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addAndMakeVisible(queryInfoLabel);
 
     resultsListBox.setModel(this);
-    resultsListBox.setRowHeight(44);
+    resultsListBox.setRowHeight(36);
+    resultsListBox.setHeaderComponent(std::make_unique<ResultsHeader>(resultsListBox));
     resultsListBox.setWantsKeyboardFocus(true);
-    queryInfoLabel.setFont(juce::Font(juce::FontOptions(12.5f)));
+    queryInfoLabel.setFont(sf::font(12.5f));
     addAndMakeVisible(resultsListBox);
 
     // Settings & Indexer Controls
     for (auto* lbl : { &s2PluginLbl, &libsHeaderLbl })
     {
-        lbl->setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
+        lbl->setFont(sf::font(13.0f, true));
         addChildComponent(*lbl);
     }
+    s2PluginEdit.setFont(sf::font(13.0f));
     s2PluginEdit.setTitle("Serum 2 VST3 path");
     addChildComponent(s2PluginEdit);
 
@@ -1485,10 +1534,10 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addChildComponent(indexProgressBar);
     indexStatsLabel.setColour(juce::Label::textColourId, kTextMuted);
     indexStatsLabel.setText("Index idle.", juce::dontSendNotification);
-    indexStatsLabel.setFont(juce::Font(juce::FontOptions(12.5f)));
+    indexStatsLabel.setFont(sf::font(12.5f));
     addChildComponent(indexStatsLabel);
 
-    indexLogBox.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), 12.0f, juce::Font::plain)));
+    indexLogBox.setFont(sf::font(12.0f));
     indexLogBox.setMultiLine(true);
     indexLogBox.setReadOnly(true);
     indexLogBox.setScrollbarsShown(true);
@@ -1617,16 +1666,37 @@ bool SerumFinderAudioProcessorEditor::shouldShowLongAudioHint() const
            && uiState->loadedSampleDurationSec > kLongAudioHintThresholdSec;
 }
 
-int SerumFinderAudioProcessorEditor::getDropZoneHeight() const
+juce::Rectangle<int> SerumFinderAudioProcessorEditor::getDropZoneBounds() const
 {
-    return (shouldShowLongAudioHint() ? 162 : 142)
-         + (audioProcessor.supportsReferenceCapture() ? kCaptureRowHeight : 0);
+    const int height = kTitleHeight + kWaveHeight + kToolsHeight
+                     + (shouldShowLongAudioHint() ? kHintHeight : 0)
+                     + (audioProcessor.supportsReferenceCapture() ? kCaptureRowHeight : 0);
+    return { 0, kHeaderHeight + kTabHeight, getWidth(), height };
 }
 
 juce::Rectangle<int> SerumFinderAudioProcessorEditor::getDropZoneTitleBounds() const
 {
-    return juce::Rectangle<int>(kPanelInset + 14, kHeaderHeight + kGap + 8,
-                                juce::jmax(0, getWidth() - 2 * (kPanelInset + 14)), 26);
+    return getDropZoneBounds().withHeight(kTitleHeight).reduced(kPanelInset, 0);
+}
+
+void SerumFinderAudioProcessorEditor::TabButton::paintButton(juce::Graphics& g, bool highlighted, bool down)
+{
+    auto r = getLocalBounds();
+    const bool active = getToggleState();
+    g.setColour(active || (isEnabled() && (highlighted || down)) ? kPanelBg : kRowBg);
+    g.fillRect(r);
+    g.setColour(gPal.border);
+    g.fillRect(r.removeFromRight(1));
+    g.setColour(active ? kAccent : gPal.border);
+    g.fillRect(r.removeFromBottom(active ? 2 : 1));
+    g.setColour(active || (isEnabled() && highlighted) ? kTextMain : kTextMuted);
+    g.setFont(sf::font(13.0f, active));
+    g.drawFittedText(getButtonText(), r.reduced(8, 0), juce::Justification::centred, 1);
+    if (hasKeyboardFocus(false))
+    {
+        g.setColour(kSecondary);
+        g.drawRect(r.reduced(1), 1);
+    }
 }
 
 void SerumFinderAudioProcessorEditor::onSelectionChanged(bool isFinal)
@@ -1653,16 +1723,31 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRect(0, 0, getWidth(), kHeaderHeight);
     g.fillRect(0, getHeight() - kStatusHeight, getWidth(), kStatusHeight);
     g.setColour(gPal.border);
-    g.fillRect(0, kHeaderHeight, getWidth(), 1);
+    g.fillRect(0, kHeaderHeight - 1, getWidth(), 1);
     g.fillRect(0, getHeight() - kStatusHeight, getWidth(), 1);
+
+    const auto tabs = juce::Rectangle<int>(0, kHeaderHeight, getWidth(), kTabHeight);
+    g.setColour(kRowBg);
+    g.fillRect(tabs);
+    g.setColour(gPal.border);
+    g.fillRect(tabs.withTop(tabs.getBottom() - 1));
 
     if (uiState != nullptr && uiState->activeTab == 0)
     {
-        auto dropZone = juce::Rectangle<float>((float) kPanelInset, (float) (kHeaderHeight + kGap),
-                                               (float) (getWidth() - 2 * kPanelInset),
-                                               static_cast<float>(getDropZoneHeight()));
+        const auto dropZone = getDropZoneBounds();
+        auto query = dropZone.withY(dropZone.getBottom()).withHeight(kQueryHeight);
+        auto filters = query.withY(query.getBottom()).withHeight(kFilterHeight);
         g.setColour(isDragOver ? kRowSelected : kPanelBg);
-        g.fillRoundedRectangle(dropZone, kRadius);
+        g.fillRect(dropZone);
+        g.fillRect(filters);
+        g.setColour(kRowBg);
+        g.fillRect(query);
+        g.setColour(gPal.border);
+        g.fillRect(query.removeFromBottom(1));
+        g.fillRect(filters.removeFromBottom(1));
+        g.fillRect(dropZone.withY(dropZone.getY() + kTitleHeight - 1).withHeight(1));
+        g.fillRect(dropZone.withY(dropZone.getY() + kTitleHeight + kWaveHeight
+                                   + (shouldShowLongAudioHint() ? kHintHeight : 0)).withHeight(1));
 
         const auto& sampleFile = uiState->loadedSampleFile;
         const bool sampleValid = uiState->loadedSampleValid;
@@ -1678,23 +1763,26 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
             borderCol = gPal.warning;
 
         g.setColour(borderCol);
-        g.drawRoundedRectangle(dropZone, kRadius, isDragOver ? 1.5f : 1.0f);
+        if (borderCol != gPal.border)
+            g.drawRect(dropZone, 1);
+        else
+            g.fillRect(dropZone.withY(dropZone.getBottom() - 1).withHeight(1));
 
-        auto topInfo = dropZone.reduced(14.0f, 8.0f);
+        const auto topInfo = getDropZoneTitleBounds();
         if (captureInProgress())
         {
             g.setColour(captureFinishing ? gPal.accent : gPal.danger);
-            g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
+            g.setFont(sf::font(13.5f, true));
             juce::String title = captureFinishing ? "Finishing reference..." : "Recording reference";
             if (captureSource.isNotEmpty())
                 title += "  |  " + captureSource;
-            g.drawText(title, topInfo.removeFromTop(22.0f).toNearestInt(), juce::Justification::centredLeft, true);
+            g.drawText(title, topInfo, juce::Justification::centredLeft, true);
         }
         else if (sampleFile.existsAsFile())
         {
-            auto titleRect = topInfo.removeFromTop(22.0f).toNearestInt();
+            auto titleRect = topInfo;
             g.setColour(sampleValid ? kTextMain : gPal.warning);
-            g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
+            g.setFont(sf::font(13.5f, true));
             juce::String durText = sampleDur > 0.0
                                        ? (" (" + formatTimeSec(sampleDur, sampleDur >= 60.0) + ")")
                                        : "";
@@ -1735,9 +1823,9 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         else
         {
             g.setColour(kTextMain);
-            g.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
+            g.setFont(sf::font(14.5f, true));
             g.drawText("Record or drop reference audio to find similar sounds",
-                       topInfo.withHeight(64.0f).translated(0.0f, 22.0f).toNearestInt(),
+                       topInfo.translated(0, kTitleHeight).withHeight(kWaveHeight),
                        juce::Justification::centred);
         }
 
@@ -1745,19 +1833,19 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         {
             auto meter = captureMeterBounds;
             g.setColour(kTextMuted);
-            g.setFont(juce::Font(juce::FontOptions(12.0f)));
+            g.setFont(sf::font(12.0f));
             g.drawText("Input level", meter.removeFromLeft(66), juce::Justification::centredLeft);
             auto elapsed = meter.removeFromRight(66);
             g.drawText(formatTimeSec(captureSeconds, true), elapsed, juce::Justification::centredRight);
             meter.removeFromRight(kGap);
             auto track = meter.withSizeKeepingCentre(meter.getWidth(), 6).toFloat();
             g.setColour(gPal.border);
-            g.fillRoundedRectangle(track, 3.0f);
+            g.fillRect(track);
             const float level = std::sqrt(juce::jlimit(0.0f, 1.0f, captureLevel));
             if (level > 0.0f)
             {
                 g.setColour(captureLevel >= 0.98f ? gPal.danger : gPal.accent);
-                g.fillRoundedRectangle(track.withWidth(track.getWidth() * level), 3.0f);
+                g.fillRect(track.withWidth(track.getWidth() * level));
             }
         }
     }
@@ -1772,7 +1860,7 @@ void SerumFinderAudioProcessorEditor::resized()
     }
 
     auto area = getLocalBounds();
-    auto header = area.removeFromTop(kHeaderHeight).reduced(kPanelInset, kGap);
+    auto header = area.removeFromTop(kHeaderHeight).reduced(kPanelInset, 5);
     if (brandButton != nullptr)
         brandButton->setBounds(header.removeFromLeft(brandButton->preferredWidth()));
 #if JUCE_WINDOWS
@@ -1781,56 +1869,48 @@ void SerumFinderAudioProcessorEditor::resized()
 #endif
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds(getLocalBounds());
-    themeToggle.setBounds(header.removeFromRight(32).withSizeKeepingCentre(30, 30));
-    header.removeFromRight(8);
-    settingsTabBtn.setBounds(header.removeFromRight(145).reduced(2, 0));
-    searchTabBtn.setBounds(header.removeFromRight(88).reduced(2, 0));
+    themeToggle.setBounds(header.removeFromRight(28).withSizeKeepingCentre(26, 26));
+    auto tabs = area.removeFromTop(kTabHeight);
+    searchTabBtn.setBounds(tabs.removeFromLeft(76));
+    settingsTabBtn.setBounds(tabs.removeFromLeft(152));
     auto footer = area.removeFromBottom(kStatusHeight).reduced(kPanelInset, 2);
     statusLabel.setBounds(footer.removeFromLeft(260));
     ongoingProgressBar.setBounds(footer.removeFromRight(86).withSizeKeepingCentre(86, 5));
     scanStatusLabel.setBounds(footer.withTrimmedRight(kGap));
 
-    auto content = area.reduced(kPanelInset, kGap);
-
     if (uiState == nullptr || uiState->activeTab == 0)
     {
-        auto dropBox = content.removeFromTop(getDropZoneHeight());
-        auto inner = dropBox.reduced(14, 8);
-        inner.removeFromTop(22);  // title painted in paint()
-        auto waveRow = inner.removeFromTop(64);
-        auto playCol = waveRow.removeFromLeft(38);
-        playCol.removeFromTop(13);
-        inputPlayPauseBtn.setBounds(playCol.withSizeKeepingCentre(36, 36));
-        waveRow.removeFromLeft(8);
+        auto reference = area.removeFromTop(getDropZoneBounds().getHeight()).reduced(kPanelInset, 0);
+        reference.removeFromTop(kTitleHeight);
+        auto waveRow = reference.removeFromTop(kWaveHeight);
         if (waveformSelector != nullptr)
-            waveformSelector->setBounds(waveRow);
-
+            waveformSelector->setBounds(waveRow.reduced(0, 2));
         if (shouldShowLongAudioHint())
-        {
-            inner.removeFromTop(2);
-            longAudioHintLabel.setBounds(inner.removeFromTop(18));
-        }
+            longAudioHintLabel.setBounds(reference.removeFromTop(kHintHeight));
+
+        auto tools = reference.removeFromTop(kToolsHeight).reduced(0, 3);
+        inputPlayPauseBtn.setBounds(tools.removeFromLeft(30));
+        tools.removeFromLeft(4);
+        if (audioProcessor.supportsReferenceCapture())
+            recordButton.setBounds(tools.removeFromLeft(76).reduced(2, 0));
+        browseAudioBtn.setBounds(tools.removeFromLeft(134).reduced(2, 0));
+        clearInputBtn.setBounds(tools.removeFromLeft(60).reduced(2, 0));
+        volumeSlider.setBounds(tools.removeFromRight(135).reduced(2, 0));
+        volumeLabel.setBounds(tools.removeFromRight(35));
 
         if (audioProcessor.supportsReferenceCapture())
         {
-            auto captureRow = dropBox.removeFromBottom(kCaptureRowHeight).reduced(14, 4);
-            recordButton.setBounds(captureRow.removeFromLeft(88).reduced(2, 0));
+            auto captureRow = reference.removeFromTop(kCaptureRowHeight).reduced(0, 3);
 #if JUCE_WINDOWS
             if (standaloneCapture)
-                endpointButton.setBounds(captureRow.removeFromLeft(juce::jmin(300, captureRow.getWidth() / 2)).reduced(2, 0));
+                endpointButton.setBounds(captureRow.removeFromLeft(juce::jmin(254, captureRow.getWidth() / 2)).reduced(2, 0));
 #endif
             captureMeterBounds = captureRow.withTrimmedLeft(kGap);
             captureErrorLabel.setBounds(captureMeterBounds);
         }
 
-        auto dropButtons = dropBox.removeFromBottom(36).reduced(14, 4);
-        browseAudioBtn.setBounds(dropButtons.removeFromLeft(140).reduced(2, 0));
-        clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
-        volumeSlider.setBounds(dropButtons.removeFromRight(165).reduced(2, 0));
-        volumeLabel.setBounds(dropButtons.removeFromRight(32));
-
-        content.removeFromTop(8);
-        auto filterRow = content.removeFromTop(28);
+        queryInfoLabel.setBounds(area.removeFromTop(kQueryHeight).reduced(kPanelInset, 0));
+        auto filterRow = area.removeFromTop(kFilterHeight).reduced(kPanelInset, 3);
         samplesToggle.setBounds(filterRow.removeFromLeft(92));
         presetsToggle.setBounds(filterRow.removeFromLeft(130));
         filterRow.removeFromLeft(kGap);
@@ -1840,13 +1920,11 @@ void SerumFinderAudioProcessorEditor::resized()
         topKSlider.setBounds(filterRow.removeFromLeft(112));
         filterRow.removeFromLeft(8);
         searchNowBtn.setBounds(filterRow.removeFromRight(92));
-        queryInfoLabel.setBounds(content.removeFromTop(28));
-
-        content.removeFromTop(8);
-        resultsListBox.setBounds(content);
+        resultsListBox.setBounds(area);
     }
     else
     {
+        auto content = area.reduced(kPanelInset, kGap);
         auto placePathRow = [&](juce::Label& lbl, juce::TextEditor& ed, juce::TextButton& btn) {
             auto row = content.removeFromTop(28);
             lbl.setBounds(row.removeFromLeft(205));

@@ -59,6 +59,7 @@ def main() -> int:
     ap.add_argument("--standalone-file", type=Path)
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
+    ap.add_argument("--version", default="1.1.0")
     ap.add_argument("--local-fxp-build-dir", type=Path, default=None)
     args = ap.parse_args()
     windows_inputs = (args.clap_file, args.clap_source_dir, args.standalone_file)
@@ -73,7 +74,12 @@ def main() -> int:
     if not vst3.is_dir():
         raise FileNotFoundError(f"Missing VST3 bundle directory: {vst3}")
 
-    entries: list[tuple[str, bytes, int]] = []
+    fonts = repo / "plugin" / "Resources" / "fonts"
+    entries: list[tuple[str, bytes, int]] = [
+        ("licenses/SoundDetox-AGPL.txt", (repo / "LICENSE").read_bytes(), 0o644),
+        ("licenses/Lilex-OFL.txt", (fonts / "Lilex-OFL.txt").read_bytes(), 0o644),
+        ("licenses/Unbounded-OFL.txt", (fonts / "OFL.txt").read_bytes(), 0o644),
+    ]
     _collect_bundle_entries(vst3, "Sound Detox.vst3", entries)
 
     if args.out_rc is not None:
@@ -141,7 +147,8 @@ def main() -> int:
             "#define WIN32_LEAN_AND_MEAN\n"
             "#include <windows.h>\n\n"
             "VS_VERSION_INFO VERSIONINFO\n"
-            "FILEVERSION  1,0,0,0\n"
+            f"FILEVERSION  {args.version.replace('.', ',')},0\n"
+            f"PRODUCTVERSION  {args.version.replace('.', ',')},0\n"
             "BEGIN\n"
             "  BLOCK \"StringFileInfo\"\n"
             "  BEGIN\n"
@@ -149,9 +156,9 @@ def main() -> int:
             "    BEGIN\n"
             "      VALUE \"CompanyName\",  \"lil grass block\\0\"\n"
             "      VALUE \"FileDescription\",  \"Sound Detox Setup\\0\"\n"
-            "      VALUE \"FileVersion\",  \"1.0.0\\0\"\n"
+            f'      VALUE "FileVersion",  "{args.version}\\0"\n'
             "      VALUE \"ProductName\",  \"Sound Detox Setup\\0\"\n"
-            "      VALUE \"ProductVersion\",  \"1.0.0\\0\"\n"
+            f'      VALUE "ProductVersion",  "{args.version}\\0"\n'
             "    END\n"
             "  END\n\n"
             "  BLOCK \"VarFileInfo\"\n"

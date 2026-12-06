@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,15 @@ const juce::StringArray kLegacyBundleNames { "Serum Finder.vst3", "Serum Finder 
 #if JUCE_WINDOWS
 constexpr auto kClapName = "Sound Detox.clap";
 constexpr auto kStandaloneName = "SoundDetox.exe";
+constexpr auto kWindowsVst3Binary = "Sound Detox.vst3/Contents/x86_64-win/Sound Detox.vst3";
+constexpr auto kConverterPath = "tools/flp-extract-fxp.exe";
+
+struct PayloadStaging
+{
+    const juce::File directory = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                     .getChildFile("SoundDetoxSetup-" + juce::Uuid().toString());
+    ~PayloadStaging() { directory.deleteRecursively(); }
+};
 #endif
 
 struct LibraryFolder
@@ -68,6 +78,8 @@ struct DetectedEnv
 #endif
 #if JUCE_WINDOWS
     juce::File clap, standalone;
+    std::unique_ptr<PayloadStaging> payloadStaging;
+    bool preserveBackend = false;
 #endif
     juce::String s2Plugin;
     juce::Array<LibraryFolder> folders;
@@ -185,8 +197,10 @@ void fixMacBundlePermissions(const juce::File& bundleDir)
 }
 #endif
 
-bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce::String& outError)
+bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce::String& outError,
+                           bool binariesOnly = false)
 {
+    juce::ignoreUnused(binariesOnly);
     if (zip.getNumEntries() <= 0)
     {
         outError = "Embedded installer payload archive is empty or corrupted.";
@@ -194,9 +208,10 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
     }
 
 #if JUCE_WINDOWS
-    if (zip.getIndexOfFileName(kClapName) < 0 || zip.getIndexOfFileName(kStandaloneName) < 0)
+    if (zip.getIndexOfFileName(kWindowsVst3Binary) < 0 || zip.getIndexOfFileName(kClapName) < 0
+        || zip.getIndexOfFileName(kStandaloneName) < 0)
     {
-        outError = "Embedded installer payload is missing the CLAP or standalone app.";
+        outError = "Embedded installer payload is missing the VST3, CLAP or standalone app.";
         return false;
     }
 #endif
@@ -219,6 +234,9 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         }
     }
 
+#if JUCE_WINDOWS
+    const bool keepConverter = targetDir.getChildFile(kConverterPath).exists();
+#endif
     const auto installedVersionFile = targetDir.getChildFile("payload_version.txt");
     const bool alreadyUpToDate = embeddedVersion.isNotEmpty()
         && installedVersionFile.existsAsFile()
@@ -228,6 +246,7 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             || targetDir.getChildFile("tools/flp-extract-fxp.exe").existsAsFile())
         && targetDir.getChildFile("Sound Detox.vst3").isDirectory()
 #if JUCE_WINDOWS
+        && targetDir.getChildFile(kWindowsVst3Binary).existsAsFile()
         && targetDir.getChildFile(kClapName).existsAsFile()
         && targetDir.getChildFile(kStandaloneName).existsAsFile()
 #endif
@@ -272,7 +291,16 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
                 || entry->filename == kClapName || entry->filename == kStandaloneName
 #endif
             );
-        const auto resUnpack = zip.uncompressEntry(i, isStagedBinary ? stageDir : targetDir, true);
+#if JUCE_WINDOWS
+        if (entry == nullptr || (binariesOnly && !isStagedBinary)
+            || (keepConverter && entry->filename.startsWith("tools/flp-extract-fxp")))
+            continue;
+        // Do not replace a converter created between the check above and extraction.
+        const bool overwrite = entry->filename != kConverterPath;
+#else
+        const bool overwrite = true;
+#endif
+        const auto resUnpack = zip.uncompressEntry(i, isStagedBinary ? stageDir : targetDir, overwrite);
         if (resUnpack.failed())
         {
             stageDir.deleteRecursively();
@@ -322,6 +350,10 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
     }
     stageDir.deleteRecursively();
 
+#if JUCE_WINDOWS
+    if (binariesOnly)
+        return true;
+#endif
     if (verIdx >= 0)
     {
         const auto resVer = zip.uncompressEntry(verIdx, targetDir, true);
@@ -334,11 +366,19 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
     return true;
 }
 
-bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& outError)
+#if JUCE_WINDOWS
+HRSRC findWindowsPayload()
 {
+    return FindResourceW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10)); // RT_RCDATA
+}
+#endif
+
+bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& outError, bool binariesOnly = false)
+{
+    juce::ignoreUnused(binariesOnly);
 #if JUCE_WINDOWS
     HMODULE mod = GetModuleHandleW(nullptr);
-    HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));  // RT_RCDATA
+    HRSRC res = findWindowsPayload();
     if (res == nullptr)
         return false;
     const DWORD size = SizeofResource(mod, res);
@@ -352,7 +392,7 @@ bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& o
 
     juce::MemoryInputStream memStream(raw, (size_t) size, false);
     juce::ZipFile zip(memStream);
-    return extractPayloadFromZip(zip, targetDir, outError);
+    return extractPayloadFromZip(zip, targetDir, outError, binariesOnly);
 #elif JUCE_MAC
     auto resZip = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
                       .getParentDirectory()
@@ -368,7 +408,7 @@ bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& o
 #endif
 }
 
-juce::File findProjectRoot(juce::String& outExtractError)
+juce::File findNearbyProjectRoot()
 {
     auto dir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
     for (int i = 0; i < 8; ++i)
@@ -381,12 +421,7 @@ juce::File findProjectRoot(juce::String& outExtractError)
         dir = parent;
     }
     auto cwd = juce::File::getCurrentWorkingDirectory();
-    if (isRepoRoot(cwd))
-        return cwd;
-
-    auto standalone = getStandaloneRoot();
-    extractEmbeddedPayloadIfNeeded(standalone, outExtractError);
-    return standalone;
+    return isRepoRoot(cwd) ? cwd : juce::File();
 }
 
 juce::File resolveConfigPath(const juce::File& projectRoot, const juce::String& path)
@@ -395,6 +430,50 @@ juce::File resolveConfigPath(const juce::File& projectRoot, const juce::String& 
         return juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile(path.substring(2));
     return projectRoot.getChildFile(path);
 }
+
+#if JUCE_WINDOWS
+juce::File findPreservableBackend()
+{
+    const auto discovery = juce::JSON::parse(appDataDir().getChildFile("backend.json"));
+    if (!discovery.isObject())
+        return {};
+
+    const auto absoluteFile = [](const juce::var& value) {
+        const auto path = value.toString();
+        return juce::File::isAbsolutePath(path) ? juce::File(path) : juce::File();
+    };
+    const auto root = absoluteFile(discovery["project_root"]);
+    if (!root.isDirectory() || !isRepoRoot(root))
+        return {};
+
+    const auto python = absoluteFile(discovery["python_exe"]);
+    const auto windowless = discovery["pythonw_exe"].toString();
+    const auto server = absoluteFile(discovery["server_script"]);
+    const auto port = static_cast<int>(discovery["port"]);
+    if (server != root.getChildFile("server.py") || python != getVenvPython(root)
+        || !python.existsAsFile() || (windowless.isNotEmpty() && !absoluteFile(discovery["pythonw_exe"]).existsAsFile())
+        || !root.getChildFile("index_library.py").existsAsFile() || !root.getChildFile("config.py").existsAsFile()
+        || discovery["host"].toString().trim().isEmpty() || port < 1 || port > 65535)
+        return {};
+
+    const auto config = juce::JSON::parse(root.getChildFile("config.json"));
+    if (!config.isObject())
+        return {};
+
+    const auto indexOverride = juce::SystemStats::getEnvironmentVariable("SERUM_INDEX_DIR", {}).trim();
+    const auto configuredIndex = config["index_dir"].toString().trim();
+    const auto indexDir = resolveConfigPath(root, indexOverride.isNotEmpty() ? indexOverride
+                                                : configuredIndex.isNotEmpty() ? configuredIndex : "data/index");
+    // Check the persistent database without opening SQLite (which can recover or create sidecars).
+    juce::FileInputStream db(indexDir.getChildFile("presets.db"));
+    constexpr char sqliteHeader[] = "SQLite format 3";
+    char header[sizeof(sqliteHeader)] {};
+    if (!db.openedOk() || db.getTotalLength() < 100 || db.read(header, (int) sizeof(header)) != (int) sizeof(header)
+        || std::memcmp(header, sqliteHeader, sizeof(header)) != 0)
+        return {};
+    return root;
+}
+#endif
 
 bool isSerum2Plugin(const juce::File& file)
 {
@@ -422,10 +501,50 @@ juce::File findDocsSubdir(const juce::String& relative)
     return od.isDirectory() ? od : juce::File();
 }
 
-DetectedEnv detectEnvironment()
+DetectedEnv detectEnvironment(bool requireExistingBackend = false)
 {
     DetectedEnv env;
-    env.projectRoot = findProjectRoot(env.extractError);
+    const auto nearbyRoot = findNearbyProjectRoot();
+    auto binaryRoot = nearbyRoot;
+#if JUCE_WINDOWS
+    bool embeddedBinaries = false;
+    env.projectRoot = findPreservableBackend();
+    env.preserveBackend = env.projectRoot.isDirectory();
+    if (requireExistingBackend && !env.preserveBackend)
+    {
+        env.extractError = "Upgrade requires an existing backend with a valid discovery file, config, Python and index.";
+        return env;
+    }
+#else
+    juce::ignoreUnused(requireExistingBackend);
+#endif
+    if (env.projectRoot == juce::File())
+        env.projectRoot = nearbyRoot;
+    if (env.projectRoot == juce::File())
+    {
+        env.projectRoot = getStandaloneRoot();
+        binaryRoot = env.projectRoot;
+#if JUCE_WINDOWS
+        embeddedBinaries = extractEmbeddedPayloadIfNeeded(binaryRoot, env.extractError);
+#else
+        extractEmbeddedPayloadIfNeeded(binaryRoot, env.extractError);
+#endif
+    }
+#if JUCE_WINDOWS
+    else if (findWindowsPayload() != nullptr)
+    {
+        // A release EXE has its own binaries even when discovery points at a checkout
+        // with older builds, or when that checkout happens to be the working directory.
+        env.payloadStaging = std::make_unique<PayloadStaging>();
+        binaryRoot = env.payloadStaging->directory;
+        embeddedBinaries = extractEmbeddedPayloadIfNeeded(binaryRoot, env.extractError, true);
+    }
+    else if (binaryRoot == juce::File())
+    {
+        env.extractError = "No embedded app payload or local build found next to the installer or in its working directory.";
+        return env;
+    }
+#endif
 
     auto localDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
 #if JUCE_MAC
@@ -467,8 +586,8 @@ DetectedEnv detectEnvironment()
             break;
         }
 #else
-    auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Sound Detox.vst3");
-    auto synthInRoot = env.projectRoot.getChildFile("Sound Detox.vst3");
+    auto synthInBuild = binaryRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Sound Detox.vst3");
+    auto synthInRoot = binaryRoot.getChildFile("Sound Detox.vst3");
     auto synthInLocal = localDir.getChildFile("Sound Detox.vst3");
     env.synthVst3 = synthInBuild.exists() ? synthInBuild
                   : (synthInRoot.exists() ? synthInRoot : synthInLocal);
@@ -477,8 +596,10 @@ DetectedEnv detectEnvironment()
     const auto artefacts = synthInBuild.getParentDirectory().getParentDirectory();
     const auto clapInBuild = artefacts.getChildFile("CLAP").getChildFile(kClapName);
     const auto standaloneInBuild = artefacts.getChildFile("Standalone").getChildFile(kStandaloneName);
-    env.clap = clapInBuild.existsAsFile() ? clapInBuild : env.projectRoot.getChildFile(kClapName);
-    env.standalone = standaloneInBuild.existsAsFile() ? standaloneInBuild : env.projectRoot.getChildFile(kStandaloneName);
+    if (embeddedBinaries)
+        env.synthVst3 = synthInRoot;
+    env.clap = !embeddedBinaries && clapInBuild.existsAsFile() ? clapInBuild : binaryRoot.getChildFile(kClapName);
+    env.standalone = !embeddedBinaries && standaloneInBuild.existsAsFile() ? standaloneInBuild : binaryRoot.getChildFile(kStandaloneName);
 #endif
 
     auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
@@ -816,8 +937,10 @@ struct LockingProcess
     juce::String name;
 };
 
-juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir)
+juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir, bool* completed = nullptr)
 {
+    if (completed != nullptr)
+        *completed = false;
     juce::Array<LockingProcess> result;
 #if JUCE_WINDOWS
     juce::StringArray filePaths;
@@ -840,7 +963,11 @@ juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir
     for (const auto& n : kLegacyBundleNames)
         collectFiles(n);
     if (filePaths.isEmpty())
+    {
+        if (completed != nullptr)
+            *completed = true;
         return result;
+    }
 
     DWORD session = 0;
     WCHAR sessionKey[CCH_RM_SESSION_KEY + 1] = {};
@@ -861,13 +988,17 @@ juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir
     {
         UINT needed = 0, count = 0;
         DWORD reasons = RmRebootReasonNone;
-        DWORD rc = RmGetList(session, &needed, &count, nullptr, &reasons);
+        const DWORD rc = RmGetList(session, &needed, &count, nullptr, &reasons);
+        if (rc == ERROR_SUCCESS && completed != nullptr)
+            *completed = true;
         if (rc == ERROR_MORE_DATA && needed > 0)
         {
             std::vector<RM_PROCESS_INFO> infos(needed);
             count = needed;
             if (RmGetList(session, &needed, &count, infos.data(), &reasons) == ERROR_SUCCESS)
             {
+                if (completed != nullptr)
+                    *completed = true;
                 const DWORD selfPid = GetCurrentProcessId();
                 for (UINT i = 0; i < count; ++i)
                 {
@@ -1016,8 +1147,10 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
 
 // Removes `names` from targetDir and copies `sources` into it, elevating only when needed.
 bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sources, const juce::StringArray& removeNames,
-                 juce::String& outError, const juce::String& extraElevatedCommands = {}, bool* outInUse = nullptr)
+                 juce::String& outError, const juce::String& extraElevatedCommands = {}, bool* outInUse = nullptr,
+                 bool allowElevation = true)
 {
+    juce::ignoreUnused(allowElevation);
     if (outInUse != nullptr)
         *outInUse = false;
 
@@ -1060,6 +1193,12 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
             runElevatedBatchScript(extraElevatedCommands, ignoredErr);
         }
         return true;
+    }
+
+    if (!allowElevation)
+    {
+        outError = "Upgrade cannot write to " + targetDir.getFullPathName() + ". Run with sufficient permissions.";
+        return false;
     }
 
     juce::String bat;
@@ -1148,8 +1287,10 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
 
 bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
                     const juce::String& s2Plugin, const juce::Array<LibraryFolder>& folders, juce::String& outMessage,
-                    bool allowDefenderCfa = true, bool* outInUse = nullptr)
+                    bool allowDefenderCfa = true, bool* outInUse = nullptr,
+                    bool setupChanged = false, bool upgradeOnly = false)
 {
+    juce::ignoreUnused(setupChanged, upgradeOnly);
     if (outInUse != nullptr)
         *outInUse = false;
     if (env.extractError.isNotEmpty())
@@ -1157,12 +1298,32 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         outMessage = env.extractError;
         return false;
     }
+#if JUCE_WINDOWS
+    if (env.preserveBackend && findPreservableBackend() != env.projectRoot)
+    {
+        outMessage = "The existing backend changed or is no longer available. Restart Setup and check your backend.";
+        return false;
+    }
+    if (upgradeOnly && (!env.preserveBackend || !targetVst3Dir.getChildFile(kPluginBundleNames[0]).exists()))
+    {
+        outMessage = "Upgrade requires an existing Sound Detox VST3 at " + targetVst3Dir.getFullPathName();
+        return false;
+    }
+    // Check the bundle contents, not just the presence of the source directory.
+    if (!env.synthVst3.getChildFile("Contents/x86_64-win/Sound Detox.vst3").existsAsFile())
+#else
     if (!env.synthVst3.exists())
+#endif
     {
         outMessage = "Plugin build not found: " + env.synthVst3.getFullPathName();
         return false;
     }
 #if JUCE_WINDOWS
+    if (env.synthVst3 == targetVst3Dir.getChildFile(env.synthVst3.getFileName()))
+    {
+        outMessage = "The install destination contains the source VST3 bundle. Choose a different destination.";
+        return false;
+    }
     for (const auto& source : { env.clap, env.standalone })
         if (!source.existsAsFile())
         {
@@ -1171,12 +1332,30 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         }
     if (!checkWindowsAppFiles(outMessage))
         return false;
+    bool lockCheckCompleted = false;
+    if (!findLockingProcesses(targetVst3Dir, &lockCheckCompleted).isEmpty())
+    {
+        if (outInUse != nullptr)
+            *outInUse = true;
+        outMessage = upgradeOnly ? juce::String("Sound Detox.vst3 is in use. Close the DAW and retry.")
+                                 : formatInUseMessage(targetVst3Dir);
+        return false;
+    }
+    if (upgradeOnly && !lockCheckCompleted)
+    {
+        outMessage = "Could not check whether Sound Detox.vst3 is in use; no apps were updated.";
+        return false;
+    }
 #endif
 
     juce::String err;
-    if (!writeBackendDiscovery(env.projectRoot, err) ||
-        (env.projectRoot.getChildFile("server.py").existsAsFile() &&
-         !writeProjectConfig(env.projectRoot, s2Plugin, folders, err)))
+    if (
+#if JUCE_WINDOWS
+        !env.preserveBackend &&
+#endif
+        (!writeBackendDiscovery(env.projectRoot, err) ||
+         (env.projectRoot.getChildFile("server.py").existsAsFile() &&
+          !writeProjectConfig(env.projectRoot, s2Plugin, folders, err))))
     {
         outMessage = err;
         return false;
@@ -1185,8 +1364,9 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
     juce::StringArray removeNames(kPluginBundleNames);
     removeNames.addArray(kLegacyBundleNames);
 #if JUCE_WINDOWS
-    const juce::String cfaCmd = allowDefenderCfa ? buildDefenderCfaBatchLine(env.projectRoot) : juce::String();
-    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd, outInUse))
+    const juce::String cfaCmd = allowDefenderCfa && !upgradeOnly && (!env.preserveBackend || setupChanged)
+        ? buildDefenderCfaBatchLine(env.projectRoot) : juce::String();
+    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd, outInUse, !upgradeOnly))
     {
         outMessage = err;
         return false;
@@ -1206,7 +1386,11 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         outMessage = "Could not create the Start menu shortcut at " + shortcut.getFullPathName();
         return false;
     }
+    if (env.preserveBackend && setupChanged && !writeProjectConfig(env.projectRoot, s2Plugin, folders, outMessage))
+        return false;
     outMessage = "VST3, CLAP and Standalone installed";
+    if (env.preserveBackend && !setupChanged)
+        outMessage += "; existing backend, library settings and index kept";
     return true;
 #elif JUCE_MAC
     juce::ignoreUnused(allowDefenderCfa);
@@ -1515,7 +1699,31 @@ const sf::Palette& paletteOf(const juce::Component& c)
 
 void styleButton(juce::Button& b, const juce::String& role) { b.getProperties().set(sf::kRole, role); }
 
-juce::Font uiFont(float size, bool bold = false) { return juce::Font(juce::FontOptions(size, bold ? juce::Font::bold : juce::Font::plain)); }
+void drawPane(juce::Graphics& g, juce::Rectangle<int> r, juce::Colour fill, juce::Colour line)
+{
+    g.setColour(fill);
+    g.fillRect(r);
+    g.setColour(line);
+    g.drawRect(r, 1);
+}
+
+void drawStatusStrip(juce::Graphics& g, const sf::Palette& p, juce::Rectangle<int> r, juce::Colour status)
+{
+    drawPane(g, r, p.surface, p.border);
+    g.setColour(status);
+    g.fillRect(r.removeFromLeft(2));
+}
+
+void drawCheck(juce::Graphics& g, juce::Rectangle<int> r, juce::Colour colour, float size)
+{
+    const auto c = r.toFloat().getCentre();
+    juce::Path tick;
+    tick.startNewSubPath(c.x - size * 0.55f, c.y);
+    tick.lineTo(c.x - size * 0.15f, c.y + size * 0.4f);
+    tick.lineTo(c.x + size * 0.6f, c.y - size * 0.45f);
+    g.setColour(colour);
+    g.strokePath(tick, juce::PathStrokeType(size * 0.19f));
+}
 
 // One "label: path  [Change]" line with a found / missing dot.
 class PathRow : public juce::Component
@@ -1544,13 +1752,16 @@ public:
         auto r = getLocalBounds().withTrimmedRight(changeBtn.getWidth() + 10);
         const bool ok = path.isNotEmpty() && (isFolder ? juce::File(path).isDirectory() : juce::File(path).exists());
         g.setColour(ok ? p.success : p.warning);
-        g.fillEllipse((float) r.getX(), r.getCentreY() - 4.0f, 8.0f, 8.0f);
-        r.removeFromLeft(18);
+        g.fillRect(r.getX(), r.getCentreY() - 3, 6, 6);
+        r.removeFromLeft(16);
         g.setColour(p.text);
-        g.setFont(uiFont(14.0f, true));
+        g.setFont(sf::font(14.0f, true));
         g.drawText(caption, r.removeFromLeft(110), juce::Justification::centredLeft);
+        auto field = r.reduced(0, 3);
+        drawPane(g, field, p.surfaceAlt, p.border);
+        r = field.reduced(8, 0);
         g.setColour(ok ? p.muted : p.warning);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         g.drawText(ok ? path : (path.isEmpty() ? "Not found - click Change" : "Missing: " + path), r,
                    juce::Justification::centredLeft, true);
     }
@@ -1597,26 +1808,27 @@ public:
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
+        auto row = getLocalBounds().reduced(1, 0);
         g.setColour(p.surfaceAlt);
-        g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(0, 2), 8.0f);
+        g.fillRect(row);
+        g.setColour(p.border);
+        g.fillRect(row.removeFromBottom(1));
 
-        // folder glyph
-        auto icon = juce::Rectangle<float>(14.0f, getHeight() * 0.5f - 10.0f, 24.0f, 20.0f);
-        g.setColour(p.accent.withAlpha(0.85f));
-        juce::Path folderPath;
-        folderPath.addRoundedRectangle(icon.getX(), icon.getY() + 4.0f, icon.getWidth(), icon.getHeight() - 4.0f, 3.0f);
-        folderPath.addRoundedRectangle(icon.getX(), icon.getY(), icon.getWidth() * 0.45f, 8.0f, 2.0f);
-        g.fillPath(folderPath);
+        const auto y = row.getCentreY();
+        g.setColour(p.secondary);
+        g.fillRect(15, y - 9, 8, 1);
+        g.fillRect(15, y - 8, 1, 3);
+        g.drawRect(15, y - 5, 23, 13, 1);
 
         auto r = getLocalBounds().reduced(12, 4).withTrimmedLeft(40).withTrimmedRight(40);
         auto countArea = r.removeFromRight(200);
         const bool exists = folder.resolvedPath.isDirectory();
         g.setColour(p.text);
-        g.setFont(uiFont(14.0f, true));
+        g.setFont(sf::font(14.0f, true));
         g.drawText(folder.name.isNotEmpty() ? folder.name : folder.resolvedPath.getFileName(),
                    r.removeFromTop(r.getHeight() / 2), juce::Justification::bottomLeft, true);
         g.setColour(exists ? p.muted : p.warning);
-        g.setFont(uiFont(12.0f));
+        g.setFont(sf::font(12.0f));
         g.drawText(exists ? folder.path : "Folder not found: " + folder.path, r, juce::Justification::topLeft, true);
 
         g.setColour(p.muted);
@@ -1652,39 +1864,33 @@ public:
     {
         const auto& p = paletteOf(*this);
         const juce::StringArray names { "Setup", "Install & index", "Done" };
-        const float w = (float) getWidth() / names.size();
+        auto r = getLocalBounds();
         for (int i = 0; i < names.size(); ++i)
         {
-            const float cx = w * i + 16.0f;
-            const float cy = getHeight() * 0.5f;
+            auto tab = r.removeFromLeft(r.getWidth() / (names.size() - i));
             const bool done = i < step, active = i == step;
-            if (i > 0)
-            {
-                const float prevCx = w * (i - 1) + 16.0f;
-                const float lineStart = prevCx + 18.0f + uiFont(14.0f, i - 1 == step).getStringWidthFloat(names[i - 1]) + 12.0f;
-                g.setColour(i <= step ? p.accent : p.border);
-                g.fillRoundedRectangle(lineStart, cy - 1.0f, juce::jmax(0.0f, cx - 20.0f - lineStart), 2.0f, 1.0f);
-            }
-            g.setColour(done ? p.success : (active ? p.accent : p.surfaceAlt));
-            g.fillEllipse(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f);
+            g.setColour(p.border);
+            g.fillRect(tab.removeFromRight(1));
+            g.setColour(active ? p.accent : p.border);
+            g.fillRect(tab.removeFromBottom(1));
+            g.setColour(active ? p.surface : p.bg);
+            g.fillRect(tab);
+
+            auto row = tab.reduced(14, 0);
+            const auto badge = row.removeFromLeft(24).withSizeKeepingCentre(24, 22);
+            const auto signal = done ? p.secondary : active ? p.accent : p.muted;
+            drawPane(g, badge, p.surfaceAlt, done || active ? signal : p.border);
             if (done)
-            {
-                juce::Path tick;
-                tick.startNewSubPath(cx - 5.0f, cy);
-                tick.lineTo(cx - 1.5f, cy + 4.0f);
-                tick.lineTo(cx + 5.5f, cy - 4.0f);
-                g.setColour(p.dark ? p.bg : juce::Colours::white);
-                g.strokePath(tick, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            }
+                drawCheck(g, badge, signal, 10.0f);
             else
             {
-                g.setColour(active ? p.accentText : p.muted);
-                g.setFont(uiFont(13.0f, true));
-                g.drawText(juce::String(i + 1), juce::Rectangle<float>(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f), juce::Justification::centred);
+                g.setColour(signal);
+                g.setFont(sf::font(12.0f, true));
+                g.drawText(juce::String(i + 1).paddedLeft('0', 2), badge, juce::Justification::centred);
             }
             g.setColour(active ? p.text : p.muted);
-            g.setFont(uiFont(14.0f, active));
-            g.drawText(names[i], juce::Rectangle<float>(cx + 18.0f, 0.0f, 110.0f, (float) getHeight()), juce::Justification::centredLeft);
+            g.setFont(sf::font(14.0f, active));
+            g.drawText(names[i], row.withTrimmedLeft(10), juce::Justification::centredLeft, true);
         }
     }
 
@@ -1696,13 +1902,13 @@ void drawSectionTitle(juce::Graphics& g, const sf::Palette& p, juce::Rectangle<i
                       const juce::String& hint = {})
 {
     g.setColour(p.text);
-    g.setFont(uiFont(15.0f, true));
+    g.setFont(sf::font(15.0f, true));
     g.drawText(title, r, juce::Justification::centredLeft);
     if (hint.isNotEmpty())
     {
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
-        g.drawText(hint, r.withTrimmedLeft((int) uiFont(15.0f, true).getStringWidthFloat(title) + 12), juce::Justification::centredLeft, true);
+        g.setFont(sf::font(13.0f));
+        g.drawText(hint, r.withTrimmedLeft(juce::roundToInt(juce::GlyphArrangement::getStringWidth(sf::font(15.0f, true), title)) + 12), juce::Justification::centredLeft, true);
     }
 }
 
@@ -2140,15 +2346,11 @@ public:
                                                                  : (state == PythonEnvJob::State::Unknown ? p.muted : p.warning));
         if (state == PythonEnvJob::State::Failed && !isBusy)
             col = p.danger;
-        auto r = getLocalBounds().toFloat();
-        g.setColour(col.withAlpha(p.dark ? 0.12f : 0.12f));
-        g.fillRoundedRectangle(r, 10.0f);
-        g.setColour(col);
-        g.fillRoundedRectangle(r.removeFromLeft(4.0f), 2.0f);
+        drawStatusStrip(g, p, getLocalBounds(), col);
 
         auto t = textArea;
         g.setColour(p.text);
-        g.setFont(uiFont(14.0f, true));
+        g.setFont(sf::font(14.0f, true));
         auto title = text;
         if (isBusy)
         {
@@ -2158,7 +2360,7 @@ public:
         }
         g.drawText(title, t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
         g.setColour(p.muted);
-        g.setFont(uiFont(12.5f));
+        g.setFont(sf::font(12.5f));
         auto sub = detail.isNotEmpty() ? detail
                                        : (state == PythonEnvJob::State::NoPython
 #if JUCE_MAC
@@ -2223,6 +2425,10 @@ public:
     {
         env = detectEnvironment();
         mergeExistingConfig(env);
+#if JUCE_WINDOWS
+        if (env.preserveBackend)
+            originalFolders = env.folders;
+#endif
         s2Row.setPath(env.s2Plugin);
         vst3Row.setPath(env.defaultVst3Dir);
         s2Row.onChange = [this] {
@@ -2252,7 +2458,7 @@ public:
             addAndMakeVisible(c);
 
         folderList.setModel(this);
-        folderList.setRowHeight(52);
+        folderList.setRowHeight(44);
         addAndMakeVisible(folderList);
 
         styleButton(addFolderBtn, sf::kGhost);
@@ -2268,6 +2474,7 @@ public:
         addAndMakeVisible(uninstallBtn);
 
         errorLabel.setColour(juce::Label::textColourId, juce::Colours::transparentBlack);
+        errorLabel.setFont(sf::font(13.0f));
         errorLabel.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(errorLabel);
 
@@ -2310,6 +2517,16 @@ public:
     juce::String s2Plugin() const { return s2Row.getPath(); }
     juce::File vst3Dir() const { return juce::File(vst3Row.getPath()); }
     const juce::Array<LibraryFolder>& folders() const { return env.folders; }
+#if JUCE_WINDOWS
+    bool librarySettingsChanged() const
+    {
+        return s2Plugin() != env.s2Plugin
+            || !std::equal(originalFolders.begin(), originalFolders.end(), env.folders.begin(), env.folders.end(),
+                           [](const LibraryFolder& a, const LibraryFolder& b) {
+                               return a.name == b.name && a.path == b.path && a.source == b.source && a.enabled == b.enabled;
+                           });
+    }
+#endif
     bool allowDefenderCfa() const
     {
 #if JUCE_WINDOWS
@@ -2364,7 +2581,7 @@ public:
         drawSectionTitle(g, p, pluginsTitle, "Preset renderer", "Serum 2 is required for presets, not for samples");
         drawSectionTitle(g, p, foldersTitle, "Libraries", "");
         g.setColour(p.muted);
-        g.setFont(uiFont(12.0f));
+        g.setFont(sf::font(12.0f));
         g.drawFittedText("Optional .fxp support: set SOUND_DETOX_FXP_CONVERTER to your flp-extract-fxp executable before launch.",
                          converterHintArea, juce::Justification::centredLeft, 2);
 #if JUCE_MAC
@@ -2375,20 +2592,20 @@ public:
         if (env.folders.isEmpty())
         {
             g.setColour(p.muted);
-            g.setFont(uiFont(13.0f));
+            g.setFont(sf::font(13.0f));
             g.drawText("Add sample or preset folders now, or add them later in the plugin.",
                        folderList.getBounds(), juce::Justification::centred);
         }
 
         g.setColour(p.warning);
-        g.setFont(uiFont(12.5f));
+        g.setFont(sf::font(12.5f));
         g.drawText("If your DAW or Sound Detox is open, close it before installing - leaving it open can cause bugs.",
                    dawHintArea, juce::Justification::centredLeft, true);
 
         g.setColour(p.border);
         g.fillRect(footerLine);
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         g.drawText(summaryText(), summaryArea, juce::Justification::centredRight, true);
     }
 
@@ -2600,6 +2817,9 @@ private:
         showStatus(summary, ok);
     }
 
+#if JUCE_WINDOWS
+    juce::Array<LibraryFolder> originalFolders;
+#endif
     PathRow s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::Array<FolderSummary> folderSummaries;
@@ -2689,10 +2909,10 @@ public:
         auto r = getLocalBounds().reduced(28, 18);
 
         g.setColour(p.text);
-        g.setFont(uiFont(22.0f, true));
+        g.setFont(sf::font(22.0f, true));
         g.drawText(paused ? "Indexing paused" : "Indexing your libraries", r.removeFromTop(34), juce::Justification::centredLeft);
         g.setColour(p.muted);
-        g.setFont(uiFont(14.0f));
+        g.setFont(sf::font(14.0f));
         g.drawFittedText("Samples are analysed directly. Presets are rendered through Serum 2 before analysis. "
                          "The plugin uses these fingerprints to find similar sounds.",
                          r.removeFromTop(44), juce::Justification::topLeft, 2);
@@ -2700,16 +2920,13 @@ public:
 
         // Warning banner
         auto banner = r.removeFromTop(54);
-        g.setColour(p.warning.withAlpha(p.dark ? 0.12f : 0.14f));
-        g.fillRoundedRectangle(banner.toFloat(), 10.0f);
-        g.setColour(p.warning);
-        g.fillRoundedRectangle(banner.removeFromLeft(4).toFloat(), 2.0f);
+        drawStatusStrip(g, p, banner, p.warning);
         g.setColour(p.text);
-        g.setFont(uiFont(14.0f, true));
+        g.setFont(sf::font(14.0f, true));
         auto bt = banner.reduced(14, 8);
         g.drawText("Keep this window open until indexing finishes.", bt.removeFromTop(19), juce::Justification::centredLeft);
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         g.drawText("Only indexed sounds are searchable. You can pause and resume at any time.", bt,
                    juce::Justification::centredLeft, true);
         r.removeFromTop(22);
@@ -2726,7 +2943,7 @@ public:
                 tick.startNewSubPath(dot.getX() + 6.0f, dot.getCentreY());
                 tick.lineTo(dot.getX() + 9.5f, dot.getCentreY() + 4.0f);
                 tick.lineTo(dot.getRight() - 5.5f, dot.getCentreY() - 4.0f);
-                g.setColour(p.dark ? p.bg : juce::Colours::white);
+                g.setColour(p.dark ? p.bg : p.surface);
                 g.strokePath(tick, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
             else if (state == 1)
@@ -2742,10 +2959,10 @@ public:
             }
             row.removeFromLeft(36);
             g.setColour(state == 0 ? p.muted : p.text);
-            g.setFont(uiFont(15.0f, state == 1));
+            g.setFont(sf::font(15.0f, state == 1));
             g.drawText(title, row.removeFromTop(24), juce::Justification::centredLeft);
             g.setColour(p.muted);
-            g.setFont(uiFont(13.0f));
+            g.setFont(sf::font(13.0f));
             g.drawText(detail, row.removeFromTop(18), juce::Justification::centredLeft, true);
         };
         const bool finished = last.done;
@@ -2765,15 +2982,15 @@ public:
         r.removeFromTop(10);
         auto info = r.removeFromTop(20);
         g.setColour(p.text);
-        g.setFont(uiFont(13.0f, true));
+        g.setFont(sf::font(13.0f, true));
         g.drawText(progress >= 0.0 ? juce::String(juce::roundToInt(progress * 100.0)) + "%" : "", info, juce::Justification::centredLeft);
         const bool halted = paused || pausing;
         g.setColour(halted ? p.warning : p.muted);
-        g.setFont(uiFont(13.0f, halted));
+        g.setFont(sf::font(13.0f, halted));
         g.drawText(pausing ? u8("Pausing\xe2\x80\xa6") : (paused ? "Paused" : etaText), info, juce::Justification::centredRight);
         auto cur = r.removeFromTop(20);
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         if (errorText.isEmpty() && !halted)
             g.drawText(last.current, cur, juce::Justification::centredLeft, true);
         r.removeFromTop(6);
@@ -2787,12 +3004,9 @@ public:
         {
             // yellow status strip, same style as the banner above
             auto strip = r.removeFromTop(34);
-            g.setColour(p.warning.withAlpha(p.dark ? 0.12f : 0.14f));
-            g.fillRoundedRectangle(strip.toFloat(), 8.0f);
-            g.setColour(p.warning);
-            g.fillRoundedRectangle(strip.removeFromLeft(4).toFloat(), 2.0f);
+            drawStatusStrip(g, p, strip, p.warning);
             g.setColour(p.text);
-            g.setFont(uiFont(13.0f, true));
+            g.setFont(sf::font(13.0f, true));
             g.drawText(pausing ? u8("Pausing\xe2\x80\xa6 stopping work in progress.")
                                : u8("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue."),
                        strip.reduced(12, 0), juce::Justification::centredLeft, true);
@@ -2800,7 +3014,7 @@ public:
         }
 
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         g.drawFittedText("Indexing time depends on the number of new or changed files. You can pause and resume later.",
                          r.removeFromTop(40), juce::Justification::topLeft, 2);
     }
@@ -2842,6 +3056,14 @@ public:
         addAndMakeVisible(finishBtn);
     }
 
+#if JUCE_WINDOWS
+    void showPreservedIndex()
+    {
+        summary = "Updated without changing your library settings or index.";
+        repaint();
+    }
+#endif
+
     // total > 0 means indexing was cut short with "Continue anyway".
     void setSummary(int indexed, int skipped, int total = 0)
     {
@@ -2861,30 +3083,27 @@ public:
         r.removeFromTop(16);
         auto badge = r.removeFromTop(64).withSizeKeepingCentre(64, 64).toFloat();
         g.setColour(p.success.withAlpha(0.15f));
-        g.fillEllipse(badge);
+        g.fillRect(badge);
         g.setColour(p.success);
-        g.fillEllipse(badge.reduced(10.0f));
+        g.drawRect(badge, 1.0f);
         juce::Path tick;
         tick.startNewSubPath(badge.getCentreX() - 10.0f, badge.getCentreY());
         tick.lineTo(badge.getCentreX() - 3.0f, badge.getCentreY() + 8.0f);
         tick.lineTo(badge.getCentreX() + 11.0f, badge.getCentreY() - 8.0f);
-        g.setColour(p.dark ? p.bg : juce::Colours::white);
+        g.setColour(p.success);
         g.strokePath(tick, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         r.removeFromTop(16);
 
         g.setColour(p.text);
-        g.setFont(uiFont(24.0f, true));
+        g.setFont(sf::font(24.0f, true));
         g.drawText("Sound Detox is ready", r.removeFromTop(34), juce::Justification::centred);
         g.setColour(p.muted);
-        g.setFont(uiFont(14.0f));
+        g.setFont(sf::font(14.0f));
         g.drawText(summary, r.removeFromTop(22), juce::Justification::centred);
         r.removeFromTop(26);
 
         auto card = r.removeFromTop(150).withSizeKeepingCentre(juce::jmin(520, r.getWidth()), 150);
-        g.setColour(p.surface);
-        g.fillRoundedRectangle(card.toFloat(), 12.0f);
-        g.setColour(p.border);
-        g.drawRoundedRectangle(card.toFloat().reduced(0.5f), 12.0f, 1.0f);
+        drawPane(g, card, p.surface, p.border);
         auto c = card.reduced(20, 16);
         const juce::StringArray steps {
 #if JUCE_MAC
@@ -2901,16 +3120,16 @@ public:
             auto row = c.removeFromTop(38);
             auto num = row.removeFromLeft(26).withSizeKeepingCentre(22, 22).toFloat();
             g.setColour(p.accent.withAlpha(0.18f));
-            g.fillEllipse(num);
+            g.fillRect(num);
             g.setColour(p.accent);
-            g.setFont(uiFont(12.0f, true));
+            g.setFont(sf::font(12.0f, true));
             g.drawText(juce::String(i + 1), num, juce::Justification::centred);
             g.setColour(p.text);
-            g.setFont(uiFont(14.0f));
+            g.setFont(sf::font(14.0f));
             g.drawText(steps[i], row.withTrimmedLeft(10), juce::Justification::centredLeft, true);
         }
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         g.drawText("Add or update libraries later from inside the plugin.", r.removeFromTop(40),
                    juce::Justification::centred);
     }
@@ -2983,18 +3202,12 @@ public:
         g.fillAll(juce::Colours::black.withAlpha(p.dark ? 0.55f : 0.32f));
 
         const auto c = card.toFloat();
-        juce::DropShadow(juce::Colours::black.withAlpha(p.dark ? 0.5f : 0.18f), 28, { 0, 10 })
-            .drawForRectangle(g, card);
-        g.setColour(p.surface);
-        g.fillRoundedRectangle(c, 14.0f);
-        g.setColour(p.border);
-        g.drawRoundedRectangle(c.reduced(0.5f), 14.0f, 1.0f);
+        drawPane(g, card, p.surface, p.border);
 
-        // round badge with the kind's glyph
         const auto tint = spec.kind == Kind::error ? p.danger : spec.kind == Kind::info ? p.success : p.warning;
         const auto badge = juce::Rectangle<float>(c.getX() + kPad, c.getY() + kPad, kBadge, kBadge);
         g.setColour(tint.withAlpha(p.dark ? 0.18f : 0.14f));
-        g.fillEllipse(badge);
+        g.fillRect(badge);
         g.setColour(tint);
         const auto ctr = badge.getCentre();
         if (spec.kind == Kind::info)
@@ -3012,7 +3225,7 @@ public:
         }
 
         g.setColour(p.text);
-        g.setFont(uiFont(17.0f, true));
+        g.setFont(sf::font(17.0f, true));
         g.drawText(spec.title, titleArea, juce::Justification::centredLeft, true);
 
         messageLayout().draw(g, messageArea.toFloat());
@@ -3068,7 +3281,7 @@ private:
     juce::TextLayout messageLayout(int width = -1) const
     {
         juce::AttributedString s;
-        s.append(spec.message, uiFont(14.0f), palette().muted);
+        s.append(spec.message, sf::font(14.0f), palette().muted);
         s.setLineSpacing(3.0f);
         juce::TextLayout layout;
         layout.createLayout(s, (float) (width > 0 ? width : messageArea.getWidth()));
@@ -3093,10 +3306,10 @@ private:
 class InstallerContentComponent : public juce::Component
 {
 public:
-    InstallerContentComponent() : lf(false)  // setup always opens in the light theme
+    InstallerContentComponent()
     {
         setLookAndFeel(&lf);
-        setSize(780, 700 + kHeaderH - 64);  // pages keep the height they had under the old 64 px header
+        setSize(780, 716);
 
         themeToggle.onClick = [this] {
             lf.setDark(!lf.isDark());
@@ -3159,25 +3372,25 @@ public:
         g.fillRect(header.removeFromBottom(1));
 
         auto branding = header.withTrimmedLeft(28).withTrimmedRight(80);
-        sf::Logo::drawAppIcon(g, branding.removeFromLeft(54).withSizeKeepingCentre(54, 54).toFloat());
+        sf::Logo::drawAppIcon(g, branding.removeFromLeft(42).withSizeKeepingCentre(40, 40).toFloat());
         branding.removeFromLeft(12);
         g.setColour(p.text);
-        g.setFont(uiFont(22.0f, true));
-        g.drawText("Sound Detox Setup", branding.removeFromTop(46), juce::Justification::bottomLeft);
+        g.setFont(sf::font(22.0f, true));
+        g.drawText("Sound Detox Setup", branding.removeFromTop(36), juce::Justification::bottomLeft);
         g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
+        g.setFont(sf::font(13.0f));
         g.drawText("by lil grass block", branding, juce::Justification::topLeft);
 
         g.setColour(p.border);
-        g.fillRect(0, kHeaderH + 52, getWidth(), 1);
+        g.fillRect(0, kHeaderH + kStepperH, getWidth(), 1);
     }
 
     void resized() override
     {
         auto r = getLocalBounds();
         auto header = r.removeFromTop(kHeaderH);
-        themeToggle.setBounds(header.removeFromRight(64).withSizeKeepingCentre(34, 34));
-        stepper.setBounds(r.removeFromTop(52).reduced(28, 0));
+        themeToggle.setBounds(header.removeFromRight(64).withSizeKeepingCentre(28, 28));
+        stepper.setBounds(r.removeFromTop(kStepperH).reduced(28, 0));
         r.removeFromTop(1);
         for (auto* page : std::initializer_list<juce::Component*> { &setup, &indexPage, &done })
             page->setBounds(r);
@@ -3240,7 +3453,12 @@ private:
         setup.setBusy(true);
         juce::String msg;
         bool inUse = false;
-        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s2Plugin(), setup.folders(), msg, setup.allowDefenderCfa(), &inUse);
+        bool setupChanged = false;
+#if JUCE_WINDOWS
+        setupChanged = setup.env.preserveBackend && setup.librarySettingsChanged();
+#endif
+        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s2Plugin(), setup.folders(), msg,
+                                       setup.allowDefenderCfa(), &inUse, setupChanged);
         setup.setBusy(false);
         if (!ok)
         {
@@ -3248,6 +3466,14 @@ private:
             return;
         }
         setup.clearError();
+#if JUCE_WINDOWS
+        if (setup.env.preserveBackend && !setupChanged)
+        {
+            done.showPreservedIndex();
+            showStep(2);
+            return;
+        }
+#endif
         indexPage.setInstalledTo(msg);
         showStep(1);
         startIndexing();
@@ -3307,7 +3533,11 @@ private:
         s.title = "Continue without the rest?";
         s.message = (total > 0 ? "Only " + withThousands(indexed) + " of " + withThousands(total) + " sounds are indexed. "
                                : juce::String("Indexing hasn't finished. "))
+#if JUCE_WINDOWS
+                    + "Only indexed sounds will be searchable. Resume indexing later in the plugin.";
+#else
                     + "Only indexed sounds will be searchable. Resume indexing later in the plugin or by running setup again.";
+#endif
         s.primary = "Keep indexing";
         s.secondary = "Continue anyway";
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
@@ -3388,7 +3618,8 @@ private:
     }
 
     sf::LookAndFeel lf;
-    static constexpr int kHeaderH = 80;
+    static constexpr int kHeaderH = 64;
+    static constexpr int kStepperH = 40;
 
     sf::ThemeToggle themeToggle;
     Stepper stepper;
@@ -3407,7 +3638,7 @@ class InstallerWindow : public juce::DocumentWindow
 {
 public:
     InstallerWindow()
-        : DocumentWindow("Sound Detox Setup", juce::Colours::black, DocumentWindow::closeButton | DocumentWindow::minimiseButton)
+        : DocumentWindow("Sound Detox Setup", sf::makeDarkPalette().bg, DocumentWindow::closeButton | DocumentWindow::minimiseButton)
     {
         setUsingNativeTitleBar(true);
         content = new InstallerContentComponent();
@@ -3438,17 +3669,35 @@ public:
     {
         juce::StringArray tokens;
         tokens.addTokens(commandLine, true);
-        if (tokens.contains("--silent"))
+#if JUCE_WINDOWS
+        const bool upgradeOnly = tokens.contains("--upgrade-only");
+#else
+        constexpr bool upgradeOnly = false;
+#endif
+        if (tokens.contains("--silent") || upgradeOnly)
         {
-            auto env = detectEnvironment();
-            mergeExistingConfig(env);
-            juce::String vst3Dir = env.defaultVst3Dir;
-            for (int i = 0; i < tokens.size() - 1; ++i)
-                if (tokens[i] == "--vst3-dir")
-                    vst3Dir = tokens[i + 1].unquoted();
+            juce::String upgradeDir;
+            if (upgradeOnly && !(tokens.size() == 1
+                  || (tokens.size() == 3 && tokens[0] == "--upgrade-only" && tokens[1] == "--vst3-dir"
+                      && juce::File::isAbsolutePath(upgradeDir = tokens[2].unquoted()))))
+            {
+                std::fprintf(stderr, "Usage: SoundDetoxSetup.exe --upgrade-only [--vst3-dir <absolute directory>]\n");
+                setApplicationReturnValue(1);
+                quit();
+                return;
+            }
+            auto env = detectEnvironment(upgradeOnly);
+            if (!upgradeOnly)
+                mergeExistingConfig(env);
+            juce::String vst3Dir = upgradeDir.isNotEmpty() ? upgradeDir : env.defaultVst3Dir;
+            if (!upgradeOnly)
+                for (int i = 0; i < tokens.size() - 1; ++i)
+                    if (tokens[i] == "--vst3-dir")
+                        vst3Dir = tokens[i + 1].unquoted();
             juce::String msg;
-            const bool ok = performInstall(env, juce::File(vst3Dir), env.s2Plugin, env.folders, msg);
-            std::printf("%s\n", msg.toRawUTF8());
+            const bool ok = performInstall(env, juce::File(vst3Dir), env.s2Plugin, env.folders, msg,
+                                           !upgradeOnly, nullptr, false, upgradeOnly);
+            std::fprintf(upgradeOnly && !ok ? stderr : stdout, "%s\n", msg.toRawUTF8());
             setApplicationReturnValue(ok ? 0 : 1);
             quit();
             return;

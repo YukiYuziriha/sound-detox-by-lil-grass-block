@@ -1,11 +1,10 @@
 #pragma once
 
-// Shared look for the Serum Finder plugin and SoundDetoxSetup.exe:
-// two palettes (dark / light), a LookAndFeel that draws every stock control from the
-// active palette, and the theme choice persisted in %APPDATA%/SerumFinder/ui.json so the
-// plugin remembers the user's choice (dark by default); the installer always opens light.
+// Flat Signal for the plugin and installer. Neon is the default; the plugin
+// remembers its optional light setting in %APPDATA%/SerumFinder/ui.json.
 
 #include <JuceHeader.h>
+#include <SFBinaryData.h>
 
 namespace sf
 {
@@ -13,28 +12,29 @@ struct Palette
 {
     bool dark = true;
     juce::Colour bg, surface, surfaceAlt, border, text, muted, faint;
-    juce::Colour accent, accentText, success, warning, danger, serum1, serum2;
+    juce::Colour accent, secondary, accentText, success, warning, danger, serum1, serum2;
 };
 
-// Tokyo Night and Tokyo Night Day tones.
+// Heaven Neon (plug1/source/src/VisualTheme.h).
 inline Palette makeDarkPalette()
 {
     Palette p;
     p.dark = true;
-    p.bg = juce::Colour(0xff1a1b26);
-    p.surface = juce::Colour(0xff16161e);
-    p.surfaceAlt = juce::Colour(0xff24283b);
-    p.border = juce::Colour(0xff343b58);
-    p.text = juce::Colour(0xffc0caf5);
-    p.muted = juce::Colour(0xffa9b1d6);
-    p.faint = juce::Colour(0xff737aa2);
-    p.accent = juce::Colour(0xff7aa2f7);
-    p.accentText = juce::Colour(0xff16161e);
-    p.success = juce::Colour(0xff9ece6a);
+    p.bg = juce::Colour(0xff090d17);
+    p.surface = juce::Colour(0xff111827);
+    p.surfaceAlt = juce::Colour(0xff0c1220);
+    p.border = juce::Colour(0xff2b3a53);
+    p.text = juce::Colour(0xfff1f5ff);
+    p.muted = juce::Colour(0xff9eafc8);
+    p.accent = juce::Colour(0xffff4ca0);
+    p.secondary = juce::Colour(0xff64f5e3);
+    p.faint = p.muted.interpolatedWith(p.bg, 0.30f);
+    p.accentText = p.bg;
+    p.success = p.secondary;
     p.warning = juce::Colour(0xffe0af68);
-    p.danger = juce::Colour(0xfff7768e);
-    p.serum1 = juce::Colour(0xff3b9cf2);
-    p.serum2 = juce::Colour(0xffa070f5);
+    p.danger = juce::Colour(0xffff788e);
+    p.serum1 = p.secondary;
+    p.serum2 = p.accent;
     return p;
 }
 
@@ -50,6 +50,7 @@ inline Palette makeLightPalette()
     p.muted = juce::Colour(0xff515b7b);
     p.faint = juce::Colour(0xff747c96);
     p.accent = juce::Colour(0xff34548a);
+    p.secondary = juce::Colour(0xff176c66);
     p.accentText = juce::Colours::white;
     p.success = juce::Colour(0xff385f0d);
     p.warning = juce::Colour(0xff805315);
@@ -105,6 +106,20 @@ inline void saveDarkPreference(bool dark)
         v = juce::var(obj = new juce::DynamicObject());
     obj->setProperty("plugin_theme", dark ? "dark" : "light");
     f.replaceWithText(juce::JSON::toString(v, false));
+}
+
+inline juce::Font font(float height, bool bold = false)
+{
+    static const auto regularFace = juce::Typeface::createSystemTypefaceFor(
+        SFBinaryData::LilexRegular_ttf, static_cast<size_t>(SFBinaryData::LilexRegular_ttfSize));
+    static const auto boldFace = juce::Typeface::createSystemTypefaceFor(
+        SFBinaryData::LilexBold_ttf, static_cast<size_t>(SFBinaryData::LilexBold_ttfSize));
+    const auto& face = bold ? boldFace : regularFace;
+    const auto heightToUse = juce::jmax(1.0f, height);
+    if (face != nullptr)
+        return juce::Font(juce::FontOptions(face).withHeight(heightToUse));
+    return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(), heightToUse,
+                                         bold ? juce::Font::bold : juce::Font::plain));
 }
 
 // Button roles, set with button.getProperties().set(sf::kRole, ...)
@@ -174,58 +189,46 @@ public:
         setColour(juce::AlertWindow::backgroundColourId, pal.surface);
         setColour(juce::AlertWindow::textColourId, pal.text);
         setColour(juce::AlertWindow::outlineColourId, pal.border);
+        setColour(juce::TooltipWindow::backgroundColourId, pal.surface);
+        setColour(juce::TooltipWindow::outlineColourId, pal.border);
+        setColour(juce::TooltipWindow::textColourId, pal.text);
     }
 
     juce::Font getTextButtonFont(juce::TextButton& b, int buttonHeight) override
     {
         const bool strong = roleOf(b) == kPrimary;
-        return juce::Font(juce::FontOptions(juce::jmin(14.0f, buttonHeight * 0.48f), strong ? juce::Font::bold : juce::Font::plain));
+        return font(juce::jmin(13.5f, buttonHeight * 0.55f), strong);
     }
 
     void drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::Colour& explicitColour,
                               bool highlighted, bool down) override
     {
-        auto r = b.getLocalBounds().toFloat().reduced(0.5f);
+        const auto r = b.getLocalBounds();
         const auto role = roleOf(b);
-        const float radius = juce::jmin(6.0f, r.getHeight() * 0.3f);
+        const bool enabled = b.isEnabled();
+        const bool focus = b.hasKeyboardFocus(false);
         if (role == kLink)
+        {
+            if (focus)
+            {
+                g.setColour(pal.secondary);
+                g.drawRect(r, 1);
+            }
             return;
-
-        juce::Colour fill;
-        juce::Colour outline = juce::Colours::transparentBlack;
-        if (role == kPrimary)
-            fill = pal.accent;
-        else if (role == kDanger)
-            fill = pal.danger.withAlpha(pal.dark ? 0.18f : 0.12f);
-        else if (role == kGhost)
-        {
-            fill = juce::Colours::transparentBlack;
-            outline = pal.border;
-        }
-        else
-        {
-            const bool custom = b.isColourSpecified(juce::TextButton::buttonColourId);
-            fill = custom ? explicitColour : pal.surfaceAlt;
-            if (b.getToggleState())
-                fill = pal.accent;
         }
 
-        if (!b.isEnabled())
-            fill = fill.withMultipliedAlpha(0.45f);
-        else if (down)
-            fill = fill.isTransparent() ? pal.surfaceAlt : fill.darker(0.12f);
-        else if (highlighted)
-            fill = fill.isTransparent() ? pal.surfaceAlt.withAlpha(0.7f) : (pal.dark ? fill.brighter(0.08f) : fill.darker(0.04f));
+        const bool active = role.isEmpty() && b.getToggleState();
+        const auto signal = role == kDanger ? pal.danger : pal.accent;
+        auto fill = b.isColourSpecified(juce::TextButton::buttonColourId) ? explicitColour : pal.surfaceAlt;
+        if (enabled && (active || role == kPrimary))
+            fill = fill.interpolatedWith(signal, down ? 0.24f : highlighted ? 0.17f : 0.08f);
+        else if (enabled && (down || highlighted))
+            fill = fill.interpolatedWith(pal.border, down ? 0.55f : 0.30f);
 
         g.setColour(fill);
-        g.fillRoundedRectangle(r, radius);
-        if (b.hasKeyboardFocus(false))
-            outline = pal.accent;
-        if (!outline.isTransparent())
-        {
-            g.setColour(outline);
-            g.drawRoundedRectangle(r, radius, 1.0f);
-        }
+        g.fillRect(r);
+        g.setColour(focus ? pal.secondary : enabled && (active || role == kPrimary || role == kDanger) ? signal : pal.border);
+        g.drawRect(r, 1);
     }
 
     void drawButtonText(juce::Graphics& g, juce::TextButton& b, bool highlighted, bool) override
@@ -233,7 +236,7 @@ public:
         const auto role = roleOf(b);
         juce::Colour c = pal.text;
         if (role == kPrimary || (role.isEmpty() && b.getToggleState()))
-            c = pal.accentText;
+            c = pal.accent;
         else if (role == kDanger)
             c = pal.danger;
         else if (role == kLink)
@@ -245,7 +248,7 @@ public:
 
         g.setFont(getTextButtonFont(b, b.getHeight()));
         g.setColour(c);
-        g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(8, 2), juce::Justification::centred, 1);
+        g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(4, 2), juce::Justification::centred, 1);
         if (role == kLink && highlighted)
         {
             auto w = juce::GlyphArrangement::getStringWidth(g.getCurrentFont(), b.getButtonText());
@@ -256,56 +259,49 @@ public:
 
     void drawToggleButton(juce::Graphics& g, juce::ToggleButton& b, bool highlighted, bool) override
     {
-        const float box = 16.0f;
+        const float box = 14.0f;
         auto r = b.getLocalBounds().toFloat();
         juce::Rectangle<float> tick(r.getX() + 1.0f, r.getCentreY() - box * 0.5f, box, box);
         const bool on = b.getToggleState();
-        g.setColour(on ? pal.accent : (highlighted ? pal.surfaceAlt.brighter(0.05f) : pal.surfaceAlt));
-        g.fillRoundedRectangle(tick, 4.0f);
-        if (!on)
-        {
-            g.setColour(pal.border);
-            g.drawRoundedRectangle(tick.reduced(0.5f), 4.0f, 1.0f);
-        }
-        else
+        const auto mark = b.isEnabled() ? pal.secondary : pal.faint;
+        g.setColour(highlighted && b.isEnabled() ? pal.surface : pal.surfaceAlt);
+        g.fillRect(tick);
+        g.setColour(b.hasKeyboardFocus(false) ? pal.accent : on ? mark : pal.border);
+        g.drawRect(tick, 1.0f);
+        if (on)
         {
             juce::Path p;
-            p.startNewSubPath(tick.getX() + 4.5f, tick.getCentreY() + 0.5f);
-            p.lineTo(tick.getX() + 7.8f, tick.getBottom() - 5.0f);
-            p.lineTo(tick.getRight() - 4.0f, tick.getY() + 5.0f);
-            g.setColour(pal.accentText);
-            g.strokePath(p, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
-        if (b.hasKeyboardFocus(false))
-        {
-            g.setColour(pal.accent);
-            g.drawRoundedRectangle(tick.expanded(1.0f), 5.0f, 1.0f);
+            p.startNewSubPath(tick.getX() + 3.5f, tick.getCentreY());
+            p.lineTo(tick.getX() + 6.0f, tick.getBottom() - 4.0f);
+            p.lineTo(tick.getRight() - 3.0f, tick.getY() + 4.0f);
+            g.setColour(mark);
+            g.strokePath(p, juce::PathStrokeType(1.5f));
         }
         g.setColour(b.isEnabled() ? pal.text : pal.faint);
-        g.setFont(juce::Font(juce::FontOptions(14.0f)));
-        g.drawFittedText(b.getButtonText(), b.getLocalBounds().withTrimmedLeft((int) box + 8), juce::Justification::centredLeft, 1);
+        g.setFont(font(13.0f));
+        g.drawFittedText(b.getButtonText(), b.getLocalBounds().withTrimmedLeft((int) box + 6), juce::Justification::centredLeft, 1);
     }
 
     void fillTextEditorBackground(juce::Graphics& g, int w, int h, juce::TextEditor& ed) override
     {
         g.setColour(ed.findColour(juce::TextEditor::backgroundColourId));
-        g.fillRoundedRectangle(juce::Rectangle<float>(0, 0, (float) w, (float) h), 6.0f);
+        g.fillRect(0, 0, w, h);
     }
 
     void drawTextEditorOutline(juce::Graphics& g, int w, int h, juce::TextEditor& ed) override
     {
         const bool focus = ed.hasKeyboardFocus(true) && !ed.isReadOnly();
         g.setColour(focus ? pal.accent : pal.border);
-        g.drawRoundedRectangle(juce::Rectangle<float>(0.5f, 0.5f, w - 1.0f, h - 1.0f), 6.0f, focus ? 1.5f : 1.0f);
+        g.drawRect(0, 0, w, h, 1);
     }
 
     void drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box) override
     {
-        auto r = juce::Rectangle<float>(0, 0, (float) w, (float) h).reduced(0.5f);
+        const auto r = juce::Rectangle<int>(0, 0, w, h);
         g.setColour(box.findColour(juce::ComboBox::backgroundColourId));
-        g.fillRoundedRectangle(r, 6.0f);
+        g.fillRect(r);
         g.setColour(box.hasKeyboardFocus(true) ? pal.accent : pal.border);
-        g.drawRoundedRectangle(r, 6.0f, 1.0f);
+        g.drawRect(r, 1);
         juce::Path arrow;
         const float cx = w - 14.0f, cy = h * 0.5f;
         arrow.startNewSubPath(cx - 4.0f, cy - 2.0f);
@@ -324,31 +320,24 @@ public:
             return;
         }
         const float cy = y + h * 0.5f;
-        juce::Rectangle<float> track((float) x, cy - 2.0f, (float) w, 4.0f);
-        g.setColour(pal.surfaceAlt.contrasting(0.06f));
-        g.fillRoundedRectangle(track, 2.0f);
-        g.setColour(pal.accent);
-        g.fillRoundedRectangle(track.withRight(pos), 2.0f);
-        g.setColour(pal.dark ? juce::Colours::white : pal.accent);
-        g.fillEllipse(pos - 7.0f, cy - 7.0f, 14.0f, 14.0f);
-        if (!pal.dark)
-        {
-            g.setColour(juce::Colours::white);
-            g.fillEllipse(pos - 4.0f, cy - 4.0f, 8.0f, 8.0f);
-        }
+        juce::Rectangle<float> track((float) x, cy - 1.0f, (float) w, 2.0f);
+        g.setColour(pal.border);
+        g.fillRect(track);
+        g.setColour(s.isEnabled() ? pal.secondary : pal.faint);
+        g.fillRect(track.withRight(pos));
+        g.fillRect(pos - 2.0f, cy - 5.0f, 4.0f, 10.0f);
     }
 
     void drawProgressBar(juce::Graphics& g, juce::ProgressBar& bar, int w, int h, double progress,
                          const juce::String& text) override
     {
         auto r = juce::Rectangle<float>(0, 0, (float) w, (float) h);
-        const float radius = h * 0.5f;
-        g.setColour(pal.surfaceAlt.contrasting(pal.dark ? 0.04f : 0.03f));
-        g.fillRoundedRectangle(r, radius);
+        g.setColour(bar.findColour(juce::ProgressBar::backgroundColourId));
+        g.fillRect(r);
         if (progress > 0.0 && progress <= 1.0)
         {
             g.setColour(bar.findColour(juce::ProgressBar::foregroundColourId));
-            g.fillRoundedRectangle(r.withWidth(juce::jmax((float) h, (float) (w * progress))), radius);
+            g.fillRect(r.withWidth(static_cast<float>(w * progress)));
         }
         else if (progress < 0.0 || progress > 1.0)
         {
@@ -359,14 +348,14 @@ public:
             g.setColour(bar.findColour(juce::ProgressBar::foregroundColourId).withAlpha(0.8f));
             g.saveState();
             g.reduceClipRegion(r.toNearestInt());
-            g.fillRoundedRectangle(x, 0.0f, segW, (float) h, radius);
+            g.fillRect(x, 0.0f, segW, (float) h);
             g.restoreState();
             // (no repaint() here: juce::ProgressBar's own timer animates indeterminate bars)
         }
         if (text.isNotEmpty() && h >= 16)
         {
             g.setColour(pal.text);
-            g.setFont(juce::Font(juce::FontOptions(h * 0.6f)));
+            g.setFont(font(h * 0.6f));
             g.drawText(text, r, juce::Justification::centred);
         }
     }
@@ -377,17 +366,56 @@ public:
         auto thumb = vertical ? juce::Rectangle<float>((float) x + w * 0.3f, (float) thumbPos, w * 0.4f, (float) thumbSize)
                               : juce::Rectangle<float>((float) thumbPos, (float) y + h * 0.3f, (float) thumbSize, h * 0.4f);
         g.setColour(pal.faint.withAlpha(over ? 0.8f : 0.45f));
-        g.fillRoundedRectangle(thumb, juce::jmin(thumb.getWidth(), thumb.getHeight()) * 0.5f);
+        g.fillRect(thumb);
     }
 
-    juce::Font getAlertWindowMessageFont() override { return juce::Font(juce::FontOptions(14.0f)); }
-    juce::Font getAlertWindowTitleFont() override { return juce::Font(juce::FontOptions(17.0f, juce::Font::bold)); }
+    juce::Font getPopupMenuFont() override { return font(14.0f); }
+    juce::Font getComboBoxFont(juce::ComboBox& box) override { return font(juce::jmin(13.5f, box.getHeight() * 0.7f)); }
+    juce::Font getSliderPopupFont(juce::Slider&) override { return font(13.0f); }
+    juce::Label* createSliderTextBox(juce::Slider& slider) override
+    {
+        auto* label = juce::LookAndFeel_V4::createSliderTextBox(slider);
+        label->setFont(font(12.0f));
+        return label;
+    }
+    juce::Font getAlertWindowFont() override { return font(13.0f); }
+    juce::Font getAlertWindowMessageFont() override { return font(14.0f); }
+    juce::Font getAlertWindowTitleFont() override { return font(17.0f, true); }
+
+    juce::Rectangle<int> getTooltipBounds(const juce::String& text, juce::Point<int> cursor,
+                                          juce::Rectangle<int> parent) override
+    {
+        const auto layout = tooltipLayout(text, juce::jmax(1.0f, juce::jmin(400.0f, parent.getWidth() - 16.0f)));
+        const int w = juce::roundToInt(std::ceil(layout.getWidth())) + 16;
+        const int h = juce::roundToInt(std::ceil(layout.getHeight())) + 8;
+        return juce::Rectangle<int>(cursor.x > parent.getCentreX() ? cursor.x - w - 12 : cursor.x + 24,
+                                    cursor.y > parent.getCentreY() ? cursor.y - h - 6 : cursor.y + 6, w, h)
+            .constrainedWithin(parent);
+    }
+
+    void drawTooltip(juce::Graphics& g, const juce::String& text, int w, int h) override
+    {
+        g.fillAll(findColour(juce::TooltipWindow::backgroundColourId));
+        g.setColour(findColour(juce::TooltipWindow::outlineColourId));
+        g.drawRect(0, 0, w, h, 1);
+        tooltipLayout(text, juce::jmax(1.0f, w - 16.0f))
+            .draw(g, juce::Rectangle<float>(8.0f, 4.0f, w - 16.0f, h - 8.0f));
+    }
 
 private:
+    juce::TextLayout tooltipLayout(const juce::String& text, float width) const
+    {
+        juce::AttributedString attributed;
+        attributed.append(text, font(13.0f), findColour(juce::TooltipWindow::textColourId));
+        juce::TextLayout layout;
+        layout.createLayout(attributed, width);
+        return layout;
+    }
+
     Palette pal;
 };
 
-// Small round sun/moon toggle used in both headers.
+// Compact sun/moon toggle used in both headers.
 class ThemeToggle : public juce::Button
 {
 public:
@@ -399,9 +427,9 @@ public:
         const Palette p = lf != nullptr ? lf->palette() : makeDarkPalette();
         auto r = getLocalBounds().toFloat().reduced(1.0f);
         g.setColour(highlighted ? p.surfaceAlt.contrasting(0.05f) : p.surfaceAlt);
-        g.fillEllipse(r);
-        g.setColour(p.border);
-        g.drawEllipse(r.reduced(0.5f), 1.0f);
+        g.fillRect(r);
+        g.setColour(hasKeyboardFocus(false) ? p.secondary : p.border);
+        g.drawRect(r, 1.0f);
 
         const auto c = r.getCentre();
         const float s = r.getWidth() * 0.2f;

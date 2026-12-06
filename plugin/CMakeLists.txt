@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment version")
 endif()
-project(SerumFinder VERSION 1.0.0 LANGUAGES C CXX)
+project(SerumFinder VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,7 @@ set(SERUM_FINDER_SOURCES
 )
 
 # Logo assets shared by the plugin and the installer (see plugin/Resources/make_icons.py).
-# Unbounded is OFL-licensed: plugin/Resources/fonts/OFL.txt
+# Font notices are shipped in the payload (see Resources/fonts/*OFL.txt).
 set(SERUM_FINDER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/Resources/app-icon.png")
 juce_add_binary_data(SerumFinderAssets
     HEADER_NAME SFBinaryData.h
@@ -42,6 +42,8 @@ juce_add_binary_data(SerumFinderAssets
         Resources/app-icon.png
         Resources/fonts/Unbounded-Medium.ttf
         Resources/fonts/Unbounded-ExtraBold.ttf
+        Resources/fonts/Lilex-Regular.ttf
+        Resources/fonts/Lilex-Bold.ttf
 )
 set_target_properties(SerumFinderAssets PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -187,6 +189,7 @@ if(WIN32)
             --standalone-file "$<TARGET_FILE:SerumFinder_Standalone>"
             --out-zip "${SF_PAYLOAD_ZIP}"
             --out-rc "${SF_PAYLOAD_RC}"
+            --version "${PROJECT_VERSION}"
             ${SF_LOCAL_FXP_ARGS}
         DEPENDS
             SerumFinder_VST3

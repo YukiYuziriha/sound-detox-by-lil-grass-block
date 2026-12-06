@@ -1,40 +1,33 @@
-name: Build Installers (Windows & macOS)
+name: Build Windows Installer
 
 on:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish installers after Bitwig validation and asset license review
-        type: boolean
-        default: false
   push:
-    branches:
-      - main
+    branches: [main]
+    tags: ['v*']
     paths:
-      - "plugin/**"
-      - "src/**"
-      - "models/**"
-      - "config.py"
-      - "server.py"
-      - "index_library.py"
-      - "requirements.txt"
-      - "scripts/build_windows.ps1"
-      - "scripts/build_macos.sh"
-      - ".github/workflows/build-installers.yml"
-    tags:
-      - "v*"
+      - 'plugin/**'
+      - 'src/**'
+      - 'models/**'
+      - 'config.py'
+      - 'server.py'
+      - 'index_library.py'
+      - 'requirements.txt'
+      - 'scripts/build_windows.ps1'
+      - 'tests/windows_clap_runtime.py'
+      - '.github/workflows/build-installers.yml'
   pull_request:
     paths:
-      - "plugin/**"
-      - "src/**"
-      - "models/**"
-      - "config.py"
-      - "server.py"
-      - "index_library.py"
-      - "requirements.txt"
-      - "scripts/build_windows.ps1"
-      - "scripts/build_macos.sh"
-      - ".github/workflows/build-installers.yml"
+      - 'plugin/**'
+      - 'src/**'
+      - 'models/**'
+      - 'config.py'
+      - 'server.py'
+      - 'index_library.py'
+      - 'requirements.txt'
+      - 'scripts/build_windows.ps1'
+      - 'tests/windows_clap_runtime.py'
+      - '.github/workflows/build-installers.yml'
 
 permissions:
   contents: read
@@ -43,13 +36,10 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.12'
 
       - name: Build Windows VST3, CLAP, Standalone and verify the installer
         shell: powershell
@@ -63,65 +53,4 @@ jobs:
         with:
           name: SoundDetox-Windows
           path: plugin/build/SoundDetoxSetup_artefacts/Release/SoundDetoxSetup.exe
-
-  build-macos:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Ninja
-        run: brew install ninja
-
-      - name: Build Universal macOS VST3, AU, and DMG installer
-        run: bash scripts/build_macos.sh
-
-      - name: Upload macOS DMG & bundles artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: SoundDetox-macOS
-          path: |
-            dist/macos/SoundDetoxSetup-macOS.dmg
-            dist/macos/SoundDetoxSetup.app
-            dist/macos/Sound Detox.vst3
-            dist/macos/Sound Detox.component
-
-  publish-release:
-    needs: [build-windows, build-macos]
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
-    permissions:
-      contents: write
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Verify release assets
-        run: |
-          test -f release-assets/SoundDetoxSetup.exe
-          test -f release-assets/SoundDetoxSetup-macOS.dmg
-          ls -lh release-assets/SoundDetoxSetup.exe release-assets/SoundDetoxSetup-macOS.dmg
-
-      - name: Publish rolling latest release
-
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Sound Detox (Latest)
-          make_latest: "true"
-          body: |
-            Automated Windows & macOS installers built from `${{ github.sha }}`:
-
-            - **Windows (x64):** `SoundDetoxSetup.exe`
-            - **macOS (Universal `arm64` + `x86_64`):** `SoundDetoxSetup-macOS.dmg` (if Gatekeeper warns on first launch, right-click `SoundDetoxSetup.app` -> **Open**, or run `xattr -cr /Applications/SoundDetoxSetup.app`)
-          files: |
-            release-assets/SoundDetoxSetup.exe
-            release-assets/SoundDetoxSetup-macOS.dmg
+          if-no-files-found: error
