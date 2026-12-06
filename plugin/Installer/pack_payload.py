@@ -30,6 +30,15 @@ def _collect_bundle_entries(
         entries.append((rel.as_posix(), f.read_bytes(), mode))
 
 
+def _read_windows_x64_binary(path: Path) -> bytes:
+    binary = path.read_bytes()
+    if binary[:2] == b"MZ" and len(binary) >= 0x40:
+        pe_offset, = struct.unpack_from("<I", binary, 0x3C)
+        if binary[pe_offset:pe_offset + 6] == b"PE\0\0\x64\x86":
+            return binary
+    raise ValueError(f"Expected a Windows x64 binary: {path}")
+
+
 def _zip_has_version(zip_path: Path, expected_digest: str) -> bool:
     if not zip_path.is_file():
         return False
@@ -45,10 +54,19 @@ def main() -> int:
     ap.add_argument("--repo-root", type=Path, required=True)
     ap.add_argument("--vst3-dir", type=Path, required=True)
     ap.add_argument("--au-dir", type=Path, default=None)
+    ap.add_argument("--clap-file", type=Path)
+    ap.add_argument("--clap-source-dir", type=Path)
+    ap.add_argument("--standalone-file", type=Path)
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
     ap.add_argument("--local-fxp-build-dir", type=Path, default=None)
     args = ap.parse_args()
+    windows_inputs = (args.clap_file, args.clap_source_dir, args.standalone_file)
+    if args.out_rc is not None:
+        if args.au_dir is not None or None in windows_inputs:
+            ap.error("A Windows payload requires CLAP, its license source directory, and Standalone, and cannot include AU")
+    elif any(path is not None for path in windows_inputs):
+        ap.error("Windows CLAP and Standalone files require --out-rc")
 
     repo = args.repo_root.resolve()
     vst3 = args.vst3_dir.resolve()
@@ -57,6 +75,14 @@ def main() -> int:
 
     entries: list[tuple[str, bytes, int]] = []
     _collect_bundle_entries(vst3, "Sound Detox.vst3", entries)
+
+    if args.out_rc is not None:
+        entries.append(("Sound Detox.clap", _read_windows_x64_binary(args.clap_file), 0o755))
+        entries.append(("SoundDetox.exe", _read_windows_x64_binary(args.standalone_file), 0o755))
+        for name, source in (("clap-juce-extensions", "LICENSE.md"),
+                             ("clap", "clap-libs/clap/LICENSE"),
+                             ("clap-helpers", "clap-libs/clap-helpers/LICENSE")):
+            entries.append((f"licenses/{name}.txt", (args.clap_source_dir / source).read_bytes(), 0o644))
 
     if args.au_dir is not None:
         au = args.au_dir.resolve()
@@ -89,11 +115,7 @@ def main() -> int:
 
         build = args.local_fxp_build_dir / "fxp-converter"
         converter = build / "cargo-target/x86_64-pc-windows-msvc/release/flp-extract-fxp.exe"
-        binary = converter.read_bytes()
-        pe_offset, = struct.unpack_from("<I", binary, 0x3C)
-        if binary[:2] != b"MZ" or binary[pe_offset:pe_offset + 6] != b"PE\0\0\x64\x86":
-            raise ValueError(f"Expected a Windows x64 converter: {converter}")
-        entries.append(("tools/flp-extract-fxp.exe", binary, 0o755))
+        entries.append(("tools/flp-extract-fxp.exe", _read_windows_x64_binary(converter), 0o755))
         entries.append(("tools/flp-extract-fxp-LICENSE.txt", (build / CONVERTER_REVISION / "LICENSE").read_bytes(), 0o644))
         entries.append(("tools/flp-extract-fxp-SOURCE.txt", (
             f"https://github.com/pycabbage/flp-extract-fxp/tree/{CONVERTER_REVISION}\n"

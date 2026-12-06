@@ -1,7 +1,5 @@
-# Rebuild Sound Detox on Windows (Sound Detox.vst3 + SoundDetoxSetup.exe) and verify the embedded payload.
-# Outputs land in the project root (git-ignored) for local testing only; GitHub Actions builds the released installers.
-#
-# Use -KeepInstallerInBuildDirectory if the repo-root installer is open.
+# Build the Windows VST3, CLAP, Standalone and installer, and verify the embedded payload.
+# Use -KeepInstallerInBuildDirectory to skip copying the installer and VST3 to the repo root.
 param([switch]$KeepInstallerInBuildDirectory, [switch]$BundleLocalFxp)
 
 $ErrorActionPreference = 'Stop'
@@ -30,15 +28,15 @@ $setup = if ($KeepInstallerInBuildDirectory) {
 } else { 'SoundDetoxSetup.exe' }
 
 if (-not (Test-Path $cache)) {
-    & $cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps" "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
+    & $cmake -S plugin -B plugin/build -A x64 "-DFETCHCONTENT_BASE_DIR=$repo/plugin/_deps" "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_COPY_VST3_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 } else {
-    & $cmake -S plugin -B plugin/build "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
+    & $cmake -S plugin -B plugin/build "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_COPY_VST3_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 }
 
 # Respect CMAKE_BUILD_PARALLEL_LEVEL set by the documented HalfCpu wrapper.
-& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SoundDetoxSetup
+& $cmake --build plugin/build --config Release --target SoundDetoxSetup
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
 $py = Join-Path $repo '.venv/Scripts/python.exe'
@@ -85,9 +83,14 @@ assert payload == Path("plugin/build/payload.zip").read_bytes(), "Embedded paylo
 with zipfile.ZipFile(io.BytesIO(payload)) as zf:
     assert zf.testzip() is None, "Embedded payload is corrupt"
     names = set(zf.namelist())
+    artefacts = Path("plugin/build/SerumFinder_artefacts/Release")
+    for name, fmt in (("Sound Detox.clap", "CLAP"), ("SoundDetox.exe", "Standalone")):
+        assert name in names, f"payload.zip missing {name}"
+        assert zf.read(name) == (artefacts / fmt / name).read_bytes(), f"Embedded {name} differs from built file"
 for req in ("payload_version.txt", "models/timbre_encoder_v2.onnx", "server.py", "config.py",
             "index_library.py", "requirements.txt", "src/legacy_converter.py",
-            "Sound Detox.vst3/Contents/x86_64-win/Sound Detox.vst3"):
+            "Sound Detox.vst3/Contents/x86_64-win/Sound Detox.vst3", "licenses/clap-juce-extensions.txt",
+            "licenses/clap.txt", "licenses/clap-helpers.txt"):
     assert req in names, f"payload.zip missing {req}"
 mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
 assert not mac, f"macOS artifacts in Windows payload: {mac[:10]}"

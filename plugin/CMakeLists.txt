@@ -21,6 +21,8 @@ set(SERUM_FINDER_SOURCES
     Source/BackendClient.h
     Source/PluginProcessor.cpp
     Source/PluginProcessor.h
+    Source/ReferenceCapture.cpp
+    Source/ReferenceCapture.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/ResultTrash.cpp
@@ -62,7 +64,7 @@ juce_add_plugin(SerumFinder
     PLUGIN_MANUFACTURER_CODE Srfm
     PLUGIN_CODE Srf1
     VST3_CATEGORIES Instrument Synth Tools
-    FORMATS ${SF_PLUGIN_FORMATS}  # Standalone is for UI checks only; the installer ships VST3 (and AU on macOS)
+    FORMATS ${SF_PLUGIN_FORMATS}
     PRODUCT_NAME "Sound Detox"
     ICON_BIG "${SERUM_FINDER_ICON}"     # also becomes Plugin.ico + desktop.ini in the .vst3 bundle / .icns on macOS
     ICON_SMALL "${SERUM_FINDER_ICON}"
@@ -124,6 +126,20 @@ target_link_libraries(SoundDetoxSetup
 )
 
 if(WIN32)
+    # The CLAP descriptor is independent of the legacy VST3 instrument classification.
+    FetchContent_Declare(
+        clap_juce_extensions
+        GIT_REPOSITORY https://github.com/free-audio/clap-juce-extensions.git
+        GIT_TAG 1a1f724153f7fe9960804b045d8d708f3eb29ac3
+    )
+    FetchContent_MakeAvailable(clap_juce_extensions)
+    target_compile_definitions(SerumFinder PRIVATE SF_HAS_CLAP=1)
+    clap_juce_extensions_plugin(TARGET SerumFinder
+        CLAP_ID "com.lilgrassblock.sounddetox"
+        CLAP_FEATURES audio-effect
+    )
+    set_target_properties(SerumFinder_Standalone PROPERTIES OUTPUT_NAME "SoundDetox")
+
     set(SF_LOCAL_VENV_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/Scripts/python.exe")
     if(EXISTS "${SF_LOCAL_VENV_PYTHON}")
         set(SF_PYTHON_EXECUTABLE "${SF_LOCAL_VENV_PYTHON}")
@@ -166,11 +182,16 @@ if(WIN32)
         COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --vst3-dir "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+            --clap-file "$<TARGET_FILE:SerumFinder_CLAP>"
+            --clap-source-dir "${clap_juce_extensions_SOURCE_DIR}"
+            --standalone-file "$<TARGET_FILE:SerumFinder_Standalone>"
             --out-zip "${SF_PAYLOAD_ZIP}"
             --out-rc "${SF_PAYLOAD_RC}"
             ${SF_LOCAL_FXP_ARGS}
         DEPENDS
             SerumFinder_VST3
+            SerumFinder_CLAP
+            SerumFinder_Standalone
             ${SF_LOCAL_FXP_TARGET}
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
@@ -205,14 +226,16 @@ if(WIN32)
         )
     endif()
 
-    # The installer falls back to "Sound Detox.vst3" next to itself when plugin/build is absent
-    # (fresh clone), so keep a copy of the built bundle in the project root as well.
-    add_custom_command(TARGET SerumFinder_VST3 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
-            "${CMAKE_CURRENT_SOURCE_DIR}/../Sound Detox.vst3"
-        COMMENT "Copying Sound Detox.vst3 to project root"
-    )
+    # The Windows developer installer can fall back to the repo-root VST3.
+    option(SF_COPY_VST3_TO_ROOT "Copy the Windows VST3 bundle to the repository root" ON)
+    if(SF_COPY_VST3_TO_ROOT)
+        add_custom_command(TARGET SerumFinder_VST3 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+                "${CMAKE_CURRENT_SOURCE_DIR}/../Sound Detox.vst3"
+            COMMENT "Copying Sound Detox.vst3 to project root"
+        )
+    endif()
 elseif(APPLE)
     set(SF_LOCAL_VENV_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/bin/python3")
     if(EXISTS "${SF_LOCAL_VENV_PYTHON}")

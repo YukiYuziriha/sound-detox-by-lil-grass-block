@@ -78,6 +78,9 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+#if JUCE_WINDOWS
+    void parentHierarchyChanged() override;
+#endif
 
     // FileDragAndDropTarget
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
@@ -138,12 +141,25 @@ private:
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
     void updateBackendHealthAsync(bool autoStartIfDown);
-    void loadSampleFile(const juce::File& file, bool autoSearch);
+    bool loadSampleFile(const juce::File& file, bool autoSearch, std::vector<float>* capturedPeaks = nullptr);
     void clearLoadedSample();
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
     void seekAndPlayLoadedSample(double seekSec);
     void updatePlaybackIcons();
     using UiState = SerumFinderAudioProcessor::UiState;
+    struct CaptureUiState
+    {
+        juce::uint64 handledGeneration = 0;
+        juce::String endpointId, endpointLabel, error;
+    };
+    static CaptureUiState& captureUiFor(const std::shared_ptr<UiState>& state);
+    bool captureInProgress() const { return captureActive || captureFinishing; }
+    void toggleCapture();
+    void refreshCapture();
+    void syncCaptureControls();
+#if JUCE_WINDOWS
+    void chooseCaptureEndpoint();
+#endif
     static SerumFinderAudioProcessorEditor* editorForState(const std::shared_ptr<UiState>& state);
     void runSearchForFile(const juce::File& file);
     static void startSearch(std::shared_ptr<UiState> state, std::shared_ptr<BackendClient> client,
@@ -177,6 +193,15 @@ private:
 
     SerumFinderAudioProcessor& audioProcessor;
     std::shared_ptr<SerumFinderAudioProcessor::UiState> uiState;
+    CaptureUiState& captureUi;
+    const bool standaloneCapture;
+    bool captureActive = false, captureFinishing = false;
+    float captureLevel = 0.0f;
+    double captureSeconds = 0.0;
+    juce::String captureSource;
+    juce::uint64 capturePeakGeneration = 0;
+    std::vector<float> capturePeaks;
+    juce::Rectangle<int> captureMeterBounds;
     // Shared with background HTTP threads, so a request still running when the editor
     // closes keeps the client alive instead of touching a destroyed member.
     std::shared_ptr<BackendClient> backend { std::make_shared<BackendClient>() };
@@ -201,6 +226,10 @@ private:
 
     // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
+#if JUCE_WINDOWS
+    juce::TextButton pinButton { "Pin" };
+    juce::TextButton endpointButton { "Windows default" };
+#endif
     std::unique_ptr<AboutOverlay> aboutOverlay;
     juce::Label statusLabel;
     juce::Label scanStatusLabel;
@@ -210,6 +239,8 @@ private:
     juce::TextButton settingsTabBtn { "Libraries & Indexer" };
 
     // Search view controls
+    juce::TextButton recordButton { "Record" };
+    juce::Label captureErrorLabel;
     PlayPauseButton inputPlayPauseBtn;
     std::unique_ptr<WaveformSelectorComponent> waveformSelector;
     juce::Label longAudioHintLabel;

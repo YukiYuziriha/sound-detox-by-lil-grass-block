@@ -1,10 +1,16 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include <cmath>
+#ifdef SF_HAS_CLAP
+ #include <clap-juce-extensions/clap-juce-extensions.h>
+#endif
 
-SerumFinderAudioProcessor::SerumFinderAudioProcessor()
-    : AudioProcessor(BusesProperties()
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+SerumFinderAudioProcessor::SerumFinderAudioProcessor(bool trackInputEffect)
+    : AudioProcessor(trackInputEffect
+                         ? BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
+                                            .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         : BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+      trackEffect(trackInputEffect)
 {
     formatManager.registerBasicFormats();
     previewMixBuffer.setSize(2, 1024, false, true, true);
@@ -21,6 +27,8 @@ SerumFinderAudioProcessor::~SerumFinderAudioProcessor()
 void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+    if (trackEffect)
+        referenceCapture.prepare(currentSampleRate, getMainBusNumInputChannels());
     const int preparedBlockSize = juce::jmax(1024, samplesPerBlock);
     const juce::ScopedLock sl(previewLock);
     previewMixBuffer.setSize(2, preparedBlockSize, false, true, true);
@@ -31,13 +39,19 @@ void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
 
 void SerumFinderAudioProcessor::releaseResources()
 {
+    if (trackEffect)
+        referenceCapture.prepare(0.0, 0);
     const juce::ScopedLock sl(previewLock);
     transportSource.releaseResources();
 }
 
 bool SerumFinderAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    const auto output = layouts.getMainOutputChannelSet();
+    if (!trackEffect)
+        return output == juce::AudioChannelSet::stereo();
+    return layouts.getMainInputChannelSet() == output
+        && (output == juce::AudioChannelSet::stereo() || output == juce::AudioChannelSet::mono());
 }
 
 void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -47,13 +61,22 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
 
-    buffer.clear();
+    if (trackEffect)
+        referenceCapture.tap(buffer);
+    for (int ch = getTotalNumInputChannels(); ch < numChannels; ++ch)
+        buffer.clear(ch, 0, numSamples);
 
-    // Mix preview playback non-blockingly into stereo output
+    // Capture sees dry audio only. The standalone playback endpoint is an
+    // external mix, so no local audition may be added while it is being recorded.
+    if (!previewPlayingFlag.load(std::memory_order_acquire)
+        || (isStandaloneCapture() && referenceCapture.busy()))
+        return;
+
+    // Mix preview playback non-blockingly into the output
     const juce::ScopedTryLock tryLock(previewLock);
     if (tryLock.isLocked())
     {
-        if (previewPlayingFlag.load(std::memory_order_acquire) && transportSource.isPlaying() && numChannels >= 2)
+        if (previewPlayingFlag.load(std::memory_order_acquire) && transportSource.isPlaying() && numChannels > 0)
         {
             smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
             // Hosts may send blocks larger than announced in prepareToPlay: mix in slices
@@ -65,8 +88,14 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
                 juce::AudioSourceChannelInfo info(&previewMixBuffer, 0, n);
                 transportSource.getNextAudioBlock(info);
                 smoothedPreviewGain.applyGain(previewMixBuffer, n);
-                for (int ch = 0; ch < 2; ++ch)
-                    buffer.addFrom(ch, start, previewMixBuffer, ch, 0, n, 1.0f);
+                if (numChannels == 1)
+                {
+                    buffer.addFrom(0, start, previewMixBuffer, 0, 0, n, 0.5f);
+                    buffer.addFrom(0, start, previewMixBuffer, 1, 0, n, 0.5f);
+                }
+                else
+                    for (int ch = 0; ch < 2; ++ch)
+                        buffer.addFrom(ch, start, previewMixBuffer, ch, 0, n, 1.0f);
             }
 
             if (transportSource.hasStreamFinished() || !transportSource.isPlaying())
@@ -87,9 +116,38 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     }
 }
 
+bool SerumFinderAudioProcessor::isStandaloneCapture() const
+{
+#if JUCE_WINDOWS
+    return wrapperType == wrapperType_Standalone;
+#else
+    return false;
+#endif
+}
+
+std::vector<sf::CaptureEndpoint> SerumFinderAudioProcessor::captureEndpoints() const
+{
+    return isStandaloneCapture() ? sf::ReferenceCapture::endpoints() : std::vector<sf::CaptureEndpoint>();
+}
+
+bool SerumFinderAudioProcessor::startReferenceCapture(const juce::String& endpointId)
+{
+    if (!supportsReferenceCapture() || referenceCapture.busy())
+        return false;
+    const auto standalone = isStandaloneCapture();
+    if (standalone)
+        stopPreview(true);
+    return referenceCapture.start(standalone, endpointId);
+}
+
+void SerumFinderAudioProcessor::stopReferenceCapture()
+{
+    referenceCapture.stop();
+}
+
 bool SerumFinderAudioProcessor::playPreviewFile(const juce::File& wavFile, double startSec, double endSec, double initialPlaySec)
 {
-    if (!wavFile.existsAsFile())
+    if ((isStandaloneCapture() && referenceCapture.busy()) || !wavFile.existsAsFile())
         return false;
 
     const double reqStart = juce::jmax(0.0, startSec);
@@ -172,6 +230,8 @@ bool SerumFinderAudioProcessor::playPreviewFile(const juce::File& wavFile, doubl
 
 bool SerumFinderAudioProcessor::seekPreview(double absoluteSec)
 {
+    if (isStandaloneCapture() && referenceCapture.busy())
+        return false;
     const juce::ScopedLock sl(previewLock);
     if (readerSource == nullptr)
         return false;
@@ -405,5 +465,9 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
+#ifdef SF_HAS_CLAP
+    return new SerumFinderAudioProcessor(clap_juce_extensions::clap_properties{}.is_clap);
+#else
     return new SerumFinderAudioProcessor();
+#endif
 }

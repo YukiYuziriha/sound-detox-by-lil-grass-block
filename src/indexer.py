@@ -31,7 +31,7 @@ from src import features as F
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio, preprocess_clap_waveform
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
-from src.library_scan import LibraryFolderPolicy
+from src.library_scan import LibraryFolderPolicy, reference_takes_directory
 from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
@@ -317,6 +317,7 @@ class PresetIndexer:
         accessible_entries = [e for e in entries if e[3]]
         policies = {e[1]: LibraryFolderPolicy(e[1]) for e in accessible_entries}
         cache_root = self.config.cache_dir.resolve()
+        takes_root = reference_takes_directory()
 
         with self._connect() as conn:
             # Old FXP renders are not Serum 2 renders. Rediscover their original paths
@@ -350,6 +351,8 @@ class PresetIndexer:
                         continue
                     if resolved_path.suffix.lower() not in extensions:
                         continue
+                    if takes_root is not None and resolved_path.is_relative_to(takes_root):
+                        continue  # App-managed references are not library candidates.
                     if (source == "sample" and resolved_path.parent == cache_root
                             and _PREVIEW_FILENAME.fullmatch(resolved_path.name)):
                         continue  # Do not feed generated preset previews back in as samples.

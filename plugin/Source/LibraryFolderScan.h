@@ -5,6 +5,15 @@
 
 namespace sd
 {
+inline juce::File referenceTakesDirectory()
+{
+    auto appData = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
+#if JUCE_MAC
+    appData = appData.getChildFile("Application Support");
+#endif
+    return appData.getChildFile("SerumFinder/Reference Takes");
+}
+
 struct LibraryFileCounts
 {
     int samples = 0;
@@ -91,6 +100,7 @@ inline LibraryFileCounts scanLibraryFolder(const juce::File& folder, bool presen
 {
     LibraryFileCounts counts;
     LibraryFolderPolicy policy(folder);
+    const auto takes = referenceTakesDirectory();
     // Keep candidate extensions in sync with src/indexer.py.
     for (const auto& entry : juce::RangedDirectoryIterator(folder, true, "*", juce::File::findFiles,
                                                          juce::File::FollowSymlinks::no))
@@ -99,6 +109,8 @@ inline LibraryFileCounts scanLibraryFolder(const juce::File& folder, bool presen
         const bool audio = file.hasFileExtension(".wav;.flac;.aif;.aiff;.aifc;.mp3");
         const bool preset = file.hasFileExtension(".serumpreset;.fxp");
         if (!audio && !preset)
+            continue;
+        if (file.isAChildOf(takes))
             continue;
         const auto state = policy.state(file.getParentDirectory());
         if (state.metadata)

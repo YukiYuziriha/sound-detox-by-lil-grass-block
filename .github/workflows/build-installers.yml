@@ -18,6 +18,7 @@ on:
       - "server.py"
       - "index_library.py"
       - "requirements.txt"
+      - "scripts/build_windows.ps1"
       - "scripts/build_macos.sh"
       - ".github/workflows/build-installers.yml"
     tags:
@@ -31,6 +32,7 @@ on:
       - "server.py"
       - "index_library.py"
       - "requirements.txt"
+      - "scripts/build_windows.ps1"
       - "scripts/build_macos.sh"
       - ".github/workflows/build-installers.yml"
 
@@ -49,42 +51,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Configure CMake (Windows x64)
-        run: cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps"
+      - name: Build Windows VST3, CLAP, Standalone and verify the installer
+        shell: powershell
+        run: ./scripts/build_windows.ps1 -KeepInstallerInBuildDirectory
 
-      - name: Build SerumFinder VST3
-        run: cmake --build plugin/build --config Release --target SerumFinder_VST3 --parallel
-
-      - name: Build SoundDetoxSetup.exe
-        run: cmake --build plugin/build --config Release --target SoundDetoxSetup --parallel
-
-      - name: Verify Windows installer & embedded payload
-        shell: python
-        run: |
-          from pathlib import Path
-          import zipfile
-
-          exe = Path("SoundDetoxSetup.exe")
-          assert exe.is_file(), "SoundDetoxSetup.exe was not generated"
-          size_mb = exe.stat().st_size / (1024 * 1024)
-          assert size_mb > 8.0, f"SoundDetoxSetup.exe unexpectedly small ({size_mb:.2f} MB)"
-
-          with zipfile.ZipFile("plugin/build/payload.zip", "r") as zf:
-              names = set(zf.namelist())
-          assert "payload_version.txt" in names
-          assert "models/timbre_encoder_v2.onnx" in names
-          assert "server.py" in names
-          assert not any(n.startswith("tools/flp-extract-fxp") for n in names), "Local-only converter leaked into CI artifacts"
-          assert any(n.startswith("Sound Detox.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
-          mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
-          assert not mac, f"macOS artifacts leaked into Windows payload.zip: {mac[:10]}"
-          print(f"Verified SoundDetoxSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
+      - name: Verify native CLAP passthrough
+        run: python tests/windows_clap_runtime.py 'plugin/build/SerumFinder_artefacts/Release/CLAP/Sound Detox.clap'
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: SoundDetox-Windows
-          path: SoundDetoxSetup.exe
+          path: plugin/build/SoundDetoxSetup_artefacts/Release/SoundDetoxSetup.exe
 
   build-macos:
     runs-on: macos-15

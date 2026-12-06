@@ -6,6 +6,7 @@
 #include <optional>
 #include <vector>
 #include "BackendClient.h"
+#include "ReferenceCapture.h"
 
 class SerumFinderAudioProcessor : public juce::AudioProcessor
 {
@@ -50,7 +51,7 @@ public:
         InfoTone statusTone { InfoTone::Muted };
     };
 
-    SerumFinderAudioProcessor();
+    explicit SerumFinderAudioProcessor(bool trackInputEffect = false);
     ~SerumFinderAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
@@ -76,6 +77,13 @@ public:
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
+    bool isStandaloneCapture() const;
+    bool supportsReferenceCapture() const { return trackEffect || isStandaloneCapture(); }
+    std::vector<sf::CaptureEndpoint> captureEndpoints() const;
+    bool startReferenceCapture(const juce::String& endpointId = {});
+    void stopReferenceCapture();
+    sf::CaptureSnapshot referenceCaptureSnapshot() const { return referenceCapture.snapshot(); }
+
     // Direct preview playback inside DAW
     bool playPreviewFile(const juce::File& wavFile, double startSec = 0.0, double endSec = -1.0, double initialPlaySec = -1.0);
     bool seekPreview(double absoluteSec);
@@ -91,6 +99,8 @@ public:
     std::shared_ptr<UiState> getUiState() const { return uiState; }
 
 private:
+    const bool trackEffect;
+    sf::ReferenceCapture referenceCapture;
     double currentSampleRate { 48000.0 };
 
     // Preview playback

@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from pathlib import Path
 from typing import NamedTuple
+
+
+def reference_takes_directory() -> Path | None:
+    """The app-managed WAV folder, mirrored in LibraryFolderScan.h."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        return None
+    try:
+        return (base / "SerumFinder" / "Reference Takes").resolve()
+    except (OSError, RuntimeError):
+        return None
 
 
 class _FolderState(NamedTuple):

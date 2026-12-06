@@ -88,6 +88,17 @@ class TestMixedLibrary(unittest.TestCase):
             self.assertEqual(self.search.stats()["sample"], expected - 1)
             self.assertEqual(list(self.cfg.cache_dir.glob("*.wav")), [])
 
+    def test_captured_reference_is_not_a_library_candidate(self) -> None:
+        takes = self.library / "SerumFinder" / "Reference Takes"
+        takes.mkdir(parents=True)
+        captured = _signal(takes / "Take.wav", 220)
+        _signal(self.library / "loop.wav", 330)
+        with mock.patch("src.indexer.reference_takes_directory", return_value=takes.resolve()):
+            counts = self.index.run()
+        self.assertEqual(counts["total"], 1)
+        self.assertEqual(counts["indexed"], 1)
+        self.assertTrue(captured.is_file())
+
     def test_serum_layout_keeps_pack_samples_and_prunes_indexed_assets(self) -> None:
         serum = self.library / "Synth Data"
 

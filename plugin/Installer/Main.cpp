@@ -1,6 +1,6 @@
 // Sound Detox Setup (SoundDetoxSetup): three-step installer.
 //   1. Setup    - Serum 2 plugin path, preset folders, VST3 destination
-//   2. Install  - copies the VST3, then indexes the configured libraries (progress, pause/resume)
+//   2. Install  - deploys the plugins and Windows app, then indexes the configured libraries
 //   3. Done     - how to open the plugin in your DAW
 // The window refuses to close silently while indexing: the plugin can only find presets
 // that are already indexed, so leaving early is a common reason for "it finds nothing".
@@ -42,6 +42,10 @@ juce::String withThousands(int n)
 
 const juce::StringArray kPluginBundleNames { "Sound Detox.vst3" };
 const juce::StringArray kLegacyBundleNames { "Serum Finder.vst3", "Serum Finder FX.vst3" };  // replaced bundles
+#if JUCE_WINDOWS
+constexpr auto kClapName = "Sound Detox.clap";
+constexpr auto kStandaloneName = "SoundDetox.exe";
+#endif
 
 struct LibraryFolder
 {
@@ -61,6 +65,9 @@ struct DetectedEnv
     juce::String defaultVst3Dir { "/Library/Audio/Plug-Ins/VST3" };
 #else
     juce::String defaultVst3Dir { "C:\\Program Files\\Common Files\\VST3" };
+#endif
+#if JUCE_WINDOWS
+    juce::File clap, standalone;
 #endif
     juce::String s2Plugin;
     juce::Array<LibraryFolder> folders;
@@ -102,6 +109,59 @@ juce::File getStandaloneRoot()
 #endif
 }
 
+#if JUCE_WINDOWS
+juce::File installedClap()
+{
+    return juce::File::getSpecialLocation(juce::File::windowsLocalAppData)
+        .getChildFile("Programs/Common/CLAP").getChildFile(kClapName);
+}
+
+juce::File installedStandalone()
+{
+    return juce::File::getSpecialLocation(juce::File::windowsLocalAppData)
+        .getChildFile("Programs/Sound Detox").getChildFile(kStandaloneName);
+}
+
+juce::File standaloneShortcut()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("Microsoft/Windows/Start Menu/Programs/Sound Detox.lnk");
+}
+
+bool checkWindowsAppFiles(juce::String& outError)
+{
+    for (const auto& file : { installedClap(), installedStandalone() })
+    {
+        if (!file.exists())
+            continue;
+        const auto handle = CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_WRITE | DELETE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            outError = "Cannot update " + file.getFileName() + ". Close Sound Detox and any DAW using it.";
+            return false;
+        }
+        CloseHandle(handle);
+    }
+    return true;
+}
+
+bool installWindowsAppFile(const juce::File& source, const juce::File& dest, juce::String& outError)
+{
+    // Copy beside the destination, then replace in one operation without renaming the live file out of the way.
+    juce::TemporaryFile staged(dest.getSiblingFile(dest.getFileName() + ".tmp"));
+    if (!dest.getParentDirectory().createDirectory() || !source.copyFileTo(staged.getFile())
+        || !MoveFileExW(staged.getFile().getFullPathName().toWideCharPointer(),
+                        dest.getFullPathName().toWideCharPointer(), MOVEFILE_REPLACE_EXISTING))
+    {
+        outError = "Could not install " + dest.getFullPathName() + ". Close Sound Detox and any DAW using it, then retry.";
+        return false;
+    }
+    return true;
+}
+#endif
+
 juce::File getVenvPython(const juce::File& projectRoot)
 {
 #if JUCE_WINDOWS
@@ -133,6 +193,14 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         return false;
     }
 
+#if JUCE_WINDOWS
+    if (zip.getIndexOfFileName(kClapName) < 0 || zip.getIndexOfFileName(kStandaloneName) < 0)
+    {
+        outError = "Embedded installer payload is missing the CLAP or standalone app.";
+        return false;
+    }
+#endif
+
     juce::String embeddedVersion;
     const int verIdx = zip.getIndexOfFileName("payload_version.txt");
     if (verIdx >= 0)
@@ -159,6 +227,10 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         && (zip.getIndexOfFileName("tools/flp-extract-fxp.exe") < 0
             || targetDir.getChildFile("tools/flp-extract-fxp.exe").existsAsFile())
         && targetDir.getChildFile("Sound Detox.vst3").isDirectory()
+#if JUCE_WINDOWS
+        && targetDir.getChildFile(kClapName).existsAsFile()
+        && targetDir.getChildFile(kStandaloneName).existsAsFile()
+#endif
         && (!zipHasAu || targetDir.getChildFile("Sound Detox.component").isDirectory());
     if (alreadyUpToDate)
     {
@@ -176,7 +248,7 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         return false;
     }
 
-    // Stage plugin bundles separately so an interrupted unpack never deletes an existing one.
+    // Stage binaries separately so an interrupted unpack never deletes an existing one.
     auto stageDir = targetDir.getChildFile(".payload_stage");
     if (stageDir.exists())
         stageDir.deleteRecursively();
@@ -191,12 +263,16 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         if (i == verIdx)
             continue;  // written last only after everything else succeeded
         const auto* entry = zip.getEntry(i);
-        const bool isBundleEntry = entry != nullptr
+        const bool isStagedBinary = entry != nullptr
             && (entry->filename.startsWith("Sound Detox.vst3/")
                 || entry->filename.startsWith("Sound Detox.vst3\\")
                 || entry->filename.startsWith("Sound Detox.component/")
-                || entry->filename.startsWith("Sound Detox.component\\"));
-        const auto resUnpack = zip.uncompressEntry(i, isBundleEntry ? stageDir : targetDir, true);
+                || entry->filename.startsWith("Sound Detox.component\\")
+#if JUCE_WINDOWS
+                || entry->filename == kClapName || entry->filename == kStandaloneName
+#endif
+            );
+        const auto resUnpack = zip.uncompressEntry(i, isStagedBinary ? stageDir : targetDir, true);
         if (resUnpack.failed())
         {
             stageDir.deleteRecursively();
@@ -235,7 +311,11 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         return true;
     };
 
-    if (!swapStagedBundle("Sound Detox.vst3") || !swapStagedBundle("Sound Detox.component"))
+    if (!swapStagedBundle("Sound Detox.vst3") || !swapStagedBundle("Sound Detox.component")
+#if JUCE_WINDOWS
+        || !swapStagedBundle(kClapName) || !swapStagedBundle(kStandaloneName)
+#endif
+       )
     {
         stageDir.deleteRecursively();
         return false;
@@ -392,6 +472,14 @@ DetectedEnv detectEnvironment()
     auto synthInLocal = localDir.getChildFile("Sound Detox.vst3");
     env.synthVst3 = synthInBuild.exists() ? synthInBuild
                   : (synthInRoot.exists() ? synthInRoot : synthInLocal);
+
+#if JUCE_WINDOWS
+    const auto artefacts = synthInBuild.getParentDirectory().getParentDirectory();
+    const auto clapInBuild = artefacts.getChildFile("CLAP").getChildFile(kClapName);
+    const auto standaloneInBuild = artefacts.getChildFile("Standalone").getChildFile(kStandaloneName);
+    env.clap = clapInBuild.existsAsFile() ? clapInBuild : env.projectRoot.getChildFile(kClapName);
+    env.standalone = standaloneInBuild.existsAsFile() ? standaloneInBuild : env.projectRoot.getChildFile(kStandaloneName);
+#endif
 
     auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
     auto commonVst3 = progFiles.getChildFile("Common Files").getChildFile("VST3");
@@ -1074,6 +1162,17 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         outMessage = "Plugin build not found: " + env.synthVst3.getFullPathName();
         return false;
     }
+#if JUCE_WINDOWS
+    for (const auto& source : { env.clap, env.standalone })
+        if (!source.existsAsFile())
+        {
+            outMessage = "Build file not found: " + source.getFullPathName();
+            return false;
+        }
+    if (!checkWindowsAppFiles(outMessage))
+        return false;
+#endif
+
     juce::String err;
     if (!writeBackendDiscovery(env.projectRoot, err) ||
         (env.projectRoot.getChildFile("server.py").existsAsFile() &&
@@ -1098,7 +1197,16 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
             outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
             return false;
         }
-    outMessage = "Installed to " + targetVst3Dir.getFullPathName();
+    if (!installWindowsAppFile(env.clap, installedClap(), outMessage)
+        || !installWindowsAppFile(env.standalone, installedStandalone(), outMessage))
+        return false;
+    const auto shortcut = standaloneShortcut();
+    if (!shortcut.getParentDirectory().createDirectory() || !installedStandalone().createShortcut("Sound Detox", shortcut))
+    {
+        outMessage = "Could not create the Start menu shortcut at " + shortcut.getFullPathName();
+        return false;
+    }
+    outMessage = "VST3, CLAP and Standalone installed";
     return true;
 #elif JUCE_MAC
     juce::ignoreUnused(allowDefenderCfa);
@@ -1214,6 +1322,10 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
                  + (removeAu ? (" and " + auDir.getFullPathName()) : juce::String()) + ".";
     return true;
 #else
+#if JUCE_WINDOWS
+    if (!checkWindowsAppFiles(outMessage))
+        return false;
+#endif
     if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
         return false;
     for (const auto& n : names)
@@ -1224,7 +1336,17 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
             outMessage = formatInUseMessage(targetVst3Dir);
             return false;
         }
+#if JUCE_WINDOWS
+    for (const auto& file : { installedClap(), installedStandalone(), standaloneShortcut() })
+        if (file.exists() && !file.deleteFile())
+        {
+            outMessage = "Could not remove " + file.getFullPathName() + ". Close Sound Detox and any DAW using it.";
+            return false;
+        }
+    outMessage = "Sound Detox VST3, CLAP and Standalone were removed. Your library settings were kept.";
+#else
     outMessage = "Sound Detox was removed from " + targetVst3Dir.getFullPathName() + ".";
+#endif
     return true;
 #endif
 }
@@ -2769,8 +2891,8 @@ public:
             "Open your DAW (Logic Pro, Ableton, FL Studio, Reaper, Cubase, etc.) and rescan plugins if needed.",
             "Load \"Sound Detox\" as an AU or VST3 instrument.",
 #else
-            "Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins.",
-            "Load \"Sound Detox\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
+            "In Bitwig, rescan plugins and insert \"Sound Detox\" as a CLAP audio effect.",
+            "Use the VST3 instrument in other hosts, or open Sound Detox from the Windows Start menu.",
 #endif
             "Drop a sample into Sound Detox to find similar sounds in your libraries."
         };

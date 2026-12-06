@@ -1,6 +1,6 @@
 # Sound Detox by Lil Grass Block
 
-Windows x64 VST3 for finding local audio samples and Serum presets by sound. Drop one audio reference into the plugin in Bitwig and audition **one ranked list**. **Samples** and **Serum Presets** are independent filters, both on by default. Search and rendering run on your machine, not on a server you need to sign up for.
+Windows x64 CLAP effect, VST3 instrument, and standalone app for finding local audio samples and Serum presets by sound. Drop one audio reference into the plugin in Bitwig and audition **one ranked list**. **Samples** and **Serum Presets** are independent filters, both on by default. Search and rendering run on your machine, not on a server you need to sign up for.
 
 This is a fork of [Serum Finder at `9d0233f`](https://github.com/eternalyouthy/serum-finder/tree/9d0233f087005e533ce257967b263a5545d7f341), replacing the earlier Sound Detox prototype. The fork retains the JUCE plugin, Windows installer, local Python backend, and upstream matching models. Its first build targets the audio-reference workflow; it does not include text search or the prototype's CLAP2/XPU path.
 
@@ -12,7 +12,7 @@ Build from PowerShell in the repository root with Visual Studio C++ desktop tool
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 ```
 
-The CPU-limit wrapper is provided by the sibling Heaven checkout; see [development guidelines](AGENTS.md). Close your DAW before installing. Run `./SoundDetoxSetup.exe`, then rescan and load **Sound Detox** as a VST3 instrument. Setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
+The CPU-limit wrapper is provided by the sibling Heaven checkout; see [development guidelines](AGENTS.md). Close your DAW and Sound Detox before installing. Run `./SoundDetoxSetup.exe`, then rescan plugins. Setup installs the **Sound Detox** CLAP effect and a standalone Start menu shortcut. The VST3 instrument remains available; setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
 
 1. In setup or Sound Detox settings, use **Add folder**. Sound Detox checks subfolders and registers samples, Serum presets, or both based on the files it finds. To index presets, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
 2. Start indexing. The status shows scan and indexing progress while you use the plugin. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
@@ -25,6 +25,13 @@ To remove a file from disk, right-click its result and choose **Move sample/pres
 When Sound Detox recognizes a Serum library by its folder structure, sample search skips Serum's asset directories (such as `Tables`, `Impulses`, and `Multisamples`) and clearly labeled wavetable, single-cycle, and noise-oscillator directories in preset packs. Pack loops and one-shots remain eligible. The next indexing scan removes newly excluded entries without deleting any source files. To include audio from an otherwise excluded asset folder, add that folder directly.
 
 The installer may download Python dependencies, and the backend may download the supporting `laion/clap-htsat-unfused` checkpoint on first use if it is not already cached. Inference is local. For offline use, prepare those dependencies and cache the checkpoint while online; `HF_HUB_OFFLINE=1` disables Hugging Face network access. The ONNX timbre encoder is already in the build. Current performance and ranking on large mixed libraries have not been benchmarked.
+
+## Record a reference on Windows
+
+- **Bitwig:** Insert the **Sound Detox CLAP audio effect** after your synth. Click **Record** in the reference area, then **Stop**. The track passes through unchanged; auditions are added after the recording tap. The legacy VST3 instrument still uses file references.
+- **Standalone:** Open **Sound Detox** from Start. Choose a Windows playback device (or keep **System default**) and click **Record**. This captures that device's shared system mix, not microphone input. Standalone auditions are unavailable while recording. Native ASIO and exclusive output may bypass the shared mix. Use the pin beside the logo to keep the standalone window on top.
+
+The waveform grows in the reference area while recording. When you stop, select a region, audition it, or click **Search** for samples and presets. Takes are WAVs in `%APPDATA%\SerumFinder\Reference Takes`; they are not added to your search library.
 
 ## Enable legacy `.fxp` rendering
 
