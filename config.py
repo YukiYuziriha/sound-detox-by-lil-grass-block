@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,11 @@ def resolve_path(value: str | Path | None, base_dir: Path = PROJECT_ROOT) -> Pat
 
 
 _resolve_path = resolve_path
+
+
+def norm_path_key(path_str: str | Path) -> str:
+    """Normalize a filesystem path key across OS case rules and macOS NFD/NFC Unicode forms."""
+    return unicodedata.normalize("NFC", os.path.normcase(os.path.normpath(str(path_str))))
 
 
 def atomic_replace(src: Path, dst: Path, retries: int = 12, delay_sec: float = 0.05) -> None:

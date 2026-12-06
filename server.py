@@ -42,6 +42,12 @@ def _ensure_stdio_for_pythonw() -> None:
 
 
 _ensure_stdio_for_pythonw()
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 from contextlib import asynccontextmanager
 import json
@@ -65,6 +71,7 @@ from config import (
     atomic_replace,
     detect_default_paths,
     load_config,
+    norm_path_key,
     resolve_path,
     save_config,
 )
@@ -193,7 +200,7 @@ def _lib_signature(libs: list[PresetLibraryConfig]) -> list[tuple[str, str, str,
         (
             lib.name,
             lib.synth,
-            os.path.normcase(os.path.normpath(str(lib.path))),
+            norm_path_key(str(lib.path)),
             bool(lib.enabled),
         )
         for lib in libs

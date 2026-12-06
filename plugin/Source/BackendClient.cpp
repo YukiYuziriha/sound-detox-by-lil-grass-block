@@ -90,7 +90,7 @@ bool BackendClient::httpPostJson(const juce::String& endpoint, const juce::var& 
     juce::URL url = juce::URL(getBaseUrl() + endpoint).withPOSTData(jsonText);
     int statusCode = 0;
     auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
-                       .withExtraHeaders("Content-Type: application/json\r\n")
+                       .withExtraHeaders("Content-Type: application/json; charset=utf-8\r\n")
                        .withHttpRequestCmd("POST")
                        .withConnectionTimeoutMs(timeoutMs)
                        .withStatusCode(&statusCode);
@@ -142,6 +142,8 @@ bool BackendClient::ensureBackendStarted()
         proc = std::make_unique<juce::ChildProcess>();
         juce::StringArray args;
         args.add(exe);
+        args.add("-X");
+        args.add("utf8");
         args.add(disc.serverScript);
 
         if (!proc->start(args, 0))
@@ -221,7 +223,7 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
 
     int statusCode = 0;
     auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
-                       .withExtraHeaders("Content-Type: application/json\r\n")
+                       .withExtraHeaders("Content-Type: application/json; charset=utf-8\r\n")
                        .withHttpRequestCmd("POST")
                        .withConnectionTimeoutMs(60000)
                        .withStatusCode(&statusCode);

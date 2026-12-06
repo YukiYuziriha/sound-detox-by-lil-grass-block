@@ -122,7 +122,7 @@ Serum Finder for macOS
    Developer ID), macOS Gatekeeper may warn on first launch:
    - Right-click (or Control-click) SerumFinderSetup.app -> Open -> Open
    - Or run in Terminal: xattr -cr /Applications/SerumFinderSetup.app
-3. Follow the setup wizard to install Python 3.12+ dependencies, Serum Finder.vst3,
+3. Follow the setup wizard to install Python 3.12 (3.10-3.14 on Apple Silicon; 3.10-3.12 on Intel) dependencies, Serum Finder.vst3,
    Serum Finder.component (AU), and index your Serum 1 / Serum 2 presets.
 TXT
 

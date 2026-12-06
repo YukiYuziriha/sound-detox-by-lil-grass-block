@@ -15,7 +15,7 @@ from typing import Any, Sequence
 import librosa
 import numpy as np
 
-from config import AppConfig, load_config
+from config import AppConfig, load_config, norm_path_key
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError, get_audio_duration
 from src import features as F
 from src.timbre import TimbreEmbedder
@@ -50,7 +50,7 @@ def _relative_preset_parts(
 
     p = Path(path_str)
     if library_roots:
-        norm_p = os.path.normcase(os.path.normpath(path_str))
+        norm_p = norm_path_key(path_str)
         best_rel: str | None = None
         best_len = -1
         for root in library_roots:
@@ -58,7 +58,7 @@ def _relative_preset_parts(
                 root_str = str(root.resolve())
             except OSError:
                 root_str = str(root)
-            norm_r = os.path.normcase(os.path.normpath(root_str))
+            norm_r = norm_path_key(root_str)
             if not norm_r.endswith(os.sep):
                 norm_r += os.sep
             if norm_p.startswith(norm_r) and len(norm_r) > best_len:

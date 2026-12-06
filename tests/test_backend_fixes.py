@@ -1043,6 +1043,93 @@ class TestBugFixes(unittest.TestCase):
             res2 = subprocess.run(cmd, capture_output=True, text=True, check=True)
             self.assertIn("Standalone payload up to date:", res2.stdout)
 
+    def test_ascii_temp_dir_skips_cyrillic_and_unwritable_candidates(self) -> None:
+        from src import renderer as rnd
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cyr_tmp = root / "Пользователь_Олег"
+            cyr_tmp.mkdir()
+            blocked_dir = root / "blocked_ascii"
+            writable_dir = root / "writable_ascii"
+
+            orig_temp_file = rnd.tempfile.TemporaryFile
+
+            def _selective_temp_file(*args: Any, **kwargs: Any) -> Any:
+                d = kwargs.get("dir")
+                if d is not None and Path(d) == blocked_dir / "SerumFinder" / "tmp":
+                    raise PermissionError("Controlled Folder Access simulated block")
+                return orig_temp_file(*args, **kwargs)
+
+            with (
+                mock.patch.object(rnd.tempfile, "gettempdir", return_value=str(cyr_tmp)),
+                mock.patch.object(rnd, "_win32_short_path", return_value=None),
+                mock.patch.object(rnd.tempfile, "TemporaryFile", side_effect=_selective_temp_file),
+                mock.patch.dict(
+                    rnd.os.environ,
+                    {
+                        "ProgramData": str(blocked_dir),
+                        "PUBLIC": str(writable_dir),
+                        "SystemRoot": str(blocked_dir),
+                        "SystemDrive": str(blocked_dir),
+                    },
+                    clear=False,
+                ),
+            ):
+                chosen = rnd._ascii_temp_dir()
+
+            self.assertTrue(str(chosen).isascii())
+            self.assertEqual(chosen, writable_dir / "SerumFinder" / "tmp")
+            self.assertTrue(chosen.is_dir())
+
+    def test_cyrillic_nfd_vs_nfc_path_matching_in_indexer(self) -> None:
+        import unicodedata
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nfc_lib = root / unicodedata.normalize("NFC", "Пресеты_Сергей")
+            nfc_lib.mkdir()
+            preset = nfc_lib / unicodedata.normalize("NFC", "Бас_Йогурт.fxp")
+            preset.write_bytes(b"CcnK" + b"\x00" * 60)
+
+            cfg = AppConfig(
+                preset_libraries=[PresetLibraryConfig(name="RusLib", synth="serum1", path=nfc_lib, enabled=True)],
+                cache_dir=root / "cache",
+                index_dir=root / "index",
+            )
+            indexer = PresetIndexer(config=cfg, embedder=_DummyEmbedder(), timbre=_DummyTimbre())
+
+            nfd_preset_str = unicodedata.normalize("NFD", str(preset.resolve()))
+            prefixes = indexer._active_library_prefixes()
+            self.assertTrue(indexer._in_library_prefixes(nfd_preset_str, prefixes))
+
+            # Seed row with NFD path (as macOS APFS/HFS+ can yield) and verify NFC library matches it
+            _seed_indexed_preset(indexer, preset, library_name="RusLib", synth="serum1")
+            with indexer._connect() as conn:
+                conn.execute("UPDATE presets SET preset_path = ?", (nfd_preset_str,))
+
+            self.assertEqual(indexer.get_counts()["indexed"], 1)
+            with mock.patch("src.indexer.os.path.isfile", return_value=True):
+                self.assertEqual(indexer.export_index(), 1)
+            self.assertEqual(indexer.scan_libraries(), 0)
+            self.assertEqual(indexer.get_counts()["indexed"], 1)
+
+    def test_timbre_embedder_loads_onnx_from_cyrillic_path(self) -> None:
+        from src.timbre import DEFAULT_ONNX_PATH, TimbreEmbedder
+
+        if not DEFAULT_ONNX_PATH.is_file():
+            self.skipTest("models/timbre_encoder_v2.onnx not present")
+
+        with tempfile.TemporaryDirectory() as td:
+            cyr_dir = Path(td) / "Модель_Кириллица"
+            cyr_dir.mkdir()
+            dst_model = cyr_dir / "timbre_encoder_v2.onnx"
+            dst_model.write_bytes(DEFAULT_ONNX_PATH.read_bytes())
+
+            emb = TimbreEmbedder(model_path=dst_model)
+            emb.load()
+            self.assertTrue(emb.is_loaded)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

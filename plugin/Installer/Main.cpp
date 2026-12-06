@@ -1300,7 +1300,7 @@ public:
                 finish(false, true, "Paused", last);
                 return;
             }
-            started = process.start(juce::StringArray { pyExe.getFullPathName(), "-u", script.getFullPathName(), "--json-progress" },
+            started = process.start(juce::StringArray { pyExe.getFullPathName(), "-X", "utf8", "-u", script.getFullPathName(), "--json-progress" },
                                     juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr);
         }
         if (!started)
@@ -1635,14 +1635,23 @@ public:
         {
 #if JUCE_WINDOWS
             emit("Installing Python 3.12 with winget (this can take a few minutes)...");
-            const int code = runStreaming({ "winget", "install", "-e", "--id", "Python.Python.3.12", "--scope", "user",
-                                            "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity" });
+            int code = runStreaming({ "winget", "install", "-e", "--id", "Python.Python.3.12", "--scope", "user",
+                                      "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity" });
             if (threadShouldExit())
                 return;
+            if (findBasePython().isEmpty())
+            {
+                emit("Trying Windows Python launcher (py install 3.12)...");
+                const int pyCode = runStreaming({ "py", "install", "3.12" });
+                if (threadShouldExit())
+                    return;
+                if (code != 0)
+                    code = pyCode;
+            }
             if (code != 0 && findBasePython().isEmpty())
             {
-                done(State::NoPython, {}, "winget could not install Python (exit code " + juce::String(code) +
-                                              "). Download it from python.org, then press Check again.");
+                done(State::NoPython, {}, "Could not auto-install Python 3.12 (exit code " + juce::String(code) +
+                                              "). Click Get Python 3.12, then press Check again.");
                 return;
             }
             // fall through to Setup with the freshly installed Python
@@ -1652,7 +1661,7 @@ public:
                 if (juce::File(candidate).existsAsFile()) { brew = juce::File(candidate); break; }
             if (!brew.existsAsFile())
             {
-                done(State::NoPython, {}, "Homebrew not found. Download Python 3.12 from python.org, then press Check again.");
+                done(State::NoPython, {}, "Homebrew not found. Click Get Python 3.12, then press Check again.");
                 return;
             }
             emit("Installing Python 3.12 with Homebrew (this can take a few minutes)...");
@@ -1661,47 +1670,61 @@ public:
                 return;
             if (code != 0 && findBasePython().isEmpty())
             {
-                done(State::NoPython, {}, "Homebrew could not install Python (exit code " + juce::String(code) +
-                                              "). Download it from python.org, then press Check again.");
+                done(State::NoPython, {}, "Homebrew could not install Python 3.12 (exit code " + juce::String(code) +
+                                              "). Click Get Python 3.12, then press Check again.");
                 return;
             }
             // fall through to Setup with the freshly installed Python
 #else
-            done(State::NoPython, {}, "Install Python 3.10+ from your package manager or python.org, then press Check again.");
+            done(State::NoPython, {}, "Install Python 3.12 from your package manager or python.org, then press Check again.");
             return;
 #endif
         }
 
         if (mode == Mode::Check)
         {
-            if (venvPython().existsAsFile() && depsImport())
+            if (venvPython().existsAsFile() && venvIsCompatible() && depsImport())
             {
                 done(State::Ready, {}, "Python environment is ready.");
                 return;
             }
-            const auto base = findBasePython();
-            done(base.isEmpty() ? State::NoPython : State::NeedsSetup, base,
-                 base.isEmpty() ? "Python 3.10+ is required and was not found."
-                                : "Python found. Serum Finder's components still need to be installed.");
+            juce::String incompatibleNote;
+            const auto base = findBasePython(&incompatibleNote);
+            if (base.isEmpty())
+            {
+                done(State::NoPython, {},
+                     incompatibleNote.isNotEmpty()
+                         ? incompatibleNote
+                         : "Python 3.12 (64-bit) is required and was not found.");
+                return;
+            }
+            done(State::NeedsSetup, base, "Python found. Serum Finder's components still need to be installed.");
             return;
         }
 
         // Setup
-        auto base = findBasePython();
+        juce::String incompatibleNote;
+        auto base = findBasePython(&incompatibleNote);
         const auto venvDir = projectRoot.getChildFile(".venv");
-        // Verify pip is intact too: an interrupted venv creation can leave python.exe without ensurepip.
-        const bool needCreate = !venvPython().existsAsFile() || !venvHasPip();
+        // Verify compatibility and pip: an interrupted or incompatible venv (e.g. Python 3.15) must be replaced cleanly.
+        const bool venvOk = venvPython().existsAsFile() && venvIsCompatible();
+        const bool needCreate = !venvOk || !venvHasPip();
         if (threadShouldExit())
             return;
         if (needCreate)
         {
             if (base.isEmpty())
             {
-                done(State::NoPython, {}, "Python 3.10+ is required and was not found.");
+                done(State::NoPython, {},
+                     incompatibleNote.isNotEmpty()
+                         ? incompatibleNote
+                         : "Python 3.12 (64-bit) is required and was not found.");
                 return;
             }
             emit("Creating Python environment...");
-            juce::StringArray venvCmd { base, "-m", "venv" };
+            if (!venvOk && venvDir.exists())
+                venvDir.deleteRecursively();
+            juce::StringArray venvCmd { base, "-X", "utf8", "-m", "venv" };
             if (venvDir.exists())
                 venvCmd.add("--clear");
             venvCmd.add(venvDir.getFullPathName());
@@ -1709,7 +1732,7 @@ public:
             if (venvRc != 0 && !threadShouldExit() && venvDir.exists())
             {
                 venvDir.deleteRecursively();
-                venvRc = runStreaming({ base, "-m", "venv", venvDir.getFullPathName() });
+                venvRc = runStreaming({ base, "-X", "utf8", "-m", "venv", venvDir.getFullPathName() });
             }
             if (venvRc != 0 || threadShouldExit())
             {
@@ -1718,19 +1741,22 @@ public:
             }
         }
         emit("Installing components (numpy, librosa, torch, DawDreamer...). First time can take 5-15 minutes.");
-        const int code = runStreaming({ venvPython().getFullPathName(), "-m", "pip", "install", "--disable-pip-version-check",
+        const int code = runStreaming({ venvPython().getFullPathName(), "-X", "utf8", "-m", "pip", "install", "--disable-pip-version-check",
                                         "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() });
         if (threadShouldExit())
             return;
         const auto pipLastLine = lastLine;  // depsImport() emits its own status line
+        const auto pipErrLine = lastErrorLine;
         if (code != 0)
         {
-            done(State::Failed, base, "Installing components failed: " + pipLastLine);
+            const auto errDetail = pipErrLine.isNotEmpty() ? pipErrLine : pipLastLine;
+            done(State::Failed, base, "Installing components failed\n" + errDetail);
             return;
         }
         if (!depsImport())
         {
-            done(State::Failed, base, "Components installed, but Python cannot import them. Last pip output: " + pipLastLine);
+            const auto errDetail = pipErrLine.isNotEmpty() ? pipErrLine : pipLastLine;
+            done(State::Failed, base, "Components installed, but Python cannot import them.\n" + errDetail);
             return;
         }
         done(State::Ready, base, "Python environment is ready.");
@@ -1751,6 +1777,12 @@ private:
     void emit(const juce::String& line)
     {
         lastLine = line;
+        if (line.startsWithIgnoreCase("ERROR:")
+            || line.containsIgnoreCase("No matching distribution")
+            || line.containsIgnoreCase("Could not find a version"))
+        {
+            lastErrorLine = line;
+        }
         if (onLine)
             onLine(line);
     }
@@ -1763,6 +1795,7 @@ private:
 
     int runStreaming(const juce::StringArray& cmd)
     {
+        lastErrorLine.clear();
         auto p = std::make_shared<juce::ChildProcess>();
         {
             const juce::ScopedLock sl(processLock);
@@ -1867,34 +1900,153 @@ private:
 
     bool venvHasPip()
     {
-        return captureOutput({ venvPython().getFullPathName(), "-m", "pip", "--version" }, 20000).isNotEmpty();
+        return captureOutput({ venvPython().getFullPathName(), "-X", "utf8", "-m", "pip", "--version" }, 20000).isNotEmpty();
     }
 
     bool depsImport()
     {
         emit("Checking Python components...");
-        return captureOutput({ venvPython().getFullPathName(), "-c",
+        return captureOutput({ venvPython().getFullPathName(), "-X", "utf8", "-c",
                                "import numpy, librosa, soundfile, torch, transformers, onnxruntime, dawdreamer, pedalboard, fastapi, uvicorn, "
                                "serum2_preset_loader, dotenv, multipart; print('ok')" },
                              120000)
                    .endsWith("ok");
     }
 
-    // A real Python >= 3.10 (not the Microsoft Store stub / macOS CLT prompt stub), as an absolute path.
-    juce::String findBasePython()
+    struct ProbeInfo
     {
-        const auto probe = "import sys; print(sys.executable if sys.version_info >= (3, 10) else '')";
-#if JUCE_WINDOWS
-        for (const auto& cmd : { juce::StringArray { "py", "-3", "-c", probe }, juce::StringArray { "python", "-c", probe } })
+        bool ok = false;
+        juce::String version;
+        int bits = 0;
+        bool gil = true;
+        juce::String exe;
+    };
+
+    static const char* compatProbeScript()
+    {
+        return "import platform, struct, sys; "
+               "v = sys.version_info[:2]; "
+               "gil = getattr(sys, '_is_gil_enabled', lambda: True)(); "
+               "bits = struct.calcsize('P') * 8; "
+               "mac = tuple(int(x) for x in platform.mac_ver()[0].split('.')[:2] if x.isdigit()) if sys.platform == 'darwin' else (); "
+               "max_v = ((3, 12) if (platform.machine().lower() in ('x86_64', 'amd64') or (mac and mac < (13, 0))) "
+               "else ((3, 13) if (mac and mac < (14, 0)) else (3, 14))) if sys.platform == 'darwin' else (3, 14); "
+               "ok = (3, 10) <= v <= max_v and bits == 64 and gil; "
+               "print(('%s|%d.%d|%d|%d|%s') % ('OK' if ok else 'BAD', v[0], v[1], bits, int(gil), sys.executable))";
+    }
+
+    ProbeInfo probePython(const juce::StringArray& prefixCmd)
+    {
+        ProbeInfo info;
+        if (threadShouldExit())
+            return info;
+        juce::StringArray cmd(prefixCmd);
+        cmd.add("-X");
+        cmd.add("utf8");
+        cmd.add("-c");
+        cmd.add(compatProbeScript());
+        const auto out = captureOutput(cmd, 15000);
+        if (out.isEmpty())
+            return info;
+
+        juce::StringArray lines;
+        lines.addLines(out);
+        juce::String line;
+        for (int i = lines.size() - 1; i >= 0; --i)
         {
-            auto out = captureOutput(cmd, 15000);
-            if (out.isNotEmpty() && juce::File(out).existsAsFile() && !out.containsIgnoreCase("WindowsApps"))
-                return out;
+            if (lines[i].trim().isNotEmpty())
+            {
+                line = lines[i].trim();
+                break;
+            }
         }
-        auto programs = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                            .getParentDirectory().getChildFile("Local/Programs/Python");
-        // Newest first, and only 3.10+ (Python38 / Python39 folders do not qualify)
-        auto dirs = programs.findChildFiles(juce::File::findDirectories, false, "Python3*");
+        juce::StringArray parts;
+        parts.addTokens(line, "|", "");
+        if (parts.size() < 5)
+            return info;
+
+        const juce::String status = parts[0].trim();
+        info.version = parts[1].trim();
+        info.bits = parts[2].trim().getIntValue();
+        info.gil = parts[3].trim().getIntValue() != 0;
+        info.exe = parts[4].trim();
+#if JUCE_WINDOWS
+        if (info.exe.containsIgnoreCase("WindowsApps"))
+            return ProbeInfo {};
+#endif
+        if (info.exe.isEmpty() || !juce::File(info.exe).existsAsFile())
+            return ProbeInfo {};
+        info.ok = (status == "OK");
+        return info;
+    }
+
+    bool venvIsCompatible()
+    {
+        return probePython({ venvPython().getFullPathName() }).ok;
+    }
+
+    static juce::String formatIncompatibleMessage(const ProbeInfo& p)
+    {
+        if (p.bits > 0 && p.bits != 64)
+            return "Found " + juce::String(p.bits) + "-bit Python " + p.version + ". 64-bit Python 3.12 is required.";
+        if (!p.gil)
+            return "Found free-threaded Python " + p.version + " (not supported). Install standard Python 3.12.";
+        return "Found Python " + p.version + ", which is not supported by all components. Install Python 3.12.";
+    }
+
+    // A real 64-bit GIL-enabled Python compatible with dawdreamer / torch / onnxruntime, as an absolute path.
+    juce::String findBasePython(juce::String* outIncompatibleNote = nullptr)
+    {
+        auto tryCmd = [&](const juce::StringArray& prefix) -> juce::String {
+            const auto info = probePython(prefix);
+            if (info.ok)
+                return info.exe;
+            if (info.exe.isNotEmpty() && outIncompatibleNote != nullptr && outIncompatibleNote->isEmpty())
+                *outIncompatibleNote = formatIncompatibleMessage(info);
+            return {};
+        };
+        auto tryFile = [&](const juce::File& exe) -> juce::String {
+            if (!exe.existsAsFile())
+                return {};
+            return tryCmd({ exe.getFullPathName() });
+        };
+
+#if JUCE_WINDOWS
+        for (const auto* ver : { "3.12", "3.13", "3.11", "3.14", "3.10" })
+        {
+            if (auto hit = tryCmd({ "py", "-" + juce::String(ver) + "-64" }); hit.isNotEmpty())
+                return hit;
+            if (auto hit = tryCmd({ "py", "-" + juce::String(ver) }); hit.isNotEmpty())
+                return hit;
+        }
+
+        const auto localAppData = getStandaloneRoot().getParentDirectory();
+        const auto localPrograms = localAppData.getChildFile("Programs/Python");
+        const auto localPyMgr = localAppData.getChildFile("Python");
+        const auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
+
+        for (const auto* ver : { "3.12", "3.13", "3.11", "3.14", "3.10" })
+        {
+            const juce::String compact = juce::String(ver).replace(".", "");
+            for (const auto& cand : {
+                     localPrograms.getChildFile("Python" + compact + "/python.exe"),
+                     localPyMgr.getChildFile("pythoncore-" + juce::String(ver) + "-64/python.exe"),
+                     progFiles.getChildFile("Python" + compact + "/python.exe"),
+                     juce::File("C:\\Python" + compact + "\\python.exe"),
+                 })
+            {
+                if (auto hit = tryFile(cand); hit.isNotEmpty())
+                    return hit;
+            }
+        }
+
+        for (const auto& cmd : { juce::StringArray { "py", "-3" }, juce::StringArray { "python" } })
+        {
+            if (auto hit = tryCmd(cmd); hit.isNotEmpty())
+                return hit;
+        }
+
+        auto dirs = localPrograms.findChildFiles(juce::File::findDirectories, false, "Python3*");
         std::sort(dirs.begin(), dirs.end(), [](const juce::File& a, const juce::File& b) {
             return a.getFileName().substring(7).getIntValue() > b.getFileName().substring(7).getIntValue();
         });
@@ -1902,39 +2054,41 @@ private:
         {
             if (dir.getFileName().substring(7).getIntValue() < 10)
                 continue;
-            if (auto exe = dir.getChildFile("python.exe"); exe.existsAsFile())
-                return exe.getFullPathName();
+            if (auto hit = tryFile(dir.getChildFile("python.exe")); hit.isNotEmpty())
+                return hit;
         }
         return {};
 #elif JUCE_MAC
         // Finder-launched .app bundles have minimal PATH, so check known install locations explicitly.
         juce::StringArray candidates;
-        for (const auto* ver : { "3.12", "3.11", "3.13", "3.10" })
+        for (const auto* ver : { "3.12", "3.11", "3.13", "3.14", "3.10" })
+        {
             candidates.add("/Library/Frameworks/Python.framework/Versions/" + juce::String(ver) + "/bin/python3");
-        for (const auto* prefix : { "/opt/homebrew/bin", "/usr/local/bin" })
-            for (const auto* name : { "python3.12", "python3.11", "python3.13", "python3.10", "python3" })
-                candidates.add(juce::String(prefix) + "/" + name);
+            candidates.add("/opt/homebrew/opt/python@" + juce::String(ver) + "/bin/python" + ver);
+            candidates.add("/opt/homebrew/bin/python" + juce::String(ver));
+            candidates.add("/usr/local/opt/python@" + juce::String(ver) + "/bin/python" + ver);
+            candidates.add("/usr/local/bin/python" + juce::String(ver));
+        }
+        candidates.add("/opt/homebrew/bin/python3");
+        candidates.add("/usr/local/bin/python3");
         candidates.add(juce::File::getSpecialLocation(juce::File::userHomeDirectory)
                            .getChildFile(".pyenv/shims/python3").getFullPathName());
+        candidates.add("/Library/Frameworks/Python.framework/Versions/Current/bin/python3");
         if (juce::File("/Library/Developer/CommandLineTools/usr/bin/python3").existsAsFile()
             || juce::File("/Applications/Xcode.app").isDirectory())
             candidates.add("/usr/bin/python3");
 
         for (const auto& cand : candidates)
         {
-            if (!juce::File(cand).existsAsFile())
-                continue;
-            auto out = captureOutput({ cand, "-c", probe }, 15000);
-            if (out.isNotEmpty() && juce::File(out).existsAsFile())
-                return out;
+            if (auto hit = tryFile(juce::File(cand)); hit.isNotEmpty())
+                return hit;
         }
         return {};
 #else
-        for (const auto& cmd : { juce::StringArray { "python3", "-c", probe }, juce::StringArray { "python", "-c", probe } })
+        for (const auto* name : { "python3.12", "python3.13", "python3.11", "python3.14", "python3.10", "python3", "python" })
         {
-            auto out = captureOutput(cmd, 15000);
-            if (out.isNotEmpty() && juce::File(out).existsAsFile())
-                return out;
+            if (auto hit = tryCmd({ name }); hit.isNotEmpty())
+                return hit;
         }
         return {};
 #endif
@@ -1945,10 +2099,12 @@ private:
     juce::CriticalSection processLock;
     std::shared_ptr<juce::ChildProcess> activeProc;
     juce::String lastLine;
+    juce::String lastErrorLine;
 };
 
 // Status strip at the top of the setup page.
-class PythonBanner : public juce::Component
+class PythonBanner : public juce::Component,
+                     public juce::SettableTooltipClient
 {
 public:
     std::function<void()> onSetup, onInstallPython, onDownload, onRecheck;
@@ -1967,8 +2123,18 @@ public:
     {
         state = s;
         isBusy = busy;
-        text = message;
-        detail.clear();
+        const int nl = message.indexOfChar('\n');
+        if (nl >= 0)
+        {
+            text = message.substring(0, nl).trim();
+            detail = message.substring(nl + 1).trim();
+        }
+        else
+        {
+            text = message;
+            detail.clear();
+        }
+        setTooltip(detail.isNotEmpty() ? (text + "\n" + detail) : text);
         primaryBtn.setVisible(false);
         secondaryBtn.setVisible(false);
         progress.setVisible(busy);
@@ -1981,23 +2147,23 @@ public:
                                  || juce::File("/usr/local/bin/brew").existsAsFile();
             if (hasBrew)
             {
-                show(primaryBtn, "Install Python for me", onInstallPython);
+                show(primaryBtn, "Install Python 3.12", onInstallPython);
                 show(secondaryBtn, "Check again", onRecheck);
             }
             else
             {
-                show(primaryBtn, "Get Python", onDownload);
+                show(primaryBtn, "Get Python 3.12", onDownload);
                 show(secondaryBtn, "Check again", onRecheck);
             }
 #else
-            show(primaryBtn, "Install Python for me", onInstallPython);
+            show(primaryBtn, "Install Python 3.12", onInstallPython);
             show(secondaryBtn, "Check again", onRecheck);
 #endif
         }
         else if (!busy && s == PythonEnvJob::State::Failed)
         {
             show(primaryBtn, "Try again", onSetup);
-            show(secondaryBtn, "Get Python", onDownload);
+            show(secondaryBtn, "Get Python 3.12", onDownload);
         }
         resized();
         repaint();
@@ -2150,11 +2316,7 @@ public:
         pyBanner.onSetup = [this] { runPythonJob(PythonEnvJob::Mode::Setup); };
         pyBanner.onInstallPython = [this] { runPythonJob(PythonEnvJob::Mode::InstallPython); };
         pyBanner.onRecheck = [this] { runPythonJob(PythonEnvJob::Mode::Check); };
-#if JUCE_MAC
-        pyBanner.onDownload = [] { juce::URL("https://www.python.org/downloads/macos/").launchInDefaultBrowser(); };
-#else
-        pyBanner.onDownload = [] { juce::URL("https://www.python.org/downloads/windows/").launchInDefaultBrowser(); };
-#endif
+        pyBanner.onDownload = [] { juce::URL("https://www.python.org/downloads/release/python-31210/").launchInDefaultBrowser(); };
         addAndMakeVisible(pyBanner);
 
         recount();

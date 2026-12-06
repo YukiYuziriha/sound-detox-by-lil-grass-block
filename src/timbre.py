@@ -114,8 +114,9 @@ class TimbreEmbedder:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = self.threads
             opts.inter_op_num_threads = 1
+            # Pass raw bytes so ORT never hits C-runtime narrow-path issues on non-ASCII Windows paths
             self._session = ort.InferenceSession(
-                str(self.model_path),
+                self.model_path.read_bytes(),
                 sess_options=opts,
                 providers=["CPUExecutionProvider"],
             )

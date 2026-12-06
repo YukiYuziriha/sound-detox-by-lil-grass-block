@@ -64,26 +64,54 @@ def resolve_vst3_path(plugin_path: Path) -> Path:
     return plugin_path
 
 
+def _win32_short_path(path: Path) -> Path | None:
+    """Return an ASCII 8.3 short path on Windows when available, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        raw = str(path)
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(raw, buf, len(buf))
+        if n > 0 and n < len(buf) and buf.value.isascii():
+            return Path(buf.value)
+    except Exception:
+        pass
+    return None
+
+
 def _ascii_temp_dir() -> Path:
     """A writable temp folder whose path is pure ASCII.
 
     %TEMP% lives under the user profile, so it is non-ASCII for e.g. Cyrillic Windows
     usernames, which is exactly the case the ASCII copy is meant to work around.
     """
-    candidates = [Path(tempfile.gettempdir())]
+    raw_tmp = Path(tempfile.gettempdir())
+    candidates: list[Path] = [raw_tmp]
     if sys.platform == "win32":
+        if not str(raw_tmp).isascii():
+            short_tmp = _win32_short_path(raw_tmp)
+            if short_tmp is not None:
+                candidates.append(short_tmp)
+        candidates.append(Path(os.environ.get("ProgramData", "C:/ProgramData")) / "SerumFinder" / "tmp")
         candidates.append(Path(os.environ.get("PUBLIC", "C:/Users/Public")) / "SerumFinder" / "tmp")
+        candidates.append(Path(os.environ.get("SystemRoot", "C:/Windows")) / "Temp" / "SerumFinder")
         candidates.append(Path(os.environ.get("SystemDrive", "C:") + "/") / "SerumFinderTmp")
+    else:
+        candidates.append(Path("/tmp/SerumFinder"))
     candidates.append(Path(__file__).resolve().parent.parent / "data" / "tmp")
     for cand in candidates:
         if not str(cand).isascii():
             continue
         try:
             cand.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile(dir=cand):
+                pass
             return cand
         except OSError:
             continue
-    return Path(tempfile.gettempdir())
+    return raw_tmp
 
 
 def parse_fxp(preset_path: Path) -> FxpInfo:
@@ -213,26 +241,29 @@ class BatchHostSession:
         self._init_session()
 
     def _init_session(self) -> None:
-        ext = self.plugin_path.suffix.lower()
+        load_path = self.plugin_path
+        if sys.platform == "win32" and not str(load_path).isascii():
+            load_path = _win32_short_path(load_path) or load_path
+        ext = load_path.suffix.lower()
         if self.synth_kind == "serum2":
             import dawdreamer as dd
 
             self._mode = "dawdreamer_serum2"
             self._engine = dd.RenderEngine(self.sample_rate, 512)
-            self._synth = self._engine.make_plugin_processor("serum2", str(self.plugin_path))
+            self._synth = self._engine.make_plugin_processor("serum2", str(load_path))
             self._engine.load_graph([(self._synth, [])])
         elif ext in (".dll", ".vst"):
             import dawdreamer as dd
 
             self._mode = "dawdreamer_vst2"
             self._engine = dd.RenderEngine(self.sample_rate, 512)
-            self._synth = self._engine.make_plugin_processor("serum1", str(self.plugin_path))
+            self._synth = self._engine.make_plugin_processor("serum1", str(load_path))
             self._engine.load_graph([(self._synth, [])])
         elif ext == ".vst3":
             import pedalboard
 
             self._mode = "pedalboard_vst3"
-            self._pb_plugin = pedalboard.load_plugin(str(self.plugin_path))
+            self._pb_plugin = pedalboard.load_plugin(str(load_path))
             pd0 = self._pb_plugin.preset_data
             if pd0 is None or len(pd0) < 48:
                 raise RuntimeError("Serum.vst3 did not expose a valid preset_data header.")

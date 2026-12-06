@@ -124,11 +124,11 @@ Contributors: enable the pre-push guard once per clone with `git config core.hoo
 Download [**`SerumFinderSetup-macOS.dmg`**](https://github.com/eternalyouthy/serum-finder/releases/latest/download/SerumFinderSetup-macOS.dmg) from [GitHub Releases](https://github.com/eternalyouthy/serum-finder/releases/latest) (or the latest GitHub Actions build artifact), open it, and launch **`SerumFinderSetup.app`**. It bundles the Universal (`arm64` + `x86_64`) **VST3** and **Audio Unit (AU)** plugins, the ONNX timbre model, and the Python backend into `~/Library/Application Support/SerumFinder`.
 
 - Because open-source CI builds are ad-hoc signed, if macOS Gatekeeper blocks the first launch, **right-click → Open** on `SerumFinderSetup.app` (or run `xattr -cr SerumFinderSetup.app`).
-- The setup wizard detects Python 3.10+ (or installs Python 3.12 via Homebrew / links to python.org), installs `requirements.txt` into `.venv`, detects Serum 1 / Serum 2 and your preset folders, installs `Serum Finder.vst3` and `Serum Finder.component`, and indexes your presets.
+- The setup wizard detects Python 3.10–3.14 (3.12 recommended; 3.10–3.12 on Intel Mac), installs `requirements.txt` into `.venv`, detects Serum 1 / Serum 2 and your preset folders, installs `Serum Finder.vst3` and `Serum Finder.component`, and indexes your presets.
 
 ## Build from source (macOS)
 
-Needs Xcode Command Line Tools, CMake (3.22+), Python 3.10+, and optionally `ninja` (`brew install ninja`); JUCE is fetched on the first configure.
+Needs Xcode Command Line Tools, CMake (3.22+), Python 3.10–3.14 (3.12 recommended; 3.10–3.12 on Intel Mac), and optionally `ninja` (`brew install ninja`); JUCE is fetched on the first configure.
 
 ```bash
 ./scripts/build_macos.sh

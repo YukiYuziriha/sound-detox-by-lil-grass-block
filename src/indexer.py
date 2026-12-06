@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 import numpy as np
 
-from config import PROJECT_ROOT, AppConfig, atomic_replace, load_config
+from config import PROJECT_ROOT, AppConfig, atomic_replace, load_config, norm_path_key
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
@@ -262,7 +262,7 @@ class PresetIndexer:
                 """
             ).fetchall()
             existing_by_key: dict[str, sqlite3.Row] = {
-                os.path.normcase(os.path.normpath(str(r["preset_path"]))): r for r in existing_rows
+                norm_path_key(str(r["preset_path"])): r for r in existing_rows
             }
             seen_keys: set[str] = set()
             stale_files: list[Path] = []
@@ -280,7 +280,7 @@ class PresetIndexer:
                     except OSError:
                         continue
                     resolved = str(resolved_path)
-                    norm_key = os.path.normcase(os.path.normpath(resolved))
+                    norm_key = norm_path_key(resolved)
                     if norm_key in seen_keys:
                         continue
                     seen_keys.add(norm_key)
@@ -374,7 +374,7 @@ class PresetIndexer:
                             (file_mtime, file_size, row_id),
                         )
 
-            cache_prefix = os.path.normcase(os.path.normpath(str(self.config.cache_dir.resolve())))
+            cache_prefix = norm_path_key(str(self.config.cache_dir.resolve()))
             if not cache_prefix.endswith(os.sep):
                 cache_prefix += os.sep
 
@@ -393,7 +393,7 @@ class PresetIndexer:
                         stale_files.append(Path(str(ap)))
                 preview_str = str(prev["preview_wav"] or "")
                 if preview_str:
-                    norm_prev = os.path.normcase(os.path.normpath(preview_str))
+                    norm_prev = norm_path_key(preview_str)
                     if norm_prev.startswith(cache_prefix):
                         stale_files.append(Path(preview_str))
 
@@ -473,7 +473,7 @@ class PresetIndexer:
                 resolved_path = lib.path.resolve()
             except OSError:
                 resolved_path = lib.path
-            norm = os.path.normcase(os.path.normpath(str(resolved_path)))
+            norm = norm_path_key(str(resolved_path))
             if not norm.endswith(os.sep):
                 norm += os.sep
             entries.append((norm, resolved_path, lib.name, resolved_path.is_dir()))
@@ -490,7 +490,7 @@ class PresetIndexer:
     ) -> tuple[str, Path, str, bool] | None:
         if not entries:
             return None
-        norm = os.path.normcase(os.path.normpath(preset_path))
+        norm = norm_path_key(preset_path)
         for entry in entries:
             if norm.startswith(entry[0]):
                 return entry
@@ -500,7 +500,7 @@ class PresetIndexer:
     def _in_library_prefixes(preset_path: str, prefixes: list[str]) -> bool:
         if not prefixes:
             return False
-        norm = os.path.normcase(os.path.normpath(preset_path))
+        norm = norm_path_key(preset_path)
         return any(norm.startswith(pref) for pref in prefixes)
 
     def _run_render_batch(
@@ -555,13 +555,15 @@ class PresetIndexer:
                 manifest_path = Path(tf.name)
 
             proc = subprocess.Popen(
-                [sys.executable, "-u", "-m", "src.render_worker", str(manifest_path)],
+                [sys.executable, "-X", "utf8", "-u", "-m", "src.render_worker", str(manifest_path)],
                 cwd=str(PROJECT_ROOT),
                 # On Windows the worker watches SERUM_FINDER_PARENT_PID via WaitForSingleObject
                 # (avoiding synchronous stdin pipe locks); POSIX keeps the stdin-EOF pipe open.
                 stdin=subprocess.DEVNULL if sys.platform == "win32" else subprocess.PIPE,
                 env={
                     **os.environ,
+                    "PYTHONUTF8": "1",
+                    "PYTHONIOENCODING": "utf-8",
                     "SERUM_FINDER_PARENT_PID": str(os.getpid()),
                     "SERUM_FINDER_PARENT_PIPE": "1",
                 },
