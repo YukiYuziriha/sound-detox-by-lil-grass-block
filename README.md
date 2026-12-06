@@ -19,10 +19,18 @@ Sound Detox forks [Serum Finder at `9d0233f087005e533ce257967b263a5545d7f341`](h
 **Windows x64 only.** Check [GitHub Releases](https://github.com/YukiYuziriha/sound-detox-by-lil-grass-block/releases) for `SoundDetoxSetup.exe`. If no installer is listed, see [Build from source](#build-from-source). macOS is not a public release target.
 
 1. Close your DAW and any running copy of Sound Detox, then run `SoundDetoxSetup.exe` and follow setup.
-2. Rescan plugins in your DAW. Load **Sound Detox** as a CLAP audio effect for live recording, or as a VST3 instrument for file references. If the CLAP doesn't appear, check that the host scans `%LOCALAPPDATA%\Programs\Common\CLAP`.
-3. To use the standalone app, open **Sound Detox** from the Start menu.
+2. If you install a plugin, rescan plugins in your DAW. Load **Sound Detox** as a CLAP audio effect for live recording, or as a VST3 instrument for file references. If the CLAP doesn't appear, check that your host scans the CLAP destination you chose.
+3. If you install **Standalone**, open **Sound Detox** from the Start menu.
 
-Setup is designed to replace the old Serum Finder bundles in the selected VST3 folder while retaining existing library settings. An in-place upgrade and recall in existing DAW projects have not been verified.
+The upcoming Windows setup options are designed to give **VST3**, **CLAP**, and **Standalone** independent checkboxes and destination folders. All three are checked by default. Changing one destination doesn't change the others, and unchecking a format leaves any existing copy of that format untouched. The Windows defaults stay the same:
+
+| Format | Default destination folder |
+| --- | --- |
+| VST3 | `C:\Program Files\Common Files\VST3` |
+| CLAP | `%LOCALAPPDATA%\Programs\Common\CLAP` |
+| Standalone | `%LOCALAPPDATA%\Programs\Sound Detox` |
+
+When VST3 is selected, setup is designed to replace old Serum Finder bundles in the selected VST3 folder. On an upgrade, leaving the library settings unchanged preserves the existing library folders and index.
 
 ## Index a library and search
 

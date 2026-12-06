@@ -25,6 +25,7 @@
   #define NOMINMAX
  #endif
  #include <windows.h>
+ #include <objbase.h>
  #include <shellapi.h>
  #include <restartmanager.h>
 #endif
@@ -64,6 +65,14 @@ struct LibraryFolder
     juce::String source { "preset" };
     bool enabled { true };
     int fileCount { -1 };
+};
+
+struct InstallTargets
+{
+    juce::File vst3, clap, standalone;
+    bool installVst3 = true;
+    bool installClap = true;
+    bool installStandalone = true;
 };
 
 struct DetectedEnv
@@ -140,23 +149,39 @@ juce::File standaloneShortcut()
         .getChildFile("Microsoft/Windows/Start Menu/Programs/Sound Detox.lnk");
 }
 
-bool checkWindowsAppFiles(juce::String& outError)
+bool checkWindowsAppFile(const juce::File& file, juce::String& outError)
 {
-    for (const auto& file : { installedClap(), installedStandalone() })
+    if (!file.exists())
+        return true;
+    if (file.isDirectory())
     {
-        if (!file.exists())
-            continue;
-        const auto handle = CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_WRITE | DELETE,
-                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE)
-        {
-            outError = "Cannot update " + file.getFileName() + ". Close Sound Detox and any DAW using it.";
-            return false;
-        }
-        CloseHandle(handle);
+        outError = "Expected a file, but found a folder at " + file.getFullPathName();
+        return false;
     }
+    const auto handle = CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_WRITE | DELETE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        // The Force close action only knows about VST3 locks.
+        outError = "Cannot access " + file.getFullPathName()
+                 + ". Close Sound Detox and any DAW using it, and check folder permissions.";
+        return false;
+    }
+    CloseHandle(handle);
     return true;
+}
+
+bool shortcutPointsTo(const juce::File& shortcut, const juce::File& exe)
+{
+    if (!shortcut.existsAsFile() || shortcut.isSymbolicLink())
+        return false;
+    // Read the stored .lnk path without asking the shell to find a replacement for a missing exe.
+    const auto com = CoInitialize(nullptr);
+    const auto path = shortcut.getNativeLinkedTarget();
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    return juce::File::isAbsolutePath(path) && juce::File(path) == exe;
 }
 
 bool installWindowsAppFile(const juce::File& source, const juce::File& dest, juce::String& outError)
@@ -171,6 +196,57 @@ bool installWindowsAppFile(const juce::File& source, const juce::File& dest, juc
         return false;
     }
     return true;
+}
+#endif
+
+InstallTargets resolveInstallTargets(const juce::File& vst3Dir, const InstallTargets* targets)
+{
+    if (targets != nullptr)
+        return *targets;
+
+    InstallTargets defaults;
+    defaults.vst3 = vst3Dir;
+#if JUCE_WINDOWS
+    defaults.clap = installedClap().getParentDirectory();
+    defaults.standalone = installedStandalone().getParentDirectory();
+#endif
+    return defaults;
+}
+
+bool validateTargetDir(const juce::File& dir, const juce::String& format, juce::String& outError)
+{
+    if (juce::File::isAbsolutePath(dir.getFullPathName()) && !dir.existsAsFile())
+        return true;
+    outError = "Choose an absolute folder path for " + format + ".";
+    return false;
+}
+
+#if JUCE_WINDOWS
+juce::StringArray selectedWindowsFormats(const InstallTargets& targets)
+{
+    juce::StringArray formats;
+    if (targets.installVst3)       formats.add("VST3");
+    if (targets.installClap)       formats.add("CLAP");
+    if (targets.installStandalone) formats.add("Standalone");
+    return formats;
+}
+
+juce::String describeWindowsFormats(const juce::StringArray& formats)
+{
+    const auto count = formats.size();
+    return count < 2 ? formats[0] : formats.joinIntoString(", ", 0, count - 1) + " and " + formats[count - 1];
+}
+
+bool validateWindowsTargets(const InstallTargets& targets, const juce::StringArray& formats, juce::String& outError)
+{
+    if (formats.isEmpty())
+    {
+        outError = "Select at least one of VST3, CLAP or Standalone.";
+        return false;
+    }
+    return (!targets.installVst3 || validateTargetDir(targets.vst3, "VST3", outError))
+        && (!targets.installClap || validateTargetDir(targets.clap, "CLAP", outError))
+        && (!targets.installStandalone || validateTargetDir(targets.standalone, "Standalone", outError));
 }
 #endif
 
@@ -1285,10 +1361,10 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
 #endif
 }
 
-bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
+bool performInstall(const DetectedEnv& env, const juce::File& defaultVst3Dir,
                     const juce::String& s2Plugin, const juce::Array<LibraryFolder>& folders, juce::String& outMessage,
                     bool allowDefenderCfa = true, bool* outInUse = nullptr,
-                    bool setupChanged = false, bool upgradeOnly = false)
+                    bool setupChanged = false, bool upgradeOnly = false, const InstallTargets* targets = nullptr)
 {
     juce::ignoreUnused(setupChanged, upgradeOnly);
     if (outInUse != nullptr)
@@ -1298,42 +1374,59 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         outMessage = env.extractError;
         return false;
     }
+    const auto selected = resolveInstallTargets(defaultVst3Dir, targets);
+    const auto& targetVst3Dir = selected.vst3;
 #if JUCE_WINDOWS
+    const auto formats = selectedWindowsFormats(selected);
+    if (!validateWindowsTargets(selected, formats, outMessage))
+        return false;
+    const auto clap = selected.installClap ? selected.clap.getChildFile(kClapName) : juce::File();
+    const auto standalone = selected.installStandalone ? selected.standalone.getChildFile(kStandaloneName) : juce::File();
     if (env.preserveBackend && findPreservableBackend() != env.projectRoot)
     {
         outMessage = "The existing backend changed or is no longer available. Restart Setup and check your backend.";
         return false;
     }
-    if (upgradeOnly && (!env.preserveBackend || !targetVst3Dir.getChildFile(kPluginBundleNames[0]).exists()))
+    if (upgradeOnly && (!env.preserveBackend || !selected.installVst3
+                         || !targetVst3Dir.getChildFile(kPluginBundleNames[0]).exists()))
     {
         outMessage = "Upgrade requires an existing Sound Detox VST3 at " + targetVst3Dir.getFullPathName();
         return false;
     }
     // Check the bundle contents, not just the presence of the source directory.
-    if (!env.synthVst3.getChildFile("Contents/x86_64-win/Sound Detox.vst3").existsAsFile())
+    if (selected.installVst3 && !env.synthVst3.getChildFile("Contents/x86_64-win/Sound Detox.vst3").existsAsFile())
 #else
-    if (!env.synthVst3.exists())
+    if (selected.installVst3 && !env.synthVst3.exists())
 #endif
     {
         outMessage = "Plugin build not found: " + env.synthVst3.getFullPathName();
         return false;
     }
 #if JUCE_WINDOWS
-    if (env.synthVst3 == targetVst3Dir.getChildFile(env.synthVst3.getFileName()))
+    if (selected.installVst3 && env.synthVst3 == targetVst3Dir.getChildFile(env.synthVst3.getFileName()))
     {
         outMessage = "The install destination contains the source VST3 bundle. Choose a different destination.";
         return false;
     }
-    for (const auto& source : { env.clap, env.standalone })
+    const auto checkApp = [&](const juce::File& source, const juce::File& dest) {
         if (!source.existsAsFile())
         {
             outMessage = "Build file not found: " + source.getFullPathName();
             return false;
         }
-    if (!checkWindowsAppFiles(outMessage))
+        if (source == dest)
+        {
+            outMessage = "The install destination contains the source file " + source.getFullPathName()
+                       + ". Choose a different destination.";
+            return false;
+        }
+        return checkWindowsAppFile(dest, outMessage);
+    };
+    if ((selected.installClap && !checkApp(env.clap, clap))
+        || (selected.installStandalone && !checkApp(env.standalone, standalone)))
         return false;
     bool lockCheckCompleted = false;
-    if (!findLockingProcesses(targetVst3Dir, &lockCheckCompleted).isEmpty())
+    if (selected.installVst3 && !findLockingProcesses(targetVst3Dir, &lockCheckCompleted).isEmpty())
     {
         if (outInUse != nullptr)
             *outInUse = true;
@@ -1346,6 +1439,17 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         outMessage = "Could not check whether Sound Detox.vst3 is in use; no apps were updated.";
         return false;
     }
+#elif JUCE_MAC
+    const bool haveAu = env.synthAu.exists();
+    if (!selected.installVst3 && !haveAu)
+    {
+        outMessage = "Select VST3 to install Sound Detox.";
+        return false;
+    }
+    if (!validateTargetDir(targetVst3Dir, "VST3", outMessage))
+        return false;
+#else
+    juce::ignoreUnused(targetVst3Dir);
 #endif
 
     juce::String err;
@@ -1366,42 +1470,53 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
 #if JUCE_WINDOWS
     const juce::String cfaCmd = allowDefenderCfa && !upgradeOnly && (!env.preserveBackend || setupChanged)
         ? buildDefenderCfaBatchLine(env.projectRoot) : juce::String();
-    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd, outInUse, !upgradeOnly))
+    if (selected.installVst3)
     {
-        outMessage = err;
-        return false;
-    }
-    for (const auto& n : kPluginBundleNames)
-        if (!targetVst3Dir.getChildFile(n).exists())
+        if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd, outInUse, !upgradeOnly))
         {
-            outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
+            outMessage = err;
             return false;
         }
-    if (!installWindowsAppFile(env.clap, installedClap(), outMessage)
-        || !installWindowsAppFile(env.standalone, installedStandalone(), outMessage))
-        return false;
-    const auto shortcut = standaloneShortcut();
-    if (!shortcut.getParentDirectory().createDirectory() || !installedStandalone().createShortcut("Sound Detox", shortcut))
+        for (const auto& n : kPluginBundleNames)
+            if (!targetVst3Dir.getChildFile(n).exists())
+            {
+                outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
+                return false;
+            }
+    }
+    else if (cfaCmd.isNotEmpty())
     {
-        outMessage = "Could not create the Start menu shortcut at " + shortcut.getFullPathName();
+        juce::String ignored;
+        runElevatedBatchScript(cfaCmd, ignored);
+    }
+    if (selected.installClap && !installWindowsAppFile(env.clap, clap, outMessage))
         return false;
+    if (selected.installStandalone)
+    {
+        if (!installWindowsAppFile(env.standalone, standalone, outMessage))
+            return false;
+        const auto shortcut = standaloneShortcut();
+        if (!shortcut.getParentDirectory().createDirectory() || !standalone.createShortcut("Sound Detox", shortcut))
+        {
+            outMessage = "Could not create the Start menu shortcut at " + shortcut.getFullPathName();
+            return false;
+        }
     }
     if (env.preserveBackend && setupChanged && !writeProjectConfig(env.projectRoot, s2Plugin, folders, outMessage))
         return false;
-    outMessage = "VST3, CLAP and Standalone installed";
+    outMessage = describeWindowsFormats(formats) + " installed";
     if (env.preserveBackend && !setupChanged)
         outMessage += "; existing backend, library settings and index kept";
     return true;
 #elif JUCE_MAC
     juce::ignoreUnused(allowDefenderCfa);
     const auto auDir = resolveAuDirForVst3Dir(targetVst3Dir);
-    const bool haveAu = env.synthAu.exists();
-    const bool vst3Writable = isDirectoryDirectlyWritable(targetVst3Dir);
+    const bool vst3Writable = !selected.installVst3 || isDirectoryDirectlyWritable(targetVst3Dir);
     const bool auWritable = !haveAu || isDirectoryDirectlyWritable(auDir);
 
     if (vst3Writable && auWritable)
     {
-        if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, {}, outInUse))
+        if (selected.installVst3 && !syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, {}, outInUse))
         {
             outMessage = err;
             return false;
@@ -1415,13 +1530,16 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
     else
     {
         juce::String sh;
-        sh << "mkdir -p " << shellSingleQuote(targetVst3Dir.getFullPathName()) << "\n";
-        for (const auto& n : removeNames)
-            sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
-        const auto dstVst3 = targetVst3Dir.getChildFile(env.synthVst3.getFileName()).getFullPathName();
-        sh << "/usr/bin/ditto " << shellSingleQuote(env.synthVst3.getFullPathName()) << " " << shellSingleQuote(dstVst3) << "\n";
-        sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstVst3) << "\n";
-        sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstVst3) << " >/dev/null 2>&1 || true\n";
+        if (selected.installVst3)
+        {
+            sh << "mkdir -p " << shellSingleQuote(targetVst3Dir.getFullPathName()) << "\n";
+            for (const auto& n : removeNames)
+                sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
+            const auto dstVst3 = targetVst3Dir.getChildFile(env.synthVst3.getFileName()).getFullPathName();
+            sh << "/usr/bin/ditto " << shellSingleQuote(env.synthVst3.getFullPathName()) << " " << shellSingleQuote(dstVst3) << "\n";
+            sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstVst3) << "\n";
+            sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstVst3) << " >/dev/null 2>&1 || true\n";
+        }
         if (haveAu)
         {
             sh << "mkdir -p " << shellSingleQuote(auDir.getFullPathName()) << "\n";
@@ -1440,7 +1558,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
     }
 
     for (const auto& n : kPluginBundleNames)
-        if (!targetVst3Dir.getChildFile(n).exists())
+        if (selected.installVst3 && !targetVst3Dir.getChildFile(n).exists())
         {
             outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
             return false;
@@ -1450,9 +1568,9 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
         outMessage = "Verification failed: " + auDir.getChildFile("Sound Detox.component").getFullPathName() + " not found after install.";
         return false;
     }
-    outMessage = haveAu
-        ? ("Installed VST3 to " + targetVst3Dir.getFullPathName() + " and AU to " + auDir.getFullPathName())
-        : ("Installed to " + targetVst3Dir.getFullPathName());
+    outMessage = !selected.installVst3 ? ("Installed AU to " + auDir.getFullPathName())
+        : haveAu ? ("Installed VST3 to " + targetVst3Dir.getFullPathName() + " and AU to " + auDir.getFullPathName())
+                 : ("Installed to " + targetVst3Dir.getFullPathName());
     return true;
 #else
     juce::ignoreUnused(allowDefenderCfa);
@@ -1461,22 +1579,32 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir,
 #endif
 }
 
-bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage, bool* outInUse = nullptr)
+bool performUninstall(const juce::File& defaultVst3Dir, juce::String& outMessage, bool* outInUse = nullptr,
+                      const InstallTargets* targets = nullptr)
 {
     if (outInUse != nullptr)
         *outInUse = false;
+    const auto selected = resolveInstallTargets(defaultVst3Dir, targets);
+    const auto& targetVst3Dir = selected.vst3;
     juce::StringArray names(kPluginBundleNames);
     names.addArray(kLegacyBundleNames);
 #if JUCE_MAC
+    if (!validateTargetDir(targetVst3Dir, "VST3", outMessage))
+        return false;
     const auto auDir = resolveAuDirForVst3Dir(targetVst3Dir);
     const auto auBundle = auDir.getChildFile("Sound Detox.component");
     const bool removeAu = auBundle.exists();
-    const bool vst3Writable = isDirectoryDirectlyWritable(targetVst3Dir);
+    if (!selected.installVst3 && !removeAu)
+    {
+        outMessage = "Select VST3 to uninstall Sound Detox.";
+        return false;
+    }
+    const bool vst3Writable = !selected.installVst3 || isDirectoryDirectlyWritable(targetVst3Dir);
     const bool auWritable = !removeAu || isDirectoryDirectlyWritable(auDir);
 
     if (vst3Writable && auWritable)
     {
-        if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
+        if (selected.installVst3 && !syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
             return false;
         if (removeAu && !syncBundles(auDir, {}, { "Sound Detox.component" }, outMessage, {}, outInUse))
             return false;
@@ -1484,15 +1612,16 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
     else
     {
         juce::String sh;
-        for (const auto& n : names)
-            sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
+        if (selected.installVst3)
+            for (const auto& n : names)
+                sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
         if (removeAu)
             sh << "rm -rf " << shellSingleQuote(auBundle.getFullPathName()) << "\n";
         if (!runElevatedShellScript(sh, outMessage))
             return false;
     }
     for (const auto& n : names)
-        if (targetVst3Dir.getChildFile(n).exists())
+        if (selected.installVst3 && targetVst3Dir.getChildFile(n).exists())
         {
             outMessage = "Failed to remove " + targetVst3Dir.getChildFile(n).getFullPathName() + ".";
             return false;
@@ -1502,36 +1631,62 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
         outMessage = "Failed to remove " + auBundle.getFullPathName() + ".";
         return false;
     }
-    outMessage = "Sound Detox was removed from " + targetVst3Dir.getFullPathName()
-                 + (removeAu ? (" and " + auDir.getFullPathName()) : juce::String()) + ".";
+    outMessage = "Sound Detox was removed from "
+                 + (selected.installVst3 ? targetVst3Dir.getFullPathName() : auDir.getFullPathName())
+                 + (selected.installVst3 && removeAu ? (" and " + auDir.getFullPathName()) : juce::String()) + ".";
     return true;
-#else
-#if JUCE_WINDOWS
-    if (!checkWindowsAppFiles(outMessage))
+#elif JUCE_WINDOWS
+    const auto formats = selectedWindowsFormats(selected);
+    if (!validateWindowsTargets(selected, formats, outMessage))
         return false;
-#endif
-    if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
+    const auto clap = selected.installClap ? selected.clap.getChildFile(kClapName) : juce::File();
+    const auto standalone = selected.installStandalone ? selected.standalone.getChildFile(kStandaloneName) : juce::File();
+    if ((selected.installClap && !checkWindowsAppFile(clap, outMessage))
+        || (selected.installStandalone && !checkWindowsAppFile(standalone, outMessage)))
         return false;
-    for (const auto& n : names)
-        if (targetVst3Dir.getChildFile(n).exists())
+
+    const auto bundleExists = [&] (const juce::String& name) { return targetVst3Dir.getChildFile(name).exists(); };
+    if (selected.installVst3 && std::any_of(names.begin(), names.end(), bundleExists))
+    {
+        if (!findLockingProcesses(targetVst3Dir).isEmpty())
         {
             if (outInUse != nullptr)
                 *outInUse = true;
             outMessage = formatInUseMessage(targetVst3Dir);
             return false;
         }
-#if JUCE_WINDOWS
-    for (const auto& file : { installedClap(), installedStandalone(), standaloneShortcut() })
-        if (file.exists() && !file.deleteFile())
+        if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
+            return false;
+        if (std::any_of(names.begin(), names.end(), bundleExists))
         {
-            outMessage = "Could not remove " + file.getFullPathName() + ". Close Sound Detox and any DAW using it.";
+            if (outInUse != nullptr)
+                *outInUse = true;
+            outMessage = formatInUseMessage(targetVst3Dir);
             return false;
         }
-    outMessage = "Sound Detox VST3, CLAP and Standalone were removed. Your library settings were kept.";
-#else
-    outMessage = "Sound Detox was removed from " + targetVst3Dir.getFullPathName() + ".";
-#endif
+    }
+
+    const auto removeApp = [&] (const juce::File& file) {
+        if (!file.isDirectory() && file.deleteFile())
+            return true;
+        outMessage = "Could not remove " + file.getFullPathName() + ". Close Sound Detox and any DAW using it.";
+        return false;
+    };
+    if (selected.installClap && !removeApp(clap))
+        return false;
+    if (selected.installStandalone)
+    {
+        if (!removeApp(standalone))
+            return false;
+        const auto shortcut = standaloneShortcut();
+        if (shortcutPointsTo(shortcut, standalone) && !removeApp(shortcut))
+            return false;
+    }
+    outMessage = "Sound Detox " + describeWindowsFormats(formats)
+                 + (formats.size() == 1 ? " was removed." : " were removed.") + " Your library settings were kept.";
     return true;
+#else
+    return syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse);
 #endif
 }
 
@@ -1746,32 +1901,56 @@ public:
     }
     const juce::String& getPath() const { return path; }
 
+    void enableSelection(std::function<void()> changed)
+    {
+        selected.setButtonText(caption);
+        selected.setToggleState(true, juce::dontSendNotification);
+        selected.onClick = [this, changed = std::move(changed)] {
+            changeBtn.setEnabled(isSelected());
+            repaint();
+            changed();
+        };
+        addAndMakeVisible(selected);
+    }
+
+    bool isSelected() const { return !selected.isVisible() || selected.getToggleState(); }
+
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
         auto r = getLocalBounds().withTrimmedRight(changeBtn.getWidth() + 10);
         const bool ok = path.isNotEmpty() && (isFolder ? juce::File(path).isDirectory() : juce::File(path).exists());
-        g.setColour(ok ? p.success : p.warning);
-        g.fillRect(r.getX(), r.getCentreY() - 3, 6, 6);
-        r.removeFromLeft(16);
-        g.setColour(p.text);
-        g.setFont(sf::font(14.0f, true));
-        g.drawText(caption, r.removeFromLeft(110), juce::Justification::centredLeft);
+        if (selected.isVisible())
+            r.removeFromLeft(126);
+        else
+        {
+            g.setColour(ok ? p.success : p.warning);
+            g.fillRect(r.getX(), r.getCentreY() - 3, 6, 6);
+            r.removeFromLeft(16);
+            g.setColour(p.text);
+            g.setFont(sf::font(14.0f, true));
+            g.drawText(caption, r.removeFromLeft(110), juce::Justification::centredLeft);
+        }
         auto field = r.reduced(0, 3);
         drawPane(g, field, p.surfaceAlt, p.border);
         r = field.reduced(8, 0);
-        g.setColour(ok ? p.muted : p.warning);
+        g.setColour(!isSelected() ? p.faint : (ok || selected.isVisible()) ? p.muted : p.warning);
         g.setFont(sf::font(13.0f));
-        g.drawText(ok ? path : (path.isEmpty() ? "Not found - click Change" : "Missing: " + path), r,
+        g.drawText(ok || selected.isVisible() ? path : (path.isEmpty() ? "Not found - click Change" : "Missing: " + path), r,
                    juce::Justification::centredLeft, true);
     }
 
-    void resized() override { changeBtn.setBounds(getLocalBounds().removeFromRight(84).reduced(0, 3)); }
+    void resized() override
+    {
+        changeBtn.setBounds(getLocalBounds().removeFromRight(84).reduced(0, 3));
+        selected.setBounds(getLocalBounds().withWidth(122));
+    }
 
 private:
     juce::String caption, path;
     bool isFolder;
     juce::TextButton changeBtn { "Change" };
+    juce::ToggleButton selected;
 };
 
 class SetupPage;
@@ -2456,6 +2635,23 @@ public:
         };
         for (auto* c : { &s2Row, &vst3Row })
             addAndMakeVisible(c);
+#if JUCE_WINDOWS
+        clapRow.setPath(installedClap().getParentDirectory().getFullPathName());
+        standaloneRow.setPath(installedStandalone().getParentDirectory().getFullPathName());
+        for (auto* row : { &vst3Row, &clapRow, &standaloneRow })
+            row->enableSelection([this] { clearError(); refreshInUseWarning(); updateInstallEnabled(); });
+        const auto addDestination = [this](PathRow& row, const juce::String& title) {
+            row.onChange = [this, &row, title] {
+                choose(true, title, {}, [this, &row](juce::File folder) {
+                    row.setPath(folder.getFullPathName());
+                    clearError();
+                });
+            };
+            addAndMakeVisible(row);
+        };
+        addDestination(clapRow, "Select the CLAP plugin folder");
+        addDestination(standaloneRow, "Select the Sound Detox standalone folder");
+#endif
 
         folderList.setModel(this);
         folderList.setRowHeight(44);
@@ -2518,6 +2714,12 @@ public:
     juce::File vst3Dir() const { return juce::File(vst3Row.getPath()); }
     const juce::Array<LibraryFolder>& folders() const { return env.folders; }
 #if JUCE_WINDOWS
+    InstallTargets installTargets() const
+    {
+        return { vst3Dir(), juce::File(clapRow.getPath()), juce::File(standaloneRow.getPath()),
+                 vst3Row.isSelected(), clapRow.isSelected(), standaloneRow.isSelected() };
+    }
+
     bool librarySettingsChanged() const
     {
         return s2Plugin() != env.s2Plugin
@@ -2587,7 +2789,7 @@ public:
 #if JUCE_MAC
         drawSectionTitle(g, p, destTitle, "Install to", "VST3 folder (AU for Logic Pro is installed automatically)");
 #else
-        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folder (works in FL Studio, Ableton, Reaper, Cubase, Studio One & other DAWs)");
+        drawSectionTitle(g, p, destTitle, "Install to", "Choose the formats and folders to install or uninstall");
 #endif
         if (env.folders.isEmpty())
         {
@@ -2633,8 +2835,11 @@ public:
         cfaToggle.setBounds(r.removeFromBottom(24));
         r.removeFromBottom(6);
 #endif
-        destTitle = r.removeFromBottom(34);
-        vst3Row.setBounds(destTitle);
+#if JUCE_WINDOWS
+        standaloneRow.setBounds(r.removeFromBottom(30));
+        clapRow.setBounds(r.removeFromBottom(30));
+#endif
+        vst3Row.setBounds(r.removeFromBottom(34));
         destTitle = r.removeFromBottom(24);
         r.removeFromBottom(10);
 
@@ -2752,8 +2957,14 @@ private:
 
     void updateInstallEnabled()
     {
-        installBtn.setEnabled(!installBusy && !folderScanPending && pyBanner.isReady());
-        installBtn.setTooltip(pyBanner.isReady() ? juce::String() : "Set up Python first (see the banner above)");
+        bool hasSelection = true;
+#if JUCE_WINDOWS
+        hasSelection = vst3Row.isSelected() || clapRow.isSelected() || standaloneRow.isSelected();
+#endif
+        installBtn.setEnabled(!installBusy && !folderScanPending && pyBanner.isReady() && hasSelection);
+        uninstallBtn.setEnabled(!installBusy && hasSelection);
+        installBtn.setTooltip(!hasSelection ? "Select at least one format" : pyBanner.isReady() ? juce::String()
+                                                                                             : "Set up Python first (see the banner above)");
     }
 
     void runPythonJob(PythonEnvJob::Mode mode)
@@ -2802,6 +3013,10 @@ private:
 
     void refreshInUseWarning()
     {
+#if JUCE_WINDOWS
+        if (!vst3Row.isSelected())
+            return;
+#endif
         const auto procs = findLockingProcesses(vst3Dir());
         if (!procs.isEmpty())
             showError(formatInUseMessage(vst3Dir()), true);
@@ -2820,7 +3035,10 @@ private:
 #if JUCE_WINDOWS
     juce::Array<LibraryFolder> originalFolders;
 #endif
-    PathRow s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
+    PathRow s2Row { "Serum 2", false }, vst3Row { "VST3", true };
+#if JUCE_WINDOWS
+    PathRow clapRow { "CLAP", true }, standaloneRow { "Standalone", true };
+#endif
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::Array<FolderSummary> folderSummaries;
     juce::ListBox folderList;
@@ -3454,11 +3672,14 @@ private:
         juce::String msg;
         bool inUse = false;
         bool setupChanged = false;
+        const InstallTargets* targets = nullptr;
 #if JUCE_WINDOWS
         setupChanged = setup.env.preserveBackend && setup.librarySettingsChanged();
+        const auto selected = setup.installTargets();
+        targets = &selected;
 #endif
         const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s2Plugin(), setup.folders(), msg,
-                                       setup.allowDefenderCfa(), &inUse, setupChanged);
+                                       setup.allowDefenderCfa(), &inUse, setupChanged, false, targets);
         setup.setBusy(false);
         if (!ok)
         {
@@ -3483,7 +3704,12 @@ private:
     {
         juce::String msg;
         bool inUse = false;
-        const bool ok = performUninstall(setup.vst3Dir(), msg, &inUse);
+        const InstallTargets* targets = nullptr;
+#if JUCE_WINDOWS
+        const auto selected = setup.installTargets();
+        targets = &selected;
+#endif
+        const bool ok = performUninstall(setup.vst3Dir(), msg, &inUse, targets);
         if (!ok && inUse)
         {
             setup.showError(msg, true);
