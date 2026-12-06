@@ -300,19 +300,26 @@ class AudioFrontend(nn.Module):
 
             p_mid = self._stft_power(mid_f)
             db_mid = 10.0 * torch.log10(p_mid.clamp_min(1e-10))
-            ref = db_mid.amax(dim=(1, 2), keepdim=True)
-            spec_mid = torch.clamp((db_mid - ref + self.db_range) / self.db_range, 0.0, 1.0)
-            mid_out = self._expand_mid_channels(spec_mid)
-
             if not self.stereo_ms:
-                return mid_out
+                ref = db_mid.amax(dim=(1, 2), keepdim=True)
+                spec_mid = torch.clamp((db_mid - ref + self.db_range) / self.db_range, 0.0, 1.0)
+                return self._expand_mid_channels(spec_mid)
 
             if side_f is None:
+                ref = db_mid.amax(dim=(1, 2), keepdim=True)
+                spec_mid = torch.clamp((db_mid - ref + self.db_range) / self.db_range, 0.0, 1.0)
+                mid_out = self._expand_mid_channels(spec_mid)
                 spec_side = torch.zeros_like(spec_mid)
             else:
                 p_side = self._stft_power(side_f)
                 db_side = 10.0 * torch.log10(p_side.clamp_min(1e-10))
-                # Share Mid peak reference so pure-mono (Side=0) stays 0 instead of amplifying noise
+                # Shared Mid/Side peak reference avoids blowing up silent-Mid (L=-R) clips while keeping mono Side=0
+                ref = torch.maximum(
+                    db_mid.amax(dim=(1, 2), keepdim=True),
+                    db_side.amax(dim=(1, 2), keepdim=True),
+                )
+                spec_mid = torch.clamp((db_mid - ref + self.db_range) / self.db_range, 0.0, 1.0)
+                mid_out = self._expand_mid_channels(spec_mid)
                 spec_side = torch.clamp((db_side - ref + self.db_range) / self.db_range, 0.0, 1.0)
             return torch.cat([mid_out, spec_side.unsqueeze(1)], dim=1)
 
@@ -584,23 +591,26 @@ class WaveformAugmentor:
     ) -> tuple[np.ndarray, np.ndarray | None]:
         drive = float(rng.uniform(1.5, 4.0))
         asym = float(rng.uniform(-0.20, 0.20)) if rng.random() < 0.45 else 0.0
-        peak = max(float(np.max(np.abs(mid))), 1e-5)
-        m_norm = mid / peak
         if side is None:
+            peak = max(float(np.max(np.abs(mid))), 1e-5)
+            m_norm = mid / peak
             m_sat = np.tanh(drive * (m_norm + asym * m_norm * m_norm)).astype(np.float32)
             rms_in = max(float(np.sqrt(np.mean(mid * mid))), 1e-5)
             rms_out = max(float(np.sqrt(np.mean(m_sat * m_sat))), 1e-5)
             return (m_sat * (rms_in / rms_out)).astype(np.float32), None
 
-        # Saturate Left/Right channels rather than Mid+Side independently (matches real DAW clippers)
-        left = m_norm + side / peak
-        right = m_norm - side / peak
+        # Saturate Left/Right channels using shared Mid/Side peak & energy so quiet-Mid stereo doesn't blow up
+        peak = max(float(np.max(np.abs(mid))), float(np.max(np.abs(side))), 1e-5)
+        m_norm = mid / peak
+        s_norm = side / peak
+        left = m_norm + s_norm
+        right = m_norm - s_norm
         l_sat = np.tanh(drive * (left + asym * left * left))
         r_sat = np.tanh(drive * (right + asym * right * right))
         m_sat = (0.5 * (l_sat + r_sat)).astype(np.float32)
         s_sat = (0.5 * (l_sat - r_sat)).astype(np.float32)
-        rms_in = max(float(np.sqrt(np.mean(mid * mid))), 1e-5)
-        rms_out = max(float(np.sqrt(np.mean(m_sat * m_sat))), 1e-5)
+        rms_in = max(float(np.sqrt(np.mean(mid * mid + side * side))), 1e-5)
+        rms_out = max(float(np.sqrt(np.mean(m_sat * m_sat + s_sat * s_sat))), 1e-5)
         scale = rms_in / rms_out
         return (m_sat * scale).astype(np.float32), (s_sat * scale).astype(np.float32)
 

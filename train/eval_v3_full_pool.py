@@ -26,17 +26,22 @@ import onnxruntime as ort
 import soundfile as sf
 import torch
 
-from config import PROJECT_ROOT
 from src import features as F
 from src.search import is_arp_preset
 from src.timbre import TIMBRE_SR
 from train.eval_complex import _aggregate_anchor_scores, _build_slots, _compute_ranks, _fmt, _metrics_dict, _resolve_index_dir
-from train.eval_real_samples import _load_splits_by_path, _truncate_active_audio, resolve_manifest
-from train.eval_v3_query_experiments import _agg_windows, compute_anchor_hub_stats, extract_onset_gated_windows
+from train.eval_real_samples import _load_splits_by_path, resolve_manifest
+from train.eval_v3_query_experiments import (
+    _agg_windows,
+    compute_anchor_hub_stats,
+    extract_onset_gated_window_starts,
+    extract_onset_gated_windows,
+)
 from train.eval_v3_suites import NEW_SUITE_NAMES
 from train.features_aug import CLIP_SAMPLES, AudioFrontend, SR, align_and_pad_clip, align_and_pad_stereo
 from train.query_notes import BasicPitchONNX, analyze_query_notes
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _REAL_SHARD_RE = re.compile(r"^shard_(\d+)\.json$")
 
 
@@ -417,17 +422,23 @@ def main() -> int:
             qpath = sdir / it["file"]
             mid_q, side_q = _load_audio_stereo_22k(qpath)
             if sname == "real_samples_035s":
-                mid_q = _truncate_active_audio(mid_q, TIMBRE_SR, 0.35)
-                side_q = _truncate_active_audio(side_q, TIMBRE_SR, 0.35)
+                arr_m = np.nan_to_num(np.asarray(mid_q, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                pk = float(np.max(np.abs(arr_m))) if arr_m.size else 0.0
+                if pk > 1e-6:
+                    above = np.flatnonzero(np.abs(arr_m / pk) > 10.0 ** (-40.0 / 20.0))
+                    st = max(0, (int(above[0]) if above.size else 0) - int(0.005 * TIMBRE_SR))
+                    cut_len = int(0.35 * TIMBRE_SR)
+                    mid_q = arr_m[st : st + cut_len].astype(np.float32)
+                    side_q = np.asarray(side_q[st : st + cut_len], dtype=np.float32)
 
             t0 = time.perf_counter()
             if args.use_gated_mw and not args.stereo_ms:
                 wins_m = extract_onset_gated_windows(mid_q, sr=TIMBRE_SR, max_windows=6)
                 wins_s = None
             elif args.use_gated_mw and args.stereo_ms:
-                wins_m = extract_onset_gated_windows(mid_q, sr=TIMBRE_SR, max_windows=6)
-                # Keep stereo windows synchronized via length/onset fallback
-                wins_s = [side_q[: len(w)] for w in wins_m] if len(wins_m) == 1 else [None] * len(wins_m)  # type: ignore[list-item]
+                starts = extract_onset_gated_window_starts(mid_q, sr=TIMBRE_SR, max_windows=6)
+                wins_m = [mid_q[st : st + CLIP_SAMPLES] for st in starts]
+                wins_s = [side_q[st : st + CLIP_SAMPLES] for st in starts]
             else:
                 wins_m = [mid_q]
                 wins_s = [side_q] if args.stereo_ms else None
@@ -479,7 +490,8 @@ def main() -> int:
         rm, _ = _compute_ranks(m_mat, targets_arr, inv_idx, n_groups)
         m_fp = (m_mat + 0.25 * f_mat) / 1.25
         rmf, _ = _compute_ranks(m_fp, targets_arr, inv_idx, n_groups)
-        blend = (m_mat + 0.25 * f_mat + cw_vec * c_mat) / (1.25 + cw_vec)
+        denom = np.where(has_clap[None, :], 1.25 + cw_vec, 1.25)
+        blend = (m_mat + 0.25 * f_mat + cw_vec * c_mat) / denom
         rb, _ = _compute_ranks(blend, targets_arr, inv_idx, n_groups)
         med_ms = round(statistics.median(lats), 2) if lats else 0.0
         print(f"=== {sname:26s} (n={nq:3d}, pool={n_presets}, med={med_ms:.1f}ms) ===", flush=True)

@@ -92,13 +92,15 @@ class ModelEMA:
 
     def __init__(self, model: TimbreEncoder, decay: float = 0.995) -> None:
         self.decay = float(decay)
+        self.updates = 0
         self.ema = copy.deepcopy(model).eval()
         for p in self.ema.parameters():
             p.requires_grad_(False)
 
     @torch.no_grad()
     def update(self, model: TimbreEncoder) -> None:
-        d = self.decay
+        self.updates += 1
+        d = self.decay * (1.0 - math.exp(-self.updates / 200.0))
         for p_ema, p_src in zip(self.ema.parameters(), model.parameters()):
             p_ema.data.mul_(d).add_(p_src.data, alpha=1.0 - d)
         for b_ema, b_src in zip(self.ema.buffers(), model.buffers()):
@@ -135,12 +137,10 @@ def supcon_loss(
     if reg_aware and notes is not None:
         dn = (notes.unsqueeze(0) - notes.unsqueeze(1)).abs()
         pos_w = torch.where(dn <= 6, 1.0, torch.where(dn <= 12, 0.5, 0.15)).float() * pos_mask.float()
-        w_sum = pos_w.sum(dim=1)
-        valid = w_sum > 0
-        if not torch.any(valid):
+        total_w = pos_w.sum()
+        if total_w <= 0:
             return torch.zeros((), dtype=torch.float32, device=emb_f.device, requires_grad=True)
-        loss_i = -(pos_w * log_prob).sum(dim=1)[valid] / w_sum[valid]
-        return loss_i.mean()
+        return -(pos_w * log_prob).sum() / total_w
 
     pos_cnt = pos_mask.sum(dim=1)
     valid = pos_cnt > 0
@@ -368,11 +368,16 @@ class V3SuitesTracker:
         with np.load(str(gal_dir / "gallery_clips.npz"), allow_pickle=False) as d:
             flat = np.asarray(d["audio_flat"], dtype=np.float16)
             offs = np.asarray(d["offsets"], dtype=np.int64)
+            gal_has_side = "side_flat" in d.files
+            sflat = np.asarray(d["side_flat"], dtype=np.float16) if (self.stereo_ms and gal_has_side) else None
+        if self.stereo_ms and not gal_has_side:
+            print("  [V3SuitesTracker] gallery_clips.npz is mono-only; running stereo tracker in mono-drop mode.", flush=True)
         g_wavs = []
         for i in range(len(offs) - 1):
             c = flat[int(offs[i]) : int(offs[i + 1])]
+            sc = sflat[int(offs[i]) : int(offs[i + 1])] if sflat is not None else None
             if self.stereo_ms:
-                m_a, s_a = align_and_pad_stereo(c, None, CLIP_SAMPLES)
+                m_a, s_a = align_and_pad_stereo(c, sc, CLIP_SAMPLES)
                 g_wavs.append(np.stack([m_a, s_a], axis=0))
             else:
                 g_wavs.append(align_and_pad_clip(c, CLIP_SAMPLES))
@@ -401,7 +406,7 @@ class V3SuitesTracker:
                 mid = (0.5 * (l_ch + r_ch)).astype(np.float32)
                 side = (0.5 * (l_ch - r_ch)).astype(np.float32)
                 if self.stereo_ms:
-                    m_a, s_a = align_and_pad_stereo(mid, side, CLIP_SAMPLES)
+                    m_a, s_a = align_and_pad_stereo(mid, side if gal_has_side else None, CLIP_SAMPLES)
                     q_wavs.append(np.stack([m_a, s_a], axis=0))
                 else:
                     q_wavs.append(align_and_pad_clip(mid, CLIP_SAMPLES))
@@ -451,7 +456,23 @@ def mine_online_hard_negatives(
     encoder.eval()
     pairs: list[tuple[int, int]] = []
     for p_idx, prec in enumerate(train_index.presets):
-        for vi in prec["view_indices"][:3]:
+        chosen: list[int] = []
+        seen_notes: set[int] = set()
+        notes_map = prec.get("view_notes", {})
+        for vi in prec.get("single_indices", prec["view_indices"]):
+            n = int(notes_map.get(vi, 60))
+            if n not in seen_notes:
+                chosen.append(vi)
+                seen_notes.add(n)
+                if len(chosen) >= 3:
+                    break
+        if len(chosen) < 3:
+            for vi in prec["view_indices"]:
+                if vi not in chosen:
+                    chosen.append(vi)
+                    if len(chosen) >= 3:
+                        break
+        for vi in chosen:
             pairs.append((p_idx, vi))
     vecs = embed_views(train_index, pairs, frontend, encoder, device, batch_size=256, stereo_ms=stereo_ms)
     p_vecs = np.zeros((len(train_index), encoder.emb_dim), dtype=np.float32)
@@ -526,7 +547,7 @@ def main() -> int:
     ap.add_argument("--reg-aware-supcon", action="store_true")
     ap.add_argument("--register-window", type=int, default=None)
     ap.add_argument("--xbm-size", type=int, default=0)
-    ap.add_argument("--xbm-warmup", type=int, default=2)
+    ap.add_argument("--xbm-warmup", type=int, default=4)
     ap.add_argument("--ema-decay", type=float, default=0.0)
     ap.add_argument("--aux-attrs-json", type=Path, default=None)
     ap.add_argument("--aux-weight", type=float, default=0.10)
@@ -547,6 +568,15 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     sources_set = None if args.sources.strip().lower() == "all" else {s.strip() for s in args.sources.split(",") if s.strip()}
     mut_groups_set = {s.strip() for s in args.mut_groups.split(",") if s.strip()} if args.mut_groups.strip() else None
+    if mut_groups_set and sources_set is not None:
+        sources_set = sources_set | {"mutated_s1", "mutated_s2"}
+
+    tweak_drop_json = args.tweak_drop_json
+    if not args.no_tweak_views and tweak_drop_json is None:
+        auto_drop = args.dataset_dir / "tweak_guard_drops.json"
+        if auto_drop.is_file():
+            tweak_drop_json = auto_drop
+            print(f"Auto-applying tweak guard drops: {tweak_drop_json}", flush=True)
 
     aux_dim = 0
     aux_table: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
@@ -565,25 +595,32 @@ def main() -> int:
         preload_ram=preload_ram,
         load_side=args.stereo_ms,
         include_tweak_views=not args.no_tweak_views,
-        tweak_drop_ids_path=args.tweak_drop_json,
+        tweak_drop_ids_path=tweak_drop_json,
         mut_groups=mut_groups_set,
         pilot_max_presets=args.pilot_presets,
         pilot_seed=args.seed,
+        max_cached_shards=32,
     )
     val_index = ShardAudioIndex(
         args.dataset_dir,
         splits={"val"},
-        sources=sources_set,
+        sources={"real"},
         max_shards=args.max_shards,
         preload_ram=preload_ram,
         load_side=args.stereo_ms,
         include_tweak_views=False,
         mut_groups=None,
+        max_cached_shards=16,
     )
+    src_counts: dict[str, int] = {}
+    for p in train_index.presets:
+        s = str(p.get("source", "real"))
+        src_counts[s] = src_counts.get(s, 0) + 1
+    n_tweak_views = sum(len(p.get("tweak_indices", [])) for p in train_index.presets)
     print(
         f"Loaded dataset in {time.monotonic() - t_load:.1f}s: "
-        f"train={len(train_index)} presets ({len(train_index.views)} views), "
-        f"val={len(val_index)} presets ({len(val_index.views)} views), device={device}, stereo_ms={args.stereo_ms}",
+        f"train={len(train_index)} presets ({len(train_index.views)} views, sources={src_counts}, tweak_views={n_tweak_views}), "
+        f"val={len(val_index)} presets ({len(val_index.views)} views), device={device}, stereo_ms={args.stereo_ms}, preload_ram={preload_ram}",
         flush=True,
     )
     if len(train_index) < 4:
@@ -723,6 +760,7 @@ def main() -> int:
         encoder.load_state_dict(ck["model_state"])
         if ema is not None and ck.get("ema_state") is not None:
             ema.ema.load_state_dict(ck["ema_state"])
+            ema.updates = int(ck.get("ema_updates", 0))
         optimizer.load_state_dict(ck["optimizer_state"])
         scheduler.load_state_dict(ck["scheduler_state"])
         if ck.get("scaler_state") is not None:
@@ -809,12 +847,13 @@ def main() -> int:
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-            if not scaler.is_enabled() or scaler.get_scale() >= prev_scale:
+            step_ok = not scaler.is_enabled() or scaler.get_scale() >= prev_scale
+            if step_ok:
                 optim_steps += 1
+                if ema is not None:
+                    ema.update(encoder)
 
-            if ema is not None:
-                ema.update(encoder)
-            if xbm is not None and epoch >= max(1, args.xbm_warmup - 1):
+            if xbm is not None and epoch >= args.xbm_warmup:
                 xbm.enqueue(emb, gids)
 
             running_loss += float(loss.detach().item())
@@ -859,6 +898,7 @@ def main() -> int:
                 "epoch": epoch,
                 "model_state": encoder.state_dict(),
                 "ema_state": ema.ema.state_dict() if ema is not None else None,
+                "ema_updates": ema.updates if ema is not None else 0,
                 "optimizer_state": optimizer.state_dict(),
                 "scheduler_state": scheduler.state_dict(),
                 "scaler_state": scaler.state_dict(),

@@ -87,19 +87,16 @@ def extract_query_windows(y: np.ndarray, sr: int = TIMBRE_SR, max_windows: int =
     return [arr[st : st + win_len] for st in chosen]
 
 
-def extract_onset_gated_windows(y: np.ndarray, sr: int = TIMBRE_SR, max_windows: int = 6) -> list[np.ndarray]:
-    """Extract primary onset window plus extra 1.0s windows ONLY at genuine re-attack onsets.
-
-    Avoids slicing decay/reverb tails on sustained single notes or pads.
-    """
+def extract_onset_gated_window_starts(y: np.ndarray, sr: int = TIMBRE_SR, max_windows: int = 6) -> list[int]:
+    """Return start sample offsets for primary onset window plus genuine re-attack onsets."""
     arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     win_len = TIMBRE_CLIP_SAMPLES
     if arr.size <= int(1.20 * sr):
-        return [arr]
+        return [0]
 
     peak = float(np.max(np.abs(arr))) if arr.size else 0.0
     if peak < 1e-6:
-        return [arr]
+        return [0]
 
     above = np.flatnonzero(np.abs(arr / peak) > 10.0 ** (-40.0 / 20.0))
     primary_start = max(0, (int(above[0]) if above.size else 0) - int(0.005 * sr))
@@ -109,7 +106,7 @@ def extract_onset_gated_windows(y: np.ndarray, sr: int = TIMBRE_SR, max_windows:
     hop = 256
     n_frames = arr.size // hop
     if n_frames < 12:
-        return [primary_seg]
+        return [primary_start]
 
     frames = arr[: n_frames * hop].reshape(n_frames, hop)
     rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
@@ -141,7 +138,7 @@ def extract_onset_gated_windows(y: np.ndarray, sr: int = TIMBRE_SR, max_windows:
             cands.append((st, float(flux[fi])))
 
     if not cands:
-        return [primary_seg]
+        return [primary_start]
 
     min_sep = int(0.25 * sr)
     chosen: list[int] = [primary_start]
@@ -151,7 +148,18 @@ def extract_onset_gated_windows(y: np.ndarray, sr: int = TIMBRE_SR, max_windows:
         if all(abs(st - c) >= min_sep for c in chosen):
             chosen.append(st)
 
-    return [arr[st : st + win_len] for st in chosen]
+    return chosen
+
+
+def extract_onset_gated_windows(y: np.ndarray, sr: int = TIMBRE_SR, max_windows: int = 6) -> list[np.ndarray]:
+    """Extract primary onset window plus extra 1.0s windows ONLY at genuine re-attack onsets.
+
+    Avoids slicing decay/reverb tails on sustained single notes or pads.
+    """
+    arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    win_len = TIMBRE_CLIP_SAMPLES
+    starts = extract_onset_gated_window_starts(arr, sr=sr, max_windows=max_windows)
+    return [arr[st : st + win_len] for st in starts]
 
 
 def compute_anchor_hub_stats(
@@ -643,7 +651,16 @@ def main() -> int:
         print("\n=== Stage 4.1 Soft Pitch Prior Sweep (BasicPitch ONNX + pYIN) ===", flush=True)
         bp = BasicPitchONNX(threads=args.threads)
         anchor_notes_arr = np.asarray(F.ANCHOR_NOTES, dtype=np.float32)
-        slot_midis = anchor_notes_arr[np.clip(comb_slots, 0, len(F.ANCHOR_NOTES) - 1)]
+        slot_midis = np.zeros(comb_a2p.size, dtype=np.float32)
+        preset_anc_pos: dict[int, int] = collections.Counter()
+        for ai, pidx in enumerate(comb_a2p.tolist()):
+            k_pos = preset_anc_pos[pidx]
+            preset_anc_pos[pidx] = k_pos + 1
+            p_notes = comb_presets[pidx].get("anchor_notes")
+            if isinstance(p_notes, list) and k_pos < len(p_notes):
+                slot_midis[ai] = float(p_notes[k_pos])
+            else:
+                slot_midis[ai] = float(anchor_notes_arr[min(int(comb_slots[ai]), len(anchor_notes_arr) - 1)])
         h50_mean, _ = hub_stats[50]
         prior_weights = (0.0, 0.02, 0.04, 0.08)
         prior_res: dict[str, Any] = {}

@@ -6,6 +6,7 @@ import collections
 import json
 import random
 import re
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -42,7 +43,7 @@ class ShardAudioIndex:
         mut_groups: set[str] | None = None,
         pilot_max_presets: int | None = None,
         pilot_seed: int = 42,
-        max_cached_shards: int = 64,
+        max_cached_shards: int = 32,
     ) -> None:
         self.dataset_dir = Path(dataset_dir)
         self.preload_ram = bool(preload_ram)
@@ -51,6 +52,7 @@ class ShardAudioIndex:
         self._shard_cache: collections.OrderedDict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray]] = (
             collections.OrderedDict()
         )
+        self._cache_lock = threading.RLock()
         self._max_cached_shards = max(4, int(max_cached_shards))
 
         self.views: list[dict[str, Any]] = []
@@ -117,12 +119,20 @@ class ShardAudioIndex:
             if len(items) >= 2:
                 eligible_by_preset[pid] = items
 
-        # Stratified pilot subsampling across (domain, synth) if requested
+        # Stratified pilot subsampling across (domain, synth) over real presets first so
+        # adding mutants never evicts real presets from the pilot comparison baseline.
+        real_eligible = {
+            pid: items for pid, items in eligible_by_preset.items() if str(items[0][2].get("source", "")) == "real"
+        }
+        mut_eligible = {
+            pid: items for pid, items in eligible_by_preset.items() if str(items[0][2].get("source", "")) != "real"
+        }
+
         kept_pids: list[str]
-        if pilot_max_presets is not None and pilot_max_presets > 0 and len(eligible_by_preset) > pilot_max_presets:
+        if pilot_max_presets is not None and pilot_max_presets > 0 and len(real_eligible) > pilot_max_presets:
             prng = random.Random(pilot_seed)
             buckets: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
-            for pid, items in eligible_by_preset.items():
+            for pid, items in real_eligible.items():
                 first = items[0][2]
                 buckets[(str(first.get("domain", "core")), str(first.get("synth", "serum1")))].append(pid)
             for lst in buckets.values():
@@ -134,6 +144,25 @@ class ShardAudioIndex:
                 for bk in bkeys:
                     if buckets[bk] and len(picked) < pilot_max_presets:
                         picked.append(buckets[bk].pop())
+
+            if mut_eligible:
+                pilot_frac = pilot_max_presets / float(len(real_eligible))
+                n_mut_keep = max(1, int(round(len(mut_eligible) * pilot_frac)))
+                m_rng = random.Random(pilot_seed + 1337)
+                m_buckets: dict[str, list[str]] = collections.defaultdict(list)
+                for pid, items in mut_eligible.items():
+                    m_buckets[str(items[0][2].get("mut_group", "other"))].append(pid)
+                for lst in m_buckets.values():
+                    lst.sort()
+                    m_rng.shuffle(lst)
+                m_keys = sorted(m_buckets.keys())
+                m_picked: list[str] = []
+                while len(m_picked) < n_mut_keep and any(m_buckets[mk] for mk in m_keys):
+                    for mk in m_keys:
+                        if m_buckets[mk] and len(m_picked) < n_mut_keep:
+                            m_picked.append(m_buckets[mk].pop())
+                picked.extend(m_picked)
+
             kept_pids = picked
         else:
             kept_pids = list(eligible_by_preset.keys())
@@ -222,19 +251,25 @@ class ShardAudioIndex:
         return len(self.presets)
 
     def _get_lazy_shard(self, shard_idx: int) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
-        cached = self._shard_cache.get(shard_idx)
-        if cached is None:
-            with np.load(self._shard_paths[shard_idx], allow_pickle=False) as d:
-                flat = np.asarray(d["audio_flat"], dtype=np.float16)
-                side_flat = np.asarray(d["side_flat"], dtype=np.float16) if (self.load_side and "side_flat" in d.files) else None
-                offs = np.asarray(d["offsets"], dtype=np.int64)
-            cached = (flat, side_flat, offs)
-            self._shard_cache[shard_idx] = cached
+        with self._cache_lock:
+            cached = self._shard_cache.get(shard_idx)
+            if cached is not None:
+                self._shard_cache.move_to_end(shard_idx)
+                return cached
+        with np.load(self._shard_paths[shard_idx], allow_pickle=False) as d:
+            flat = np.asarray(d["audio_flat"], dtype=np.float16)
+            side_flat = np.asarray(d["side_flat"], dtype=np.float16) if (self.load_side and "side_flat" in d.files) else None
+            offs = np.asarray(d["offsets"], dtype=np.int64)
+        loaded = (flat, side_flat, offs)
+        with self._cache_lock:
+            existing = self._shard_cache.get(shard_idx)
+            if existing is not None:
+                self._shard_cache.move_to_end(shard_idx)
+                return existing
+            self._shard_cache[shard_idx] = loaded
             if len(self._shard_cache) > self._max_cached_shards:
                 self._shard_cache.popitem(last=False)
-        else:
-            self._shard_cache.move_to_end(shard_idx)
-        return cached
+        return loaded
 
     def get_clip(self, view_idx: int) -> np.ndarray:
         if self.preload_ram:
@@ -505,7 +540,7 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
         rng = np.random.default_rng()
 
         vtype = str(vrow.get("view_type", "single"))
-        if vtype == "phrase" or raw_mid.size > int(1.25 * CLIP_SAMPLES):
+        if vtype in ("phrase", "chord") and raw_mid.size > int(1.15 * CLIP_SAMPLES):
             raw_mid, raw_side_cropped = random_onset_crop_stereo(raw_mid, raw_side, rng, CLIP_SAMPLES)
             raw_side = raw_side_cropped if self.stereo_ms else None
 
@@ -555,7 +590,7 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
             stereo_ms=self.stereo_ms,
         )
 
-        if self.aux_table is not None and self.aux_dim > 0:
+        if self.aux_table is not None and self.aux_dim > 0 and prec.get("source") == "real":
             entry = self.aux_table.get(prec["base_preset_path"])
             if entry is not None:
                 aux_y = torch.from_numpy(entry[0])
