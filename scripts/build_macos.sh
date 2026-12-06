@@ -32,8 +32,8 @@ cmake -S plugin -B "${BUILD_DIR}" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET}" \
     -DFETCHCONTENT_BASE_DIR="${DEPS_DIR}"
 
-echo "==> Stage 1: Building SerumFinder VST3 and AU"
-cmake --build "${BUILD_DIR}" --config Release --target SerumFinder_VST3 SerumFinder_AU --parallel "${JOBS}"
+echo "==> Stage 1: Building SerumFinder VST3, AU and the desktop app"
+cmake --build "${BUILD_DIR}" --config Release --target SerumFinder_VST3 SerumFinder_AU SerumFinder_Standalone --parallel "${JOBS}"
 
 locate_bundle() {
     local sub="$1"
@@ -51,10 +51,12 @@ locate_bundle() {
 
 VST3_BUNDLE="$(locate_bundle "VST3/Serum Finder.vst3")"
 AU_BUNDLE="$(locate_bundle "AU/Serum Finder.component")"
+APP_BUNDLE="$(locate_bundle "Standalone/Serum Finder.app")"
 
 echo "==> Stage 2: Signing plugin bundles (identity: ${CODESIGN_IDENTITY})"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${VST3_BUNDLE}"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${AU_BUNDLE}"
+codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
 
 echo "==> Stage 3: Packing payload & building SerumFinderSetup.app"
 cmake --build "${BUILD_DIR}" --config Release --target SerumFinderSetup --parallel "${JOBS}"
@@ -81,10 +83,12 @@ codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${SETUP_APP}"
 echo "==> Stage 4: Verifying bundles & architectures"
 codesign --verify --deep --strict "${VST3_BUNDLE}"
 codesign --verify --deep --strict "${AU_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
 codesign --verify --deep --strict "${SETUP_APP}"
 
 lipo -info "${VST3_BUNDLE}/Contents/MacOS/Serum Finder"
 lipo -info "${AU_BUNDLE}/Contents/MacOS/Serum Finder"
+lipo -info "${APP_BUNDLE}/Contents/MacOS/Serum Finder"
 lipo -info "${SETUP_APP}/Contents/MacOS/SerumFinderSetup"
 
 python3 - "${SETUP_APP}/Contents/Resources/payload.zip" <<'PY'
@@ -97,6 +101,7 @@ assert "models/timbre_encoder_v2.onnx" in names, "missing timbre_encoder_v2.onnx
 assert "server.py" in names, "missing server.py"
 assert any(n.startswith("Serum Finder.vst3/") for n in names), "missing VST3 in payload.zip"
 assert any(n.startswith("Serum Finder.component/") for n in names), "missing AU in payload.zip"
+assert any(n.startswith("Serum Finder.app/Contents/MacOS/") for n in names), "missing desktop app (Serum Finder.app) in payload.zip"
 win = [n for n in names if "x86_64-win" in n or n.lower().endswith((".exe", ".dll", ".pdb", ".ico")) or n.lower().endswith("desktop.ini")]
 assert not win, f"Windows artifacts leaked into macOS payload.zip: {win[:10]}"
 assert any(n.startswith("Serum Finder.vst3/Contents/MacOS/") for n in names), "VST3 in payload.zip has no macOS binary"

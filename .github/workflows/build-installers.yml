@@ -53,8 +53,8 @@ jobs:
       - name: Configure CMake (Windows x64)
         run: cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps"
 
-      - name: Build SerumFinder VST3
-        run: cmake --build plugin/build --config Release --target SerumFinder_VST3 --parallel
+      - name: Build SerumFinder VST3 and desktop app
+        run: cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinder_Standalone --parallel
 
       - name: Build SerumFinderSetup.exe
         run: cmake --build plugin/build --config Release --target SerumFinderSetup --parallel
@@ -76,7 +76,8 @@ jobs:
           assert "models/timbre_encoder_v2.onnx" in names
           assert "server.py" in names
           assert any(n.startswith("Serum Finder.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
-          mac = [n for n in names if n.startswith("Serum Finder.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
+          assert "Serum Finder.exe" in names, "desktop app (Serum Finder.exe) missing from payload.zip"
+          mac = [n for n in names if n.startswith(("Serum Finder.component/", "Serum Finder.app/")) or "/Contents/MacOS/" in n or n.endswith(".icns")]
           assert not mac, f"macOS artifacts leaked into Windows payload.zip: {mac[:10]}"
           print(f"Verified SerumFinderSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
 

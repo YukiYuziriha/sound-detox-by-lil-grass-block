@@ -60,7 +60,7 @@ juce_add_plugin(SerumFinder
     PLUGIN_MANUFACTURER_CODE Srfm
     PLUGIN_CODE Srf1
     VST3_CATEGORIES Instrument Synth Tools
-    FORMATS ${SF_PLUGIN_FORMATS}  # Standalone is for UI checks only; the installer ships VST3 (and AU on macOS)
+    FORMATS ${SF_PLUGIN_FORMATS}  # the installer ships VST3 (+ AU on macOS) and the Standalone desktop app
     PRODUCT_NAME "Serum Finder"
     ICON_BIG "${SERUM_FINDER_ICON}"     # also becomes Plugin.ico + desktop.ini in the .vst3 bundle / .icns on macOS
     ICON_SMALL "${SERUM_FINDER_ICON}"
@@ -112,7 +112,7 @@ target_link_libraries(SerumFinderSetup
         juce::juce_gui_extra
         juce::juce_core
         juce::juce_data_structures
-        $<$<PLATFORM_ID:Windows>:shell32 rstrtmgr>
+        $<$<PLATFORM_ID:Windows>:shell32 rstrtmgr ole32 uuid>
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
@@ -148,10 +148,12 @@ if(WIN32)
         COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --vst3-dir "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+            --app-path "$<TARGET_FILE:SerumFinder_Standalone>"
             --out-zip "${SF_PAYLOAD_ZIP}"
             --out-rc "${SF_PAYLOAD_RC}"
         DEPENDS
             SerumFinder_VST3
+            SerumFinder_Standalone
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
@@ -206,10 +208,12 @@ elseif(APPLE)
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --vst3-dir "$<TARGET_BUNDLE_DIR:SerumFinder_VST3>"
             --au-dir "$<TARGET_BUNDLE_DIR:SerumFinder_AU>"
+            --app-path "$<TARGET_BUNDLE_DIR:SerumFinder_Standalone>"
             --out-zip "${SF_PAYLOAD_ZIP}"
         DEPENDS
             SerumFinder_VST3
             SerumFinder_AU
+            SerumFinder_Standalone
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"

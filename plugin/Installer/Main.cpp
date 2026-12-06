@@ -1,7 +1,7 @@
 // SerumFinderSetup.exe: three-step installer.
 //   1. Setup    - Serum plugin paths, preset folders, VST3 destination
-//   2. Install  - copies the VST3, then indexes every preset (progress, pause/resume)
-//   3. Done     - how to open the plugin in your DAW
+//   2. Install  - copies the VST3 (+ AU) and the desktop app, then indexes every preset (progress, pause/resume)
+//   3. Done     - how to open the plugin in your DAW or as a desktop app
 // The window refuses to close silently while indexing: the plugin can only find presets
 // that are already indexed, so leaving early is a common reason for "it finds nothing".
 
@@ -24,6 +24,7 @@
  #endif
  #include <windows.h>
  #include <shellapi.h>
+ #include <shlobj.h>
  #include <restartmanager.h>
 #endif
 
@@ -52,11 +53,19 @@ struct PresetFolder
     bool enabled { true };  // kept from an existing config.json
 };
 
+// The plugin's Standalone build, installed as a desktop app next to the DAW plugin.
+#if JUCE_MAC
+const juce::String kDesktopAppName { "Serum Finder.app" };
+#else
+const juce::String kDesktopAppName { "Serum Finder.exe" };
+#endif
+
 struct DetectedEnv
 {
     juce::File projectRoot;
     juce::File synthVst3;
     juce::File synthAu;
+    juce::File desktopApp;  // Standalone build: "Serum Finder.exe" / "Serum Finder.app"; may be missing
 #if JUCE_MAC
     juce::String defaultVst3Dir { "/Library/Audio/Plug-Ins/VST3" };
 #else
@@ -142,13 +151,13 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             embeddedVersion = s->readEntireStreamAsString().trim();
     }
 
-    bool zipHasAu = false;
+    bool zipHasAu = false, zipHasApp = false;
     for (int i = 0; i < zip.getNumEntries(); ++i)
     {
-        if (const auto* e = zip.getEntry(i); e != nullptr && e->filename.startsWith("Serum Finder.component/"))
+        if (const auto* e = zip.getEntry(i); e != nullptr)
         {
-            zipHasAu = true;
-            break;
+            zipHasAu = zipHasAu || e->filename.startsWith("Serum Finder.component/");
+            zipHasApp = zipHasApp || e->filename.startsWith(kDesktopAppName);
         }
     }
 
@@ -158,13 +167,16 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         && installedVersionFile.loadFileAsString().trim() == embeddedVersion
         && isRepoRoot(targetDir)
         && targetDir.getChildFile("Serum Finder.vst3").isDirectory()
-        && (!zipHasAu || targetDir.getChildFile("Serum Finder.component").isDirectory());
+        && (!zipHasAu || targetDir.getChildFile("Serum Finder.component").isDirectory())
+        && (!zipHasApp || targetDir.getChildFile(kDesktopAppName).exists());
     if (alreadyUpToDate)
     {
 #if JUCE_MAC
         fixMacBundlePermissions(targetDir.getChildFile("Serum Finder.vst3"));
         if (zipHasAu)
             fixMacBundlePermissions(targetDir.getChildFile("Serum Finder.component"));
+        if (zipHasApp)
+            fixMacBundlePermissions(targetDir.getChildFile(kDesktopAppName));
 #endif
         return true;
     }
@@ -194,7 +206,9 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             && (entry->filename.startsWith("Serum Finder.vst3/")
                 || entry->filename.startsWith("Serum Finder.vst3\\")
                 || entry->filename.startsWith("Serum Finder.component/")
-                || entry->filename.startsWith("Serum Finder.component\\"));
+                || entry->filename.startsWith("Serum Finder.component\\")
+                || entry->filename.startsWith("Serum Finder.app/")
+                || entry->filename.startsWith("Serum Finder.app\\"));
         const auto resUnpack = zip.uncompressEntry(i, isBundleEntry ? stageDir : targetDir, true);
         if (resUnpack.failed())
         {
@@ -234,7 +248,8 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         return true;
     };
 
-    if (!swapStagedBundle("Serum Finder.vst3") || !swapStagedBundle("Serum Finder.component"))
+    if (!swapStagedBundle("Serum Finder.vst3") || !swapStagedBundle("Serum Finder.component")
+        || !swapStagedBundle("Serum Finder.app"))
     {
         stageDir.deleteRecursively();
         return false;
@@ -355,6 +370,12 @@ DetectedEnv detectEnvironment()
                            localDir.getChildFile("Serum Finder.component") })
         if (c.exists()) { env.synthAu = c; break; }
 
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Release/Standalone/Serum Finder.app"),
+                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Standalone/Serum Finder.app"),
+                           env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/Standalone/Serum Finder.app"),
+                           env.projectRoot.getChildFile("Serum Finder.app") })
+        if (c.isDirectory()) { env.desktopApp = c; break; }
+
     const juce::File sysPlugs("/Library/Audio/Plug-Ins");
     const juce::File usrPlugs = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
                                     .getChildFile("Library/Audio/Plug-Ins");
@@ -395,6 +416,10 @@ DetectedEnv detectEnvironment()
     auto synthInLocal = localDir.getChildFile("Serum Finder.vst3");
     env.synthVst3 = synthInBuild.exists() ? synthInBuild
                   : (synthInRoot.exists() ? synthInRoot : synthInLocal);
+    // Built app in a dev checkout; "Serum Finder.exe" in the root comes from the unpacked payload.
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/Standalone/Serum Finder.exe"),
+                           env.projectRoot.getChildFile("Serum Finder.exe") })
+        if (c.existsAsFile()) { env.desktopApp = c; break; }
 
     auto progFiles = juce::File::getSpecialLocation(juce::File::globalApplicationsDirectory);
     auto commonVst3 = progFiles.getChildFile("Common Files").getChildFile("VST3");
@@ -1102,6 +1127,147 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
 #endif
 }
 
+// ---------------------------------------------------------------- Desktop app
+// The Standalone build of the plugin, for searching without a DAW. Installed per user, next to
+// the plugin; it talks to the same backend. A failure here never fails the plugin install.
+#if JUCE_WINDOWS
+juce::File desktopAppInstallDir()
+{
+    // %LOCALAPPDATA%\Programs\Serum Finder: per-user programs folder, no admin rights needed
+    return getStandaloneRoot().getParentDirectory().getChildFile("Programs").getChildFile("Serum Finder");
+}
+
+juce::File knownFolder(REFKNOWNFOLDERID id)
+{
+    PWSTR path = nullptr;
+    juce::File result;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path)) && path != nullptr)
+        result = juce::File(juce::String(path));
+    CoTaskMemFree(path);
+    return result;
+}
+
+// Desktop and Start menu shortcuts (the ones that exist on this machine)
+juce::Array<juce::File> desktopAppShortcuts()
+{
+    juce::Array<juce::File> out;
+    for (const auto& dir : { knownFolder(FOLDERID_Desktop), knownFolder(FOLDERID_Programs) })
+        if (dir.isDirectory())
+            out.add(dir.getChildFile("Serum Finder.lnk"));
+    return out;
+}
+
+bool createShortcut(const juce::File& lnk, const juce::File& target)
+{
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**) &link);
+    if (SUCCEEDED(hr))
+    {
+        link->SetPath(target.getFullPathName().toWideCharPointer());
+        link->SetWorkingDirectory(target.getParentDirectory().getFullPathName().toWideCharPointer());
+        link->SetDescription(L"Serum Finder: find Serum presets by sound");
+        link->SetIconLocation(target.getFullPathName().toWideCharPointer(), 0);
+        IPersistFile* file = nullptr;
+        hr = link->QueryInterface(IID_IPersistFile, (void**) &file);
+        if (SUCCEEDED(hr))
+        {
+            hr = file->Save(lnk.getFullPathName().toWideCharPointer(), TRUE);
+            file->Release();
+        }
+        link->Release();
+    }
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    return SUCCEEDED(hr) && lnk.existsAsFile();
+}
+#elif JUCE_MAC
+// /Applications when the user can write there (admins can), else ~/Applications
+juce::File desktopAppInstallDir()
+{
+    const juce::File sysApps("/Applications");
+    if (isDirectoryDirectlyWritable(sysApps))
+        return sysApps;
+    return juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Applications");
+}
+#endif
+
+// Copies the desktop app into place (and on Windows adds the shortcuts).
+// Returns a short note for the "Plugin installed" line.
+juce::String installDesktopApp(const DetectedEnv& env)
+{
+    if (!env.desktopApp.exists())
+        return "desktop app not in this build";
+#if JUCE_WINDOWS
+    const auto dir = desktopAppInstallDir();
+    if (!dir.createDirectory())
+        return "desktop app not installed (cannot create " + dir.getFullPathName() + ")";
+    const auto dst = dir.getChildFile(kDesktopAppName);
+    const auto old = dir.getChildFile(kDesktopAppName + ".__old");
+    old.deleteFile();  // left over when the app was open during the previous install
+    // A running .exe can be renamed but not overwritten: move it aside, the open window keeps working.
+    if (dst.exists() && !dst.moveFileTo(old))
+        return "desktop app not updated (close the Serum Finder app and run setup again)";
+    if (!env.desktopApp.copyFileTo(dst))
+    {
+        if (old.existsAsFile())
+            old.moveFileTo(dst);
+        return "desktop app not installed (copy to " + dir.getFullPathName() + " failed)";
+    }
+    old.deleteFile();  // fails while the old app is still open; removed next time
+
+    int made = 0;
+    const auto shortcuts = desktopAppShortcuts();
+    for (const auto& lnk : shortcuts)
+        made += createShortcut(lnk, dst) ? 1 : 0;
+    if (made == 0)
+        return "desktop app in " + dir.getFullPathName() + " (no shortcut could be created)";
+    return "desktop app on the Desktop and in the Start menu";
+#elif JUCE_MAC
+    const auto dir = desktopAppInstallDir();
+    if (!dir.createDirectory())
+        return "desktop app not installed (cannot create " + dir.getFullPathName() + ")";
+    juce::String err;
+    if (!syncBundles(dir, { env.desktopApp }, { kDesktopAppName }, err))
+        return "desktop app not installed (" + err + ")";
+    return "app in " + dir.getFullPathName();
+#else
+    return {};
+#endif
+}
+
+// Removes the desktop app and its shortcuts. Returns a note for the uninstall message, empty when
+// there was nothing to remove.
+juce::String uninstallDesktopApp()
+{
+#if JUCE_WINDOWS
+    bool removedAny = false;
+    for (const auto& lnk : desktopAppShortcuts())
+        if (lnk.existsAsFile())
+            removedAny = lnk.deleteFile() || removedAny;
+    const auto dir = desktopAppInstallDir();
+    if (!dir.isDirectory())
+        return removedAny ? "Removed the desktop app shortcuts." : juce::String();
+    if (!dir.deleteRecursively() || dir.exists())
+        return "The desktop app in " + dir.getFullPathName() + " is open; close it and delete that folder.";
+    return "Removed the desktop app.";
+#elif JUCE_MAC
+    for (const auto& dir : { juce::File("/Applications"),
+                             juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Applications") })
+    {
+        const auto app = dir.getChildFile(kDesktopAppName);
+        if (!app.isDirectory())
+            continue;
+        if (!app.deleteRecursively())
+            return "Could not remove " + app.getFullPathName() + "; move it to the Trash.";
+        return "Removed " + app.getFullPathName() + ".";
+    }
+    return {};
+#else
+    return {};
+#endif
+}
+
 bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::String& s1Plugin,
                     const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage,
                     bool allowDefenderCfa = true, bool* outInUse = nullptr)
@@ -1144,7 +1310,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
             outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
             return false;
         }
-    outMessage = "Installed to " + targetVst3Dir.getFullPathName();
+    outMessage = "Installed to " + targetVst3Dir.getFullPathName() + u8(" \xc2\xb7 ") + installDesktopApp(env);
     return true;
 #elif JUCE_MAC
     juce::ignoreUnused(allowDefenderCfa);
@@ -1203,9 +1369,10 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
         outMessage = "Verification failed: " + auDir.getChildFile("Serum Finder.component").getFullPathName() + " not found after install.";
         return false;
     }
-    outMessage = haveAu
+    outMessage = (haveAu
         ? ("Installed VST3 to " + targetVst3Dir.getFullPathName() + " and AU to " + auDir.getFullPathName())
-        : ("Installed to " + targetVst3Dir.getFullPathName());
+        : ("Installed to " + targetVst3Dir.getFullPathName()))
+        + u8(" \xc2\xb7 ") + installDesktopApp(env);
     return true;
 #else
     juce::ignoreUnused(allowDefenderCfa);
@@ -1257,6 +1424,8 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
     }
     outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName()
                  + (removeAu ? (" and " + auDir.getFullPathName()) : juce::String()) + ".";
+    if (const auto appNote = uninstallDesktopApp(); appNote.isNotEmpty())
+        outMessage << "\n" << appNote;
     return true;
 #else
     if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
@@ -1270,6 +1439,8 @@ bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage,
             return false;
         }
     outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName() + ".";
+    if (const auto appNote = uninstallDesktopApp(); appNote.isNotEmpty())
+        outMessage << "\n" << appNote;
     return true;
 #endif
 }
@@ -2891,12 +3062,6 @@ public:
         g.drawText(summary, r.removeFromTop(22), juce::Justification::centred);
         r.removeFromTop(26);
 
-        auto card = r.removeFromTop(150).withSizeKeepingCentre(juce::jmin(520, r.getWidth()), 150);
-        g.setColour(p.surface);
-        g.fillRoundedRectangle(card.toFloat(), 12.0f);
-        g.setColour(p.border);
-        g.drawRoundedRectangle(card.toFloat().reduced(0.5f), 12.0f, 1.0f);
-        auto c = card.reduced(20, 16);
         const juce::StringArray steps {
 #if JUCE_MAC
             "Open your DAW (Logic Pro, Ableton, FL Studio, Reaper, Cubase, etc.) and rescan plugins if needed.",
@@ -2905,8 +3070,20 @@ public:
             "Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins.",
             "Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
 #endif
-            "Drop any sample into it and drag a matching preset straight into Serum."
+            "Drop any sample into it and drag a matching preset straight into Serum.",
+#if JUCE_MAC
+            "No DAW open? Start the Serum Finder app from Applications or Launchpad."
+#else
+            "No DAW open? Start the Serum Finder app from the Desktop or the Start menu."
+#endif
         };
+        const int cardH = 36 + 38 * steps.size();
+        auto card = r.removeFromTop(cardH).withSizeKeepingCentre(juce::jmin(520, r.getWidth()), cardH);
+        g.setColour(p.surface);
+        g.fillRoundedRectangle(card.toFloat(), 12.0f);
+        g.setColour(p.border);
+        g.drawRoundedRectangle(card.toFloat().reduced(0.5f), 12.0f, 1.0f);
+        auto c = card.reduced(20, 16);
         for (int i = 0; i < steps.size(); ++i)
         {
             auto row = c.removeFromTop(38);

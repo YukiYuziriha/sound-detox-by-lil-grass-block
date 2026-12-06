@@ -1,4 +1,4 @@
-"""Bundle VST3/AU, ONNX model, and Python backend into a zip payload for SerumFinderSetup."""
+"""Bundle VST3/AU, the desktop app, ONNX model, and Python backend into a zip payload for SerumFinderSetup."""
 
 from __future__ import annotations
 
@@ -43,6 +43,12 @@ def main() -> int:
     ap.add_argument("--repo-root", type=Path, required=True)
     ap.add_argument("--vst3-dir", type=Path, required=True)
     ap.add_argument("--au-dir", type=Path, default=None)
+    ap.add_argument(
+        "--app-path",
+        type=Path,
+        default=None,
+        help="Standalone desktop app: 'Serum Finder.exe' (Windows) or the 'Serum Finder.app' bundle (macOS)",
+    )
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
     args = ap.parse_args()
@@ -60,6 +66,15 @@ def main() -> int:
         if not au.is_dir():
             raise FileNotFoundError(f"Missing AU component directory: {au}")
         _collect_bundle_entries(au, "Serum Finder.component", entries)
+
+    if args.app_path is not None:
+        app = args.app_path.resolve()
+        if app.is_dir():
+            _collect_bundle_entries(app, "Serum Finder.app", entries)
+        elif app.is_file():
+            entries.append(("Serum Finder.exe", app.read_bytes(), 0o755))
+        else:
+            raise FileNotFoundError(f"Missing standalone app: {app}")
 
     onnx_path = repo / "models" / "timbre_encoder_v2.onnx"
     if not onnx_path.is_file():
