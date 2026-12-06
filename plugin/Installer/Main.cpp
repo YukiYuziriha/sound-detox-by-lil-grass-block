@@ -3889,7 +3889,7 @@ class SerumFinderInstallerApp : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "Sound Detox Setup"; }
-    const juce::String getApplicationVersion() override { return "1.1.0"; }
+    const juce::String getApplicationVersion() override { return "1.1.1"; }
 
     void initialise(const juce::String& commandLine) override
     {

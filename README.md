@@ -10,7 +10,7 @@ Sound Detox forks [Serum Finder at `9d0233f087005e533ce257967b263a5545d7f341`](h
 - **Serum asset exclusions.** Recognized wavetable, impulse, multisample, and oscillator-asset folders don't clutter sample results; add an excluded folder directly to opt it back in.
 - **Local feedback and file actions.** Rate good or bad matches to adjust ranking for that reference, or explicitly move a result's original file to the Recycle Bin.
 - **A native Windows x64 CLAP audio effect.** Insert it after a synth to record a live search reference. The dry track signal passes through unchanged, and auditions are mixed in after the recording tap.
-- **A Windows standalone app.** Capture audio from a playback device via WASAPI loopback, and pin the window above other apps.
+- **A Windows standalone app with system audio recording.** Record a Windows playback device. Quiet takes automatically get a fixed, peak-safe boost when you stop, without compression. Pin the app to keep it above other windows.
 - **Optional local legacy `.fxp` conversion.** Render supported legacy presets with Serum 2 without installing Serum 1. Public installers don't bundle the converter.
 - **A shared [Heaven](https://github.com/YukiYuziriha/heaven-by-lil-grass-block) Neon–inspired Flat Signal design** for the plugin, standalone, and setup, with the **Detox D** mark and Zed's **`.ZedMono` (Lilex)** typography (system monospace fallback if the font resources are absent).
 
