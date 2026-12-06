@@ -32,3 +32,6 @@ payload.rc
 dist/
 release-assets/
 docs/
+
+# Local bug history for agents (see AGENTS.md); not published
+BUG_HISTORY.md

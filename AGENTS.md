@@ -3,6 +3,15 @@
 Instructions for any AI agent (Claude, Gemini, Codex, Cursor, ...) working in this repo.
 `CLAUDE.md` and `GEMINI.md` import this file; edit rules here only.
 
+## Read the bug history first
+
+Before any work on the plugin, the installer, the backend (`server.py`, `src/`), `requirements.txt`
+or the build scripts, read [BUG_HISTORY.md](BUG_HISTORY.md) in the project root. It lists the bugs
+already fixed, their real causes and the rules that keep them fixed (Cyrillic paths, Intel Macs,
+Rosetta, inherited DAW handles, CPU / memory limits while indexing, line endings, ...).
+Do not undo or repeat any of them. After fixing a new bug, add an entry there (symptom, cause,
+fix commit, rule). The file is local and git-ignored; if it is missing, ask the owner for it.
+
 ## Build outputs never go into git
 
 - Installers and plugin bundles are built by GitHub Actions
