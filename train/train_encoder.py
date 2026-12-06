@@ -228,6 +228,8 @@ def embed_views(
     """Embed clean views deterministically in eval mode -> [N, D] float32."""
     if not view_pairs:
         return np.zeros((0, encoder.emb_dim), dtype=np.float32)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     ds = EvalClipDataset(index, view_pairs, stereo_ms=stereo_ms)
     out_vecs: list[np.ndarray] = []
     for start in range(0, len(ds), batch_size):
@@ -256,30 +258,42 @@ def _eval_retrieval(
     unique_presets = sorted(set(g_pidxs.tolist()))
     p_to_col = {p: c for c, p in enumerate(unique_presets)}
     g_cols = np.asarray([p_to_col[int(p)] for p in g_pidxs], dtype=np.int64)
+    p_order = np.argsort(g_cols, kind="stable")
+    g_cols_sorted = g_cols[p_order]
+    g_vecs_sorted = g_vecs[p_order]
+    preset_starts = np.flatnonzero(np.diff(g_cols_sorted, prepend=-1))
+
     col_gids = np.asarray([g_gid_by_preset[p] for p in unique_presets], dtype=np.int64)
     unique_gids, gid_inv = np.unique(col_gids, return_inverse=True)
     gid_to_ugid = {int(g): int(ui) for ui, g in enumerate(unique_gids.tolist())}
+    gid_order = np.argsort(gid_inv, kind="stable")
+    gid_inv_sorted = gid_inv[gid_order]
+    gid_starts = np.flatnonzero(np.diff(gid_inv_sorted, prepend=-1))
+    need_gid_reduce = unique_gids.size < len(unique_presets)
 
-    sim_views = q_vecs @ g_vecs.T
-    sim_presets = np.full((q_vecs.shape[0], len(unique_presets)), -np.inf, dtype=np.float32)
-    for qi in range(q_vecs.shape[0]):
-        np.maximum.at(sim_presets[qi], g_cols, sim_views[qi])
+    q_ugids = np.asarray([gid_to_ugid.get(int(qg), -1) for qg in q_gids.tolist()], dtype=np.int64)
+    rank_chunks: list[np.ndarray] = []
+    chunk_sz = 1024
+    for qs in range(0, q_vecs.shape[0], chunk_sz):
+        qe = min(q_vecs.shape[0], qs + chunk_sz)
+        sim_c = q_vecs[qs:qe] @ g_vecs_sorted.T
+        sim_p = np.maximum.reduceat(sim_c, preset_starts, axis=1)
+        sim_g = (
+            np.maximum.reduceat(sim_p[:, gid_order], gid_starts, axis=1)
+            if need_gid_reduce
+            else sim_p[:, gid_order]
+        )
+        ug_c = q_ugids[qs:qe]
+        valid = ug_c >= 0
+        if np.any(valid):
+            sg_v = sim_g[valid]
+            ug_v = ug_c[valid]
+            own = sg_v[np.arange(ug_v.size), ug_v]
+            rank_chunks.append(1 + (sg_v > own[:, None]).sum(axis=1))
 
-    sim_groups = np.full((q_vecs.shape[0], unique_gids.size), -np.inf, dtype=np.float32)
-    for qi in range(q_vecs.shape[0]):
-        np.maximum.at(sim_groups[qi], gid_inv, sim_presets[qi])
-
-    ranks: list[int] = []
-    for qi, qg in enumerate(q_gids.tolist()):
-        ug = gid_to_ugid.get(int(qg))
-        if ug is None:
-            continue
-        own = sim_groups[qi, ug]
-        ranks.append(1 + int((sim_groups[qi] > own).sum()))
-
-    if not ranks:
+    if not rank_chunks:
         return {"n": 0, "top1": 0.0, "top5": 0.0, "top7": 0.0, "med": 0}
-    r = np.asarray(ranks, dtype=np.int64)
+    r = np.concatenate(rank_chunks).astype(np.int64)
     return {
         "n": int(r.size),
         "top1": float(np.mean(r == 1)),
@@ -295,8 +309,9 @@ def evaluate_val_split(
     encoder: TimbreEncoder,
     device: torch.device,
     stereo_ms: bool = False,
+    val_cache: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Evaluate retrieval on val_real (all & by domain), val_bass_low, and val_random."""
+    """Evaluate retrieval on val_real (embedded once and sliced by domain/bass), plus val_random if present."""
     frontend.eval()
     encoder.eval()
 
@@ -313,12 +328,10 @@ def evaluate_val_split(
             if len(v_idxs) < 2:
                 continue
             half = max(1, len(v_idxs) // 2)
-            g_part = v_idxs[:half]
-            q_part = v_idxs[half:]
             g_gid_by_preset[p_idx] = prec["group_id"]
-            for vi in g_part:
+            for vi in v_idxs[:half]:
                 gallery_pairs.append((p_idx, vi))
-            for vi in q_part:
+            for vi in v_idxs[half:]:
                 if bass_low_only and int(val_index.views[vi]["note"]) > 45:
                     continue
                 query_pairs.append((p_idx, vi))
@@ -331,17 +344,106 @@ def evaluate_val_split(
         g_pidxs = np.asarray([p for p, _ in gallery_pairs], dtype=np.int64)
         return _eval_retrieval(q_vecs, np.asarray(q_gids, dtype=np.int64), g_vecs, g_pidxs, g_gid_by_preset)
 
-    real_non_arp = lambda pr: pr["source"] == "real" and not pr["is_arp"]
+    all_g_pairs: list[tuple[int, int]] = []
+    all_q_pairs: list[tuple[int, int]] = []
+    g_gid_by_preset: dict[int, int] = {}
+    g_doms: list[str] = []
+    g_bass: list[bool] = []
+    q_gids: list[int] = []
+    q_doms: list[str] = []
+    q_bass: list[bool] = []
+    q_notes: list[int] = []
+
+    for p_idx, prec in enumerate(val_index.presets):
+        if prec["source"] != "real" or prec["is_arp"]:
+            continue
+        v_idxs = prec["view_indices"]
+        if len(v_idxs) < 2:
+            continue
+        half = max(1, len(v_idxs) // 2)
+        dom = str(prec.get("domain", "core"))
+        is_b = bool(prec["is_bass"])
+        g_gid_by_preset[p_idx] = prec["group_id"]
+        for vi in v_idxs[:half]:
+            all_g_pairs.append((p_idx, vi))
+            g_doms.append(dom)
+            g_bass.append(is_b)
+        for vi in v_idxs[half:]:
+            all_q_pairs.append((p_idx, vi))
+            q_gids.append(prec["group_id"])
+            q_doms.append(dom)
+            q_bass.append(is_b)
+            q_notes.append(int(val_index.views[vi]["note"]))
+
+    empty = {"n": 0, "top1": 0.0, "top5": 0.0, "top7": 0.0, "med": 0}
+    if all_g_pairs and all_q_pairs:
+        @torch.no_grad()
+        def _embed_cached_val(key: str, pairs: list[tuple[int, int]]) -> np.ndarray:
+            if val_cache is not None and key in val_cache:
+                arr_f32 = val_cache[key]
+            else:
+                ds_v = EvalClipDataset(val_index, pairs, stereo_ms=stereo_ms)
+                first_t = ds_v[0][0].numpy()
+                arr_f32 = np.empty((len(ds_v), *first_t.shape), dtype=np.float32)
+                arr_f32[0] = first_t
+                for i in range(1, len(ds_v)):
+                    arr_f32[i] = ds_v[i][0].numpy()
+                if val_cache is not None:
+                    val_cache[key] = arr_f32
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            outs: list[np.ndarray] = []
+            for start in range(0, arr_f32.shape[0], 128):
+                wavs = torch.from_numpy(arr_f32[start : start + 128]).to(device, non_blocking=True)
+                with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                    emb = encoder(frontend(wavs))
+                outs.append(emb.float().cpu().numpy())
+            return np.vstack(outs).astype(np.float32)
+
+        g_vecs_all = _embed_cached_val("g_aligned", all_g_pairs)
+        q_vecs_all = _embed_cached_val("q_aligned", all_q_pairs)
+        g_pidxs_all = np.asarray([p for p, _ in all_g_pairs], dtype=np.int64)
+        q_gids_all = np.asarray(q_gids, dtype=np.int64)
+        g_dom_arr = np.asarray(g_doms)
+        q_dom_arr = np.asarray(q_doms)
+        g_bass_arr = np.asarray(g_bass, dtype=bool)
+        q_bass_arr = np.asarray(q_bass, dtype=bool)
+        q_note_arr = np.asarray(q_notes, dtype=np.int64)
+
+        def _slice_eval(gm: np.ndarray | None, qm: np.ndarray | None) -> dict[str, Any]:
+            gv = g_vecs_all if gm is None else g_vecs_all[gm]
+            gp = g_pidxs_all if gm is None else g_pidxs_all[gm]
+            qv = q_vecs_all if qm is None else q_vecs_all[qm]
+            qg = q_gids_all if qm is None else q_gids_all[qm]
+            if qv.shape[0] == 0 or gv.shape[0] == 0:
+                return dict(empty)
+            return _eval_retrieval(qv, qg, gv, gp, g_gid_by_preset)
+
+        val_real = _slice_eval(None, None)
+        val_core = _slice_eval(g_dom_arr == "core", q_dom_arr == "core")
+        val_cpx = _slice_eval(
+            np.isin(g_dom_arr, ("complex_v2", "complex_new")),
+            np.isin(q_dom_arr, ("complex_v2", "complex_new")),
+        )
+        val_new = _slice_eval(g_dom_arr == "new_v3", q_dom_arr == "new_v3")
+        val_bass_low = _slice_eval(g_bass_arr, q_bass_arr & (q_note_arr <= 45))
+    else:
+        val_real = dict(empty)
+        val_core = dict(empty)
+        val_cpx = dict(empty)
+        val_new = dict(empty)
+        val_bass_low = dict(empty)
+
+    has_random = any(pr["source"] == "random_s1" for pr in val_index.presets)
+    val_random = _run_subset(lambda pr: pr["source"] == "random_s1", bass_low_only=False) if has_random else dict(empty)
+
     metrics = {
-        "val_real": _run_subset(real_non_arp, bass_low_only=False),
-        "val_core": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain", "core") == "core", bass_low_only=False),
-        "val_complex_v2": _run_subset(
-            lambda pr: real_non_arp(pr) and pr.get("domain") in ("complex_v2", "complex_new"),
-            bass_low_only=False,
-        ),
-        "val_new_v3": _run_subset(lambda pr: real_non_arp(pr) and pr.get("domain") == "new_v3", bass_low_only=False),
-        "val_bass_low": _run_subset(lambda pr: real_non_arp(pr) and pr["is_bass"], bass_low_only=True),
-        "val_random": _run_subset(lambda pr: pr["source"] == "random_s1", bass_low_only=False),
+        "val_real": val_real,
+        "val_core": val_core,
+        "val_complex_v2": val_cpx,
+        "val_new_v3": val_new,
+        "val_bass_low": val_bass_low,
+        "val_random": val_random,
     }
     if metrics["val_real"]["n"] == 0:
         metrics["val_any"] = _run_subset(lambda _pr: True, bass_low_only=False)
@@ -474,7 +576,7 @@ def mine_online_hard_negatives(
                         break
         for vi in chosen:
             pairs.append((p_idx, vi))
-    vecs = embed_views(train_index, pairs, frontend, encoder, device, batch_size=256, stereo_ms=stereo_ms)
+    vecs = embed_views(train_index, pairs, frontend, encoder, device, batch_size=128, stereo_ms=stereo_ms)
     p_vecs = np.zeros((len(train_index), encoder.emb_dim), dtype=np.float32)
     p_arr = np.asarray([p for p, _ in pairs], dtype=np.int64)
     np.add.at(p_vecs, p_arr, vecs)
@@ -566,6 +668,8 @@ def main() -> int:
         torch.cuda.manual_seed_all(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     sources_set = None if args.sources.strip().lower() == "all" else {s.strip() for s in args.sources.split(",") if s.strip()}
     mut_groups_set = {s.strip() for s in args.mut_groups.split(",") if s.strip()} if args.mut_groups.strip() else None
     if mut_groups_set and sources_set is not None:
@@ -722,6 +826,7 @@ def main() -> int:
         if args.track_v3_eval_every > 0
         else None
     )
+    val_cache: dict[str, Any] = {}
 
     model_config = {
         "feature_type": args.feature_type,
@@ -865,7 +970,7 @@ def main() -> int:
         aux_loss_avg = running_aux / max(1, n_steps) if encoder.aux_head is not None else 0.0
 
         eval_model = ema.ema if ema is not None else encoder
-        val_metrics = evaluate_val_split(val_index, frontend, eval_model, device, stereo_ms=args.stereo_ms)
+        val_metrics = evaluate_val_split(val_index, frontend, eval_model, device, stereo_ms=args.stereo_ms, val_cache=val_cache)
         v3_eval: dict[str, Any] = {}
         if v3_tracker is not None and (epoch % args.track_v3_eval_every == 0 or epoch == args.epochs):
             v3_eval = v3_tracker.evaluate(frontend, eval_model, device)
