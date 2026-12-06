@@ -49,7 +49,7 @@ The installer may download Python dependencies, and the backend may download the
 ## Record a reference on Windows
 
 - **Bitwig:** Insert the **Sound Detox CLAP audio effect** after your synth. Click **Record** in the reference area, then **Stop**. The track passes through unchanged; auditions are added after the recording tap. The legacy VST3 instrument still uses file references.
-- **Standalone:** Open **Sound Detox** from Start. Choose a Windows playback device (or keep **System default**) and click **Record**. This captures that device's shared system mix, not microphone input. Standalone auditions are unavailable while recording. Native ASIO and exclusive output may bypass the shared mix. Use the pin beside the logo to keep the standalone window on top.
+- **Standalone:** Open **Sound Detox** from Start. Choose a Windows playback device (or keep **System default**) and click **Record**. This captures that device's shared system mix, not microphone input. On **Stop**, quiet takes get a single gain boost with peak headroom; normal-level takes and near-silence are not boosted. This does not compress the audio or change Windows playback volume. Standalone auditions are unavailable while recording. Native ASIO and exclusive output may bypass the shared mix. Use the pin beside the logo to keep the standalone window on top.
 
 The waveform grows in the reference area while recording. When you stop, select a region, audition it, or click **Search** for samples and presets. Takes are WAVs in `%APPDATA%\SerumFinder\Reference Takes`; they are not added to your search library.
 

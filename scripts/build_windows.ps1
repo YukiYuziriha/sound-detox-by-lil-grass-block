@@ -36,6 +36,11 @@ if (-not (Test-Path $cache)) {
 }
 
 # Respect CMAKE_BUILD_PARALLEL_LEVEL set by the documented HalfCpu wrapper.
+& $cmake --build plugin/build --config Release --target SoundDetoxCaptureGainTest
+if ($LASTEXITCODE -ne 0) { throw 'Capture gain test build failed' }
+& './plugin/build/Release/SoundDetoxCaptureGainTest.exe'
+if ($LASTEXITCODE -ne 0) { throw 'Capture gain test failed' }
+
 & $cmake --build plugin/build --config Release --target SoundDetoxSetup
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 

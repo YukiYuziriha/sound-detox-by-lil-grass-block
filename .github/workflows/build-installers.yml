@@ -15,6 +15,7 @@ on:
       - 'requirements.txt'
       - 'scripts/build_windows.ps1'
       - 'tests/windows_clap_runtime.py'
+      - 'tests/windows_capture_gain.cpp'
       - '.github/workflows/build-installers.yml'
   pull_request:
     paths:
@@ -27,6 +28,7 @@ on:
       - 'requirements.txt'
       - 'scripts/build_windows.ps1'
       - 'tests/windows_clap_runtime.py'
+      - 'tests/windows_capture_gain.cpp'
       - '.github/workflows/build-installers.yml'
 
 permissions:

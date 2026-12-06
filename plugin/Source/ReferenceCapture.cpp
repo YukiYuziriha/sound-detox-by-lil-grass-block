@@ -1,4 +1,5 @@
 #include "ReferenceCapture.h"
+#include "CaptureGain.h"
 #include "LibraryFolderScan.h"
 #include <chrono>
 #include <cmath>
@@ -24,7 +25,11 @@ constexpr float usableLevel = 0.00001f;
 
 struct TakeWriter
 {
-    TakeWriter(double sampleRate, int numChannels) : rate(sampleRate), channels(numChannels) {}
+    TakeWriter(double sampleRate, int numChannels, bool autoGain) : rate(sampleRate), channels(numChannels)
+    {
+        if (autoGain)
+            gainAnalysis.emplace(rate);
+    }
     ~TakeWriter()
     {
         writer.reset();
@@ -60,6 +65,7 @@ struct TakeWriter
         float chunkLevel = 0;
         for (int i = start; i < start + count; ++i)
         {
+            float framePeak = 0;
             for (int ch = 0; ch < channels; ++ch)
             {
                 const float sample = block.getSample(ch, i);
@@ -67,8 +73,11 @@ struct TakeWriter
                     return "Recording contains invalid audio samples.";
                 low = juce::jmin(low, sample);
                 high = juce::jmax(high, sample);
-                chunkLevel = juce::jmax(chunkLevel, std::abs(sample));
+                framePeak = juce::jmax(framePeak, std::abs(sample));
             }
+            chunkLevel = juce::jmax(chunkLevel, framePeak);
+            if (gainAnalysis)
+                gainAnalysis->addFrame(framePeak);
             if (++binFrames == binSize)
             {
                 peaks.emplace_back(low, high);
@@ -103,7 +112,59 @@ struct TakeWriter
             return "Could not save the recording WAV (check free disk space).";
         writer.reset();
         saved = true;
+        const float gain = gainAnalysis ? gainAnalysis->gain() : 1.0f;
+        if (gain > 1.0f && saveWithGain(gain))
+        {
+            for (auto& range : peaks)
+            {
+                range.first *= gain;
+                range.second *= gain;
+            }
+            low *= gain;
+            high *= gain;
+        }
         return {};
+    }
+
+    bool saveWithGain(float gain) const
+    {
+        // Rewrite only boosted takes in bounded blocks, keeping the raw WAV
+        // intact if the extra write cannot be completed.
+        juce::TemporaryFile temp(file, juce::TemporaryFile::useHiddenFile);
+        juce::WavAudioFormat format;
+        auto input = file.createInputStream();
+        if (!input)
+            return false;
+        std::unique_ptr<juce::AudioFormatReader> reader(format.createReaderFor(input.release(), true));
+        if (!reader || reader->lengthInSamples != frames || reader->numChannels != static_cast<unsigned>(channels))
+            return false;
+        auto stream = temp.getFile().createOutputStream();
+        if (!stream || !stream->openedOk())
+            return false;
+        std::unique_ptr<juce::AudioFormatWriter> boosted(format.createWriterFor(
+            stream.get(), rate, static_cast<unsigned>(channels), 24, {}, 0));
+        if (!boosted)
+            return false;
+        auto* boostedOutput = stream.release();
+        juce::AudioBuffer<float> block(channels, writeBlock);
+        for (juce::int64 offset = 0; offset < frames;)
+        {
+            const int count = static_cast<int>(juce::jmin<juce::int64>(writeBlock, frames - offset));
+            if (!reader->read(block.getArrayOfWritePointers(), channels, offset, count))
+                return false;
+            block.applyGain(0, count, gain);
+            if (!boosted->writeFromAudioSampleBuffer(block, 0, count))
+                return false;
+            offset += count;
+        }
+        if (!boosted->flush())
+            return false;
+        boostedOutput->flush();
+        if (boostedOutput->getStatus().failed())
+            return false;
+        boosted.reset();
+        reader.reset();
+        return temp.overwriteTargetFileWithTemporary();
     }
 
     void describe(CaptureSnapshot& out, bool signalNow) const
@@ -122,6 +183,7 @@ struct TakeWriter
     juce::FileOutputStream* output = nullptr; // owned by writer
     juce::int64 frames = 0, binSize = 1, binFrames = 0;
     std::vector<std::pair<float, float>> peaks;
+    std::optional<CaptureGain> gainAnalysis;
     float low = 0, high = 0, level = 0;
     bool audible = false, saved = false;
 };
@@ -450,7 +512,7 @@ void ReferenceCapture::run(bool loopback, juce::String endpointId, double rate, 
         if (loopback)
             error = "System audio capture requires Windows.";
 #endif
-        TakeWriter take(rate, channels);
+        TakeWriter take(rate, channels, loopback);
         if (error.isEmpty())
             error = take.open();
 #if JUCE_WINDOWS

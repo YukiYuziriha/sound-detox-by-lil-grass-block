@@ -23,6 +23,7 @@ set(SERUM_FINDER_SOURCES
     Source/PluginProcessor.h
     Source/ReferenceCapture.cpp
     Source/ReferenceCapture.h
+    Source/CaptureGain.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
     Source/ResultTrash.cpp
@@ -128,6 +129,8 @@ target_link_libraries(SoundDetoxSetup
 )
 
 if(WIN32)
+    add_executable(SoundDetoxCaptureGainTest EXCLUDE_FROM_ALL ../tests/windows_capture_gain.cpp)
+
     # The CLAP descriptor is independent of the legacy VST3 instrument classification.
     FetchContent_Declare(
         clap_juce_extensions
