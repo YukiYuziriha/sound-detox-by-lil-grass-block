@@ -17,7 +17,7 @@ public:
         int synthFilterId { 1 };
         bool excludeArps { true };
         int topK { 7 };
-        int editorWidth { 820 };
+        int editorWidth { 860 };  // room for the header status next to the About (i) button
         int editorHeight { 580 };
 
         juce::File loadedSampleFile;
