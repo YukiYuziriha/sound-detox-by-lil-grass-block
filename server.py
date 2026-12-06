@@ -120,7 +120,10 @@ def _write_startup_status(stage: str, error: str = "") -> None:
 
 
 def _short_error(exc: BaseException) -> str:
-    text = f"{type(exc).__name__}: {exc}".strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    if "incompatible architecture" in str(exc):
+        # macOS: x86_64 interpreter (Rosetta) vs arm64 wheels, or the other way round
+        return "wrong CPU architecture (Rosetta?)"
+    text =f"{type(exc).__name__}: {exc}".strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
     return text[:300]
 
 
@@ -277,6 +280,13 @@ def write_backend_discovery_file(cfg: AppConfig) -> None:
         "host": cfg.backend_host,
         "port": cfg.backend_port,
     }
+    if sys.platform == "darwin":
+        import platform
+
+        # The arch this server is running (and its native wheels load) as. The plugin starts
+        # Python with it, so a DAW running under Rosetta does not start an x86_64 interpreter
+        # against arm64 wheels ("incompatible architecture").
+        payload["python_arch"] = platform.machine()
     target = base_dir / "backend.json"
     tmp = base_dir / "backend.json.tmp"
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")

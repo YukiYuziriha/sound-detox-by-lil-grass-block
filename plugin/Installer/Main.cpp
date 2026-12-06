@@ -505,6 +505,15 @@ bool writeBackendDiscovery(const juce::File& projectRoot, juce::String& outError
     obj->setProperty("server_script", projectRoot.getChildFile("server.py").getFullPathName());
     obj->setProperty("host", "127.0.0.1");
     obj->setProperty("port", 8765);
+#if JUCE_MAC
+    // pip ran as a child of this installer, so the venv's native wheels match the slice we run as.
+    // The plugin launches Python with this arch even when the DAW runs under Rosetta.
+   #if defined(__arm64__) || defined(__aarch64__)
+    obj->setProperty("python_arch", "arm64");
+   #else
+    obj->setProperty("python_arch", "x86_64");
+   #endif
+#endif
 
     auto target = sfDir.getChildFile("backend.json");
     if (!target.replaceWithText(juce::JSON::toString(juce::var(obj), false)))

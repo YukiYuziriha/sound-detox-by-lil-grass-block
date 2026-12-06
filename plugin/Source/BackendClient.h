@@ -9,6 +9,7 @@ struct BackendDiscovery
     juce::String pythonExe;
     juce::String pythonwExe;
     juce::String serverScript;
+    juce::String pythonArch;  // macOS: "arm64" / "x86_64", the arch the venv's wheels were installed for
 };
 
 struct SearchMatch

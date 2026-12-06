@@ -15,6 +15,7 @@
  #include <signal.h>
  #if JUCE_MAC
   #include <libproc.h>
+  #include <sys/sysctl.h>
  #endif
 #endif
 
@@ -162,6 +163,31 @@ void killBackendPid(int pid)
 #endif
 }
 
+#if JUCE_MAC
+bool sysctlFlag(const char* name)
+{
+    int value = 0;
+    size_t size = sizeof(value);
+    return sysctlbyname(name, &value, &size, nullptr, 0) == 0 && value == 1;
+}
+
+// A universal python3 started by a DAW that runs under Rosetta also runs as x86_64, and then
+// cannot load the arm64 wheels the installer put in the venv ("incompatible architecture").
+// Returns the arch to force with /usr/bin/arch, or empty to launch as-is.
+juce::String pythonLaunchArch(const BackendDiscovery& disc)
+{
+    const bool appleSilicon = sysctlFlag("hw.optional.arm64");
+    if (disc.pythonArch == "arm64")
+        return appleSilicon ? "arm64" : juce::String();
+    if (disc.pythonArch == "x86_64")
+        return "x86_64";  // Intel Mac, or a venv that was built under Rosetta
+    // Older installs did not record the arch; their venv was created natively.
+    if (appleSilicon && sysctlFlag("sysctl.proc_translated"))
+        return "arm64";
+    return {};
+}
+#endif
+
 juce::String formatLogHint()
 {
     return "Log: " + BackendClient::getLogFile().getFullPathName() + "\nClick the message to show the log file.";
@@ -215,6 +241,7 @@ BackendDiscovery BackendClient::loadDiscovery() const
             info.pythonExe = obj->getProperty("python_exe").toString();
             info.pythonwExe = obj->getProperty("pythonw_exe").toString();
             info.serverScript = obj->getProperty("server_script").toString();
+            info.pythonArch = obj->getProperty("python_arch").toString();
         }
     }
     return info;
@@ -459,6 +486,15 @@ bool BackendClient::launchServerLocked()
     sv.lastSpawnMs = nowMs();
 
     juce::StringArray args { exe, "-X", "utf8", disc.serverScript, "--log-to-file" };
+#if JUCE_MAC
+    // /usr/bin/arch execs Python in place (same PID), so process tracking is unchanged.
+    const auto arch = pythonLaunchArch(disc);
+    if (arch.isNotEmpty() && juce::File("/usr/bin/arch").existsAsFile())
+    {
+        args.insert(0, "-" + arch);
+        args.insert(0, "/usr/bin/arch");
+    }
+#endif
     sv.proc = std::make_unique<juce::ChildProcess>();
     if (!sv.proc->start(args, 0))
     {
