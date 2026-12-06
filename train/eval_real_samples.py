@@ -106,7 +106,7 @@ SAMPLE8_CANDIDATES = (
 )
 
 _ENTRY_HDR_RE = re.compile(r"^(\d+(?:\s*v\d+)?)\s*:\s*(.+)$", re.IGNORECASE)
-_NOTE_TOKEN_RE = re.compile(r"\b([A-G][#b]?\d?)\b")
+_NOTE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-G][#b]?\d?)(?![A-Za-z0-9#b])")
 
 
 def _is_arp_preset(item: dict[str, Any]) -> bool:
