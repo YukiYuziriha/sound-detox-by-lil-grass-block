@@ -7,6 +7,11 @@
 #include "PluginProcessor.h"
 #include "SFTheme.h"
 
+namespace sf
+{
+class AboutOverlay;  // SFAbout.h, shared with the setup
+}
+
 class PlayPauseButton : public juce::Button
 {
 public:
@@ -110,7 +115,6 @@ private:
     class LibrariesListModel;
     class LibraryRowComponent;
     class BrandButton;
-    class AboutOverlay;
     class WaveformSelectorComponent;
 
     enum class ActiveTab
@@ -189,7 +193,7 @@ private:
 
     // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
-    std::unique_ptr<AboutOverlay> aboutOverlay;
+    std::unique_ptr<sf::AboutOverlay> aboutOverlay;  // SFAbout.h
     struct ClickListener : juce::MouseListener
     {
         std::function<void()> onClick;

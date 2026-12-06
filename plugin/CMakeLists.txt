@@ -25,6 +25,7 @@ set(SERUM_FINDER_SOURCES
     Source/PluginEditor.h
     Source/SFTheme.h
     Source/SFLogo.h
+    Source/SFAbout.h
 )
 
 # Logo assets shared by the plugin and the installer (see plugin/Resources/make_icons.py).

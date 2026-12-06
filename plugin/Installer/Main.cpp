@@ -14,6 +14,7 @@
 #include <vector>
 #include "../Source/SFTheme.h"
 #include "../Source/SFLogo.h"
+#include "../Source/SFAbout.h"
 
 #if JUCE_WINDOWS
  #ifndef WIN32_LEAN_AND_MEAN
@@ -3101,7 +3102,7 @@ public:
         g.setFont(uiFont(13.0f));
         g.drawText("New presets later? Run this setup again - only new ones get indexed.", r.removeFromTop(30),
                    juce::Justification::centred);
-        g.drawText("News and updates: the Serum Finder Telegram channel - click the logo at the top.", r.removeFromTop(20),
+        g.drawText("News and updates: click the logo at the top, then Telegram Channel.", r.removeFromTop(20),
                    juce::Justification::centred);
     }
 
@@ -3280,15 +3281,14 @@ private:
     juce::Rectangle<int> card, titleArea, messageArea;
 };
 
-// Transparent hit area over the header logo: opens the Telegram channel (news and updates).
+// Transparent hit area over the header logo: opens the About panel (same one as in the plugin).
 class LogoLink : public juce::Button
 {
 public:
-    LogoLink() : juce::Button("Serum Finder on Telegram")
+    LogoLink() : juce::Button("About Serum Finder")
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        setTooltip("Open the Serum Finder Telegram channel (news and updates)");
-        onClick = [] { juce::URL(sf::kTelegramUrl).launchInDefaultBrowser(); };
+        setTooltip("About Serum Finder");
     }
 
     void paintButton(juce::Graphics& g, bool highlighted, bool down) override
@@ -3315,6 +3315,7 @@ public:
             repaint();
         };
         addAndMakeVisible(themeToggle);
+        logoLink.onClick = [this] { showAbout(true); };
         addAndMakeVisible(logoLink);
         addAndMakeVisible(stepper);
 
@@ -3391,6 +3392,36 @@ public:
         for (auto* page : std::initializer_list<juce::Component*> { &setup, &indexPage, &done })
             page->setBounds(r);
         dialog.setBounds(getLocalBounds());
+        if (about != nullptr)
+            about->setBounds(getLocalBounds());
+    }
+
+    // The plugin's About panel (SFAbout.h), in the setup's own palette (light unless toggled).
+    void showAbout(bool shouldShow)
+    {
+        if (!shouldShow)
+        {
+            // Deferred: called from inside the overlay's own click / key handlers.
+            juce::Component::SafePointer<InstallerContentComponent> safe(this);
+            juce::MessageManager::callAsync([safe] {
+                if (safe != nullptr)
+                    safe->about.reset();
+            });
+            return;
+        }
+        if (about == nullptr)
+        {
+            juce::Component::SafePointer<InstallerContentComponent> safe(this);
+            about = std::make_unique<sf::AboutOverlay>([safe] { return safe != nullptr ? safe->lf.palette() : sf::makeLightPalette(); },
+                                                       [safe] {
+                                                           if (safe != nullptr)
+                                                               safe->showAbout(false);
+                                                       });
+            addAndMakeVisible(*about);
+        }
+        about->setBounds(getLocalBounds());
+        about->toFront(true);
+        about->grabKeyboardFocus();
     }
 
     void requestClose(std::function<void()> closeNow)
@@ -3604,6 +3635,7 @@ private:
     juce::Rectangle<float> logoArea() const { return { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 80.0f, 54.0f }; }
     sf::ThemeToggle themeToggle;
     LogoLink logoLink;
+    std::unique_ptr<sf::AboutOverlay> about;  // shown over everything when the logo is clicked
     juce::TooltipWindow tooltipWindow { this, 500 };
     Stepper stepper;
     SetupPage setup;
