@@ -1,6 +1,6 @@
 #pragma once
 
-// Shared look for the Serum Finder plugin and SerumFinderSetup.exe:
+// Shared look for the Serum Finder plugin and SoundDetoxSetup.exe:
 // two palettes (dark / light), a LookAndFeel that draws every stock control from the
 // active palette, and the theme choice persisted in %APPDATA%/SerumFinder/ui.json so the
 // plugin remembers the user's choice (dark by default); the installer always opens light.

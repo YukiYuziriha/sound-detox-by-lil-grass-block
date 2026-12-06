@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Universal (arm64 + x86_64) Sound Detox VST3, AU, and SerumFinderSetup.app + .dmg on macOS.
+# Build Universal (arm64 + x86_64) Sound Detox VST3, AU, and SoundDetoxSetup.app + .dmg on macOS.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -56,20 +56,20 @@ echo "==> Stage 2: Signing plugin bundles (identity: ${CODESIGN_IDENTITY})"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${VST3_BUNDLE}"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${AU_BUNDLE}"
 
-echo "==> Stage 3: Packing payload & building SerumFinderSetup.app"
-cmake --build "${BUILD_DIR}" --config Release --target SerumFinderSetup --parallel "${JOBS}"
+echo "==> Stage 3: Packing payload & building SoundDetoxSetup.app"
+cmake --build "${BUILD_DIR}" --config Release --target SoundDetoxSetup --parallel "${JOBS}"
 
 SETUP_APP=""
 for cand in \
-    "${BUILD_DIR}/SerumFinderSetup_artefacts/Release/SerumFinderSetup.app" \
-    "${BUILD_DIR}/SerumFinderSetup_artefacts/SerumFinderSetup.app"; do
+    "${BUILD_DIR}/SoundDetoxSetup_artefacts/Release/SoundDetoxSetup.app" \
+    "${BUILD_DIR}/SoundDetoxSetup_artefacts/SoundDetoxSetup.app"; do
     if [[ -d "$cand" ]]; then
         SETUP_APP="$cand"
         break
     fi
 done
 if [[ -z "$SETUP_APP" ]]; then
-    echo "Error: SerumFinderSetup.app not found under ${BUILD_DIR}/SerumFinderSetup_artefacts" >&2
+    echo "Error: SoundDetoxSetup.app not found under ${BUILD_DIR}/SoundDetoxSetup_artefacts" >&2
     exit 1
 fi
 
@@ -85,7 +85,7 @@ codesign --verify --deep --strict "${SETUP_APP}"
 
 lipo -info "${VST3_BUNDLE}/Contents/MacOS/Sound Detox"
 lipo -info "${AU_BUNDLE}/Contents/MacOS/Sound Detox"
-lipo -info "${SETUP_APP}/Contents/MacOS/SerumFinderSetup"
+lipo -info "${SETUP_APP}/Contents/MacOS/SoundDetoxSetup"
 
 python3 - "${SETUP_APP}/Contents/Resources/payload.zip" <<'PY'
 import sys, zipfile
@@ -103,25 +103,25 @@ assert any(n.startswith("Sound Detox.vst3/Contents/MacOS/") for n in names), "VS
 print(f"Verified payload.zip: {len(names)} entries")
 PY
 
-echo "==> Stage 5: Packaging ${OUT_DIR}/SerumFinderSetup-macOS.dmg"
+echo "==> Stage 5: Packaging ${OUT_DIR}/SoundDetoxSetup-macOS.dmg"
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
-ditto "${SETUP_APP}" "${OUT_DIR}/SerumFinderSetup.app"
+ditto "${SETUP_APP}" "${OUT_DIR}/SoundDetoxSetup.app"
 ditto "${VST3_BUNDLE}" "${OUT_DIR}/Sound Detox.vst3"
 ditto "${AU_BUNDLE}" "${OUT_DIR}/Sound Detox.component"
 
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/sf-dmg.XXXXXX")"
 trap 'rm -rf "$DMG_STAGE"' EXIT
-ditto "${SETUP_APP}" "${DMG_STAGE}/SerumFinderSetup.app"
+ditto "${SETUP_APP}" "${DMG_STAGE}/SoundDetoxSetup.app"
 cat > "${DMG_STAGE}/README-macOS.txt" <<'TXT'
 Sound Detox for macOS
 =====================
 
-1. Drag SerumFinderSetup.app to your Applications folder (or run it directly).
+1. Drag SoundDetoxSetup.app to your Applications folder (or run it directly).
 2. Because this open-source build is ad-hoc signed (not notarized with an Apple
    Developer ID), macOS Gatekeeper may warn on first launch:
-   - Right-click (or Control-click) SerumFinderSetup.app -> Open -> Open
-   - Or run in Terminal: xattr -cr /Applications/SerumFinderSetup.app
+   - Right-click (or Control-click) SoundDetoxSetup.app -> Open -> Open
+   - Or run in Terminal: xattr -cr /Applications/SoundDetoxSetup.app
 3. Follow the wizard to install the Python dependencies and plugin. The DAW
    lists it as "Sound Detox" (VST3 or AU). Serum 2 is required for preset
    rendering, not for sample search. Manage sample libraries in the plugin.
@@ -133,7 +133,7 @@ Sound Detox for macOS
    The converter is not included.
 TXT
 
-DMG_PATH="${OUT_DIR}/SerumFinderSetup-macOS.dmg"
+DMG_PATH="${OUT_DIR}/SoundDetoxSetup-macOS.dmg"
 hdiutil create -volname "Sound Detox Setup" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
 
 echo "==> Done: ${DMG_PATH}"

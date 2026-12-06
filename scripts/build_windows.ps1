@@ -1,4 +1,4 @@
-# Rebuild Sound Detox on Windows (Sound Detox.vst3 + SerumFinderSetup.exe) and verify the embedded payload.
+# Rebuild Sound Detox on Windows (Sound Detox.vst3 + SoundDetoxSetup.exe) and verify the embedded payload.
 # Outputs land in the project root (git-ignored) for local testing only; GitHub Actions builds the released installers.
 #
 # Use -KeepInstallerInBuildDirectory if the repo-root installer is open.
@@ -26,8 +26,8 @@ $cache = 'plugin/build/CMakeCache.txt'
 $copySetup = if ($KeepInstallerInBuildDirectory) { 'OFF' } else { 'ON' }
 $bundleFxp = if ($BundleLocalFxp) { 'ON' } else { 'OFF' }
 $setup = if ($KeepInstallerInBuildDirectory) {
-    'plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe'
-} else { 'SerumFinderSetup.exe' }
+    'plugin/build/SoundDetoxSetup_artefacts/Release/SoundDetoxSetup.exe'
+} else { 'SoundDetoxSetup.exe' }
 
 if (-not (Test-Path $cache)) {
     & $cmake -S plugin -B plugin/build -A x64 -DFETCHCONTENT_BASE_DIR="plugin/_deps" "-DSF_COPY_SETUP_TO_ROOT=$copySetup" "-DSF_BUNDLE_LOCAL_FXP=$bundleFxp"
@@ -38,7 +38,7 @@ if (-not (Test-Path $cache)) {
 }
 
 # Respect CMAKE_BUILD_PARALLEL_LEVEL set by the documented HalfCpu wrapper.
-& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup
+& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SoundDetoxSetup
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
 $py = Join-Path $repo '.venv/Scripts/python.exe'
@@ -52,7 +52,7 @@ import sys
 import zipfile
 
 exe = Path(sys.argv[1])
-assert exe.is_file(), "SerumFinderSetup.exe missing"
+assert exe.is_file(), "SoundDetoxSetup.exe missing"
 
 # Read RCDATA 101 as data only: never launch the installer or map it for execution.
 k32 = c.WinDLL("kernel32", use_last_error=True)
@@ -76,7 +76,7 @@ try:
     size = resource_size(module, resource) if resource else 0
     data = load_resource(module, resource) if size else None
     ptr = lock_resource(data) if data else None
-    assert ptr, "No embedded payload in SerumFinderSetup.exe"
+    assert ptr, "No embedded payload in SoundDetoxSetup.exe"
     payload = c.string_at(ptr, size)
 finally:
     free_library(module)
@@ -99,7 +99,7 @@ if sys.argv[2] == "ON":
         assert zf.read(converter) == built.read_bytes(), "Embedded converter differs from pinned build"
 else:
     assert not any("flp-extract-fxp" in n.lower() for n in names), "Converter files leaked into payload"
-print(f"OK: SerumFinderSetup.exe {exe.stat().st_size / 1048576:.2f} MB, payload {len(names)} entries")
+print(f"OK: SoundDetoxSetup.exe {exe.stat().st_size / 1048576:.2f} MB, payload {len(names)} entries")
 '@
 $check | & $py -I - $setup $bundleFxp
 if ($LASTEXITCODE -ne 0) { throw 'Payload verification failed' }

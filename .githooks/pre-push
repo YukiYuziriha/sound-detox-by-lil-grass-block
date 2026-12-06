@@ -2,14 +2,14 @@
 # Serum Finder pre-push guard (enable once per clone: git config core.hooksPath .githooks)
 #  1. Refuses to push if build outputs (installers, plugin bundles) are tracked by git.
 #  2. On Windows, refuses to push installer-affecting changes while the local
-#     SerumFinderSetup.exe is older than those sources (rebuild with scripts/build_windows.ps1).
+#     SoundDetoxSetup.exe is older than those sources (rebuild with scripts/build_windows.ps1).
 # macOS builds cannot be made locally here: GitHub Actions rebuilds them on push; check the run.
 
 ZERO=0000000000000000000000000000000000000000
 PAYLOAD_PATHS="plugin src models config.py server.py index_library.py requirements.txt"
 fail=0
 
-tracked=$(git ls-files | grep -iE '(^|/)(SerumFinderSetup[^/]*\.exe|[^/]*\.(dmg|pkg|msi))$|\.(vst3|component|app)/|(^|/)(dist|release-assets)/|(^|/)payload\.(zip|rc)$')
+tracked=$(git ls-files | grep -iE '(^|/)((SoundDetoxSetup|SerumFinderSetup)[^/]*\.exe|[^/]*\.(dmg|pkg|msi))$|\.(vst3|component|app)/|(^|/)(dist|release-assets)/|(^|/)payload\.(zip|rc)$')
 if [ -n "$tracked" ]; then
     echo "pre-push: build outputs are tracked by git and must not be pushed:" >&2
     echo "$tracked" | sed 's/^/    /' >&2
@@ -37,8 +37,8 @@ case "$(uname -s 2>/dev/null)" in
 esac
 
 if [ "$touches_payload" = 1 ] && [ "$on_windows" = 1 ]; then
-    setup=SerumFinderSetup.exe
-    built=plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe
+    setup=SoundDetoxSetup.exe
+    built=plugin/build/SoundDetoxSetup_artefacts/Release/SoundDetoxSetup.exe
     if [ -f "$built" ] && { [ ! -f "$setup" ] || [ "$built" -nt "$setup" ]; }; then
         setup=$built
     fi
@@ -47,14 +47,14 @@ if [ "$touches_payload" = 1 ] && [ "$on_windows" = 1 ]; then
         echo "pre-push: uncommitted changes in installer sources; commit or stash them, then rebuild." >&2
         fail=1
     elif [ ! -f "$setup" ]; then
-        echo "pre-push: SerumFinderSetup.exe not found; build it first:" >&2
+        echo "pre-push: SoundDetoxSetup.exe not found; build it first:" >&2
         echo "    powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1" >&2
         fail=1
     else
         # shellcheck disable=SC2086
         newer=$(git ls-files -z -- $PAYLOAD_PATHS | xargs -0 -I{} find {} -prune -newer "$setup" 2>/dev/null | head -5)
         if [ -n "$newer" ]; then
-            echo "pre-push: SerumFinderSetup.exe is older than installer sources, e.g.:" >&2
+            echo "pre-push: SoundDetoxSetup.exe is older than installer sources, e.g.:" >&2
             echo "$newer" | sed 's/^/    /' >&2
             echo "  Rebuild and re-test: powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1" >&2
             fail=1

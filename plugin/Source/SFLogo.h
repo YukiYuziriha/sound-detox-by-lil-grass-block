@@ -1,6 +1,6 @@
 #pragma once
 
-// Serum Finder logo, shared by the plugin and SerumFinderSetup.exe.
+// Serum Finder logo, shared by the plugin and SoundDetoxSetup.exe.
 // Geometry follows plugin/Resources/logo-mark.svg (a 120x120 magnifier with a waveform);
 // plugin/Resources/make_icons.py draws the same thing for the PNG / ICO files.
 //

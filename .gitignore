@@ -20,8 +20,8 @@ plugin/_deps/
 plugin/CMakeUserPresets.json
 
 # Build outputs: installers are built by GitHub Actions and published to Releases.
-# Local builds (SerumFinderSetup.exe, Serum Finder.vst3) stay on disk for testing only.
-SerumFinderSetup.exe
+# Keep current and legacy local installer builds out of Git.
+SoundDetoxSetup*.exe
 SerumFinderSetup*.exe
 *.dmg
 *.pkg

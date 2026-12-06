@@ -92,25 +92,25 @@ target_link_libraries(SerumFinder
 )
 
 # 2. Sound Detox Setup (preserve the existing installer artifact names and bundle ID)
-juce_add_gui_app(SerumFinderSetup
+juce_add_gui_app(SoundDetoxSetup
     COMPANY_NAME "lil grass block"
     BUNDLE_ID "com.serumfinder.setup"
-    PRODUCT_NAME "SerumFinderSetup"
+    PRODUCT_NAME "SoundDetoxSetup"
     PLIST_TO_MERGE "<plist><dict><key>CFBundleDisplayName</key><string>Sound Detox Setup</string></dict></plist>"
     ICON_BIG "${SERUM_FINDER_ICON}"     # exe / app bundle icon
     ICON_SMALL "${SERUM_FINDER_ICON}"
 )
 
-juce_generate_juce_header(SerumFinderSetup)
-target_sources(SerumFinderSetup PRIVATE Installer/Main.cpp)
-target_compile_options(SerumFinderSetup PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-target_compile_definitions(SerumFinderSetup PUBLIC
+juce_generate_juce_header(SoundDetoxSetup)
+target_sources(SoundDetoxSetup PRIVATE Installer/Main.cpp)
+target_compile_options(SoundDetoxSetup PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+target_compile_definitions(SoundDetoxSetup PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_STRICT_REFCOUNTEDPOINTER=1
 )
-target_link_libraries(SerumFinderSetup
+target_link_libraries(SoundDetoxSetup
     PRIVATE
         SerumFinderAssets
         juce::juce_gui_extra
@@ -180,28 +180,28 @@ if(WIN32)
             "${CMAKE_CURRENT_SOURCE_DIR}/../requirements.txt"
             ${SF_PY_SRC_INPUTS}
         BYPRODUCTS "${SF_PAYLOAD_ZIP}" "${SF_PAYLOAD_RC}"
-        COMMENT "Packing standalone payload.zip for SerumFinderSetup.exe"
+        COMMENT "Packing standalone payload.zip for SoundDetoxSetup.exe"
         VERBATIM
     )
 
-    target_include_directories(SerumFinderSetup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-    target_compile_definitions(SerumFinderSetup PRIVATE "JUCE_USER_DEFINED_RC_FILE=<payload.rc>")
-    if(TARGET SerumFinderSetup_rc_lib)
-        add_dependencies(SerumFinderSetup_rc_lib SerumFinderPayload)
+    target_include_directories(SoundDetoxSetup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(SoundDetoxSetup PRIVATE "JUCE_USER_DEFINED_RC_FILE=<payload.rc>")
+    if(TARGET SoundDetoxSetup_rc_lib)
+        add_dependencies(SoundDetoxSetup_rc_lib SerumFinderPayload)
     endif()
-    add_dependencies(SerumFinderSetup SerumFinderPayload)
+    add_dependencies(SoundDetoxSetup SerumFinderPayload)
     set_source_files_properties(
-        "${CMAKE_CURRENT_BINARY_DIR}/SerumFinderSetup_artefacts/JuceLibraryCode/SerumFinderSetup_resources.rc"
+        "${CMAKE_CURRENT_BINARY_DIR}/SoundDetoxSetup_artefacts/JuceLibraryCode/SoundDetoxSetup_resources.rc"
         PROPERTIES OBJECT_DEPENDS "${SF_PAYLOAD_ZIP};${SF_PAYLOAD_RC}"
     )
 
     option(SF_COPY_SETUP_TO_ROOT "Copy the Windows installer to the repository root" ON)
     if(SF_COPY_SETUP_TO_ROOT)
-        add_custom_command(TARGET SerumFinderSetup POST_BUILD
+        add_custom_command(TARGET SoundDetoxSetup POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:SerumFinderSetup>
-                "${CMAKE_CURRENT_SOURCE_DIR}/../SerumFinderSetup.exe"
-            COMMENT "Copying SerumFinderSetup.exe to project root"
+                $<TARGET_FILE:SoundDetoxSetup>
+                "${CMAKE_CURRENT_SOURCE_DIR}/../SoundDetoxSetup.exe"
+            COMMENT "Copying SoundDetoxSetup.exe to project root"
         )
     endif()
 
@@ -241,17 +241,17 @@ elseif(APPLE)
             "${CMAKE_CURRENT_SOURCE_DIR}/../requirements.txt"
             ${SF_PY_SRC_INPUTS}
         BYPRODUCTS "${SF_PAYLOAD_ZIP}"
-        COMMENT "Packing standalone payload.zip for SerumFinderSetup.app"
+        COMMENT "Packing standalone payload.zip for SoundDetoxSetup.app"
         VERBATIM
     )
 
-    add_dependencies(SerumFinderSetup SerumFinderPayload)
-    add_custom_command(TARGET SerumFinderSetup POST_BUILD
+    add_dependencies(SoundDetoxSetup SerumFinderPayload)
+    add_custom_command(TARGET SoundDetoxSetup POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_BUNDLE_CONTENT_DIR:SerumFinderSetup>/Resources"
+            "$<TARGET_BUNDLE_CONTENT_DIR:SoundDetoxSetup>/Resources"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${SF_PAYLOAD_ZIP}"
-            "$<TARGET_BUNDLE_CONTENT_DIR:SerumFinderSetup>/Resources/payload.zip"
-        COMMENT "Embedding payload.zip into SerumFinderSetup.app/Contents/Resources"
+            "$<TARGET_BUNDLE_CONTENT_DIR:SoundDetoxSetup>/Resources/payload.zip"
+        COMMENT "Embedding payload.zip into SoundDetoxSetup.app/Contents/Resources"
     )
 endif()

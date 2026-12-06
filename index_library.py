@@ -1,4 +1,4 @@
-"""Entry point for indexing sample and Serum 2 preset libraries (used by SerumFinderSetup.exe).
+"""Entry point for indexing sample and Serum 2 preset libraries (used by SoundDetoxSetup.exe).
 
 Runnable from any working directory: `python path/to/index_library.py [--json-progress]`.
 """

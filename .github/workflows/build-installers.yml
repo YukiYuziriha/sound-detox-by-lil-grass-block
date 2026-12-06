@@ -55,8 +55,8 @@ jobs:
       - name: Build SerumFinder VST3
         run: cmake --build plugin/build --config Release --target SerumFinder_VST3 --parallel
 
-      - name: Build SerumFinderSetup.exe
-        run: cmake --build plugin/build --config Release --target SerumFinderSetup --parallel
+      - name: Build SoundDetoxSetup.exe
+        run: cmake --build plugin/build --config Release --target SoundDetoxSetup --parallel
 
       - name: Verify Windows installer & embedded payload
         shell: python
@@ -64,10 +64,10 @@ jobs:
           from pathlib import Path
           import zipfile
 
-          exe = Path("SerumFinderSetup.exe")
-          assert exe.is_file(), "SerumFinderSetup.exe was not generated"
+          exe = Path("SoundDetoxSetup.exe")
+          assert exe.is_file(), "SoundDetoxSetup.exe was not generated"
           size_mb = exe.stat().st_size / (1024 * 1024)
-          assert size_mb > 8.0, f"SerumFinderSetup.exe unexpectedly small ({size_mb:.2f} MB)"
+          assert size_mb > 8.0, f"SoundDetoxSetup.exe unexpectedly small ({size_mb:.2f} MB)"
 
           with zipfile.ZipFile("plugin/build/payload.zip", "r") as zf:
               names = set(zf.namelist())
@@ -78,13 +78,13 @@ jobs:
           assert any(n.startswith("Sound Detox.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
           mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
           assert not mac, f"macOS artifacts leaked into Windows payload.zip: {mac[:10]}"
-          print(f"Verified SerumFinderSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
+          print(f"Verified SoundDetoxSetup.exe ({size_mb:.2f} MB, {len(names)} payload entries)")
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SerumFinder-Windows
-          path: SerumFinderSetup.exe
+          name: SoundDetox-Windows
+          path: SoundDetoxSetup.exe
 
   build-macos:
     runs-on: macos-15
@@ -106,10 +106,10 @@ jobs:
       - name: Upload macOS DMG & bundles artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SerumFinder-macOS
+          name: SoundDetox-macOS
           path: |
-            dist/macos/SerumFinderSetup-macOS.dmg
-            dist/macos/SerumFinderSetup.app
+            dist/macos/SoundDetoxSetup-macOS.dmg
+            dist/macos/SoundDetoxSetup.app
             dist/macos/Sound Detox.vst3
             dist/macos/Sound Detox.component
 
@@ -128,9 +128,9 @@ jobs:
 
       - name: Verify release assets
         run: |
-          test -f release-assets/SerumFinderSetup.exe
-          test -f release-assets/SerumFinderSetup-macOS.dmg
-          ls -lh release-assets/SerumFinderSetup.exe release-assets/SerumFinderSetup-macOS.dmg
+          test -f release-assets/SoundDetoxSetup.exe
+          test -f release-assets/SoundDetoxSetup-macOS.dmg
+          ls -lh release-assets/SoundDetoxSetup.exe release-assets/SoundDetoxSetup-macOS.dmg
 
       - name: Publish rolling latest release
 
@@ -142,8 +142,8 @@ jobs:
           body: |
             Automated Windows & macOS installers built from `${{ github.sha }}`:
 
-            - **Windows (x64):** `SerumFinderSetup.exe`
-            - **macOS (Universal `arm64` + `x86_64`):** `SerumFinderSetup-macOS.dmg` (if Gatekeeper warns on first launch, right-click `SerumFinderSetup.app` -> **Open**, or run `xattr -cr /Applications/SerumFinderSetup.app`)
+            - **Windows (x64):** `SoundDetoxSetup.exe`
+            - **macOS (Universal `arm64` + `x86_64`):** `SoundDetoxSetup-macOS.dmg` (if Gatekeeper warns on first launch, right-click `SoundDetoxSetup.app` -> **Open**, or run `xattr -cr /Applications/SoundDetoxSetup.app`)
           files: |
-            release-assets/SerumFinderSetup.exe
-            release-assets/SerumFinderSetup-macOS.dmg
+            release-assets/SoundDetoxSetup.exe
+            release-assets/SoundDetoxSetup-macOS.dmg

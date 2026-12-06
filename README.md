@@ -12,7 +12,7 @@ Build from PowerShell in the repository root with Visual Studio C++ desktop tool
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 ```
 
-The CPU-limit wrapper is provided by the sibling Heaven checkout; see [development guidelines](AGENTS.md). Close your DAW before installing. Run `./SerumFinderSetup.exe`, then rescan and load **Sound Detox** as a VST3 instrument. Setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
+The CPU-limit wrapper is provided by the sibling Heaven checkout; see [development guidelines](AGENTS.md). Close your DAW before installing. Run `./SoundDetoxSetup.exe`, then rescan and load **Sound Detox** as a VST3 instrument. Setup replaces the old `Serum Finder.vst3` bundle in the selected VST3 folder without moving your existing library settings.
 
 1. In setup or Sound Detox settings, use **Add folder**. Sound Detox checks subfolders and registers samples, Serum presets, or both based on the files it finds. To index presets, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
 2. Start indexing. The status shows scan and indexing progress while you use the plugin. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
@@ -36,7 +36,7 @@ To build a self-contained **local Windows x64** installer, install Rust with the
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-HalfCpu.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows.ps1 -KeepInstallerInBuildDirectory -BundleLocalFxp
 ```
 
-This builds the pinned converter from source and embeds it at `tools/flp-extract-fxp.exe`. Run `plugin/build/SerumFinderSetup_artefacts/Release/SerumFinderSetup.exe`; a standalone install extracts and uses the converter automatically. Do not redistribute that local build: the converter code is MIT, but its embedded Serum 2-derived data has not been cleared for redistribution. Public CI installers do not include it. For development or non-bundled installs, the backend also accepts an absolute executable path in `SOUND_DETOX_FXP_CONVERTER`. Restart the backend before reindexing after changing the converter.
+This builds the pinned converter from source and embeds it at `tools/flp-extract-fxp.exe`. Run `plugin/build/SoundDetoxSetup_artefacts/Release/SoundDetoxSetup.exe`; a standalone install extracts and uses the converter automatically. Do not redistribute that local build: the converter code is MIT, but its embedded Serum 2-derived data has not been cleared for redistribution. Public CI installers do not include it. For development or non-bundled installs, the backend also accepts an absolute executable path in `SOUND_DETOX_FXP_CONVERTER`. Restart the backend before reindexing after changing the converter.
 
 On Windows with Serum 2.1.5, five real FXPs from three packs rendered without opening a plugin editor, and the input hashes were unchanged. A corrupt FXP was skipped and the queue continued. The converter reported a routing assumption on the tested FXPs; no matching Xfer importer references were available to verify exact fidelity. Broader external-asset support and legacy preset handoff into Serum 2 remain unverified.
 

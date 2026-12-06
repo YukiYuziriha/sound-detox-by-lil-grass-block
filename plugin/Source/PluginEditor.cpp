@@ -7,7 +7,7 @@
 namespace
 {
 // Active palette, shared by every row component in this file. Switched by the header toggle
-// and persisted in %APPDATA%/SerumFinder/ui.json (same setting as SerumFinderSetup.exe).
+// and persisted in %APPDATA%/SerumFinder/ui.json (same setting as SoundDetoxSetup.exe).
 // Process-wide palette shared by every open editor. The saved preference is read when the
 // first editor opens (not at DLL load: no file I/O during static initialisation).
 sf::Palette gPal = sf::makeDarkPalette();

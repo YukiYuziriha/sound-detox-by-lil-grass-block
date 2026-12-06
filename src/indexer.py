@@ -1299,7 +1299,7 @@ def main() -> int:
     parser.add_argument(
         "--json-progress",
         action="store_true",
-        help="Print one JSON object per progress update (used by SerumFinderSetup.exe).",
+        help="Print one JSON object per progress update (used by SoundDetoxSetup.exe).",
     )
     args = parser.parse_args()
 

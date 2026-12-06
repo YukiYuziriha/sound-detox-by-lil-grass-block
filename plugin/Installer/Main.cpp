@@ -1,4 +1,4 @@
-// Sound Detox Setup (SerumFinderSetup): three-step installer.
+// Sound Detox Setup (SoundDetoxSetup): three-step installer.
 //   1. Setup    - Serum 2 plugin path, preset folders, VST3 destination
 //   2. Install  - copies the VST3, then indexes the configured libraries (progress, pause/resume)
 //   3. Done     - how to open the plugin in your DAW
@@ -3009,7 +3009,7 @@ public:
 
     bool isIndexing() const { return runner != nullptr; }
 
-    // Design check only (`SerumFinderSetup.exe --preview-page 1|2`): shows a page with sample data.
+    // Design check only (`SoundDetoxSetup.exe --preview-page 1|2`): shows a page with sample data.
     void previewPage(int page)
     {
         IndexRunner::Progress p;
@@ -3091,7 +3091,7 @@ public:
         dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
     }
 
-    // Design check only (`SerumFinderSetup.exe --preview-dialog [--dark]`): shows the close confirmation.
+    // Design check only (`SoundDetoxSetup.exe --preview-dialog [--dark]`): shows the close confirmation.
     void previewDialog(bool dark)
     {
         if (dark != lf.isDark())
