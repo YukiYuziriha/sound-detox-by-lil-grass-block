@@ -253,6 +253,8 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     if (uiState != nullptr)
     {
         root->setProperty("synthFilterId", uiState->synthFilterId);
+        root->setProperty("includeSamples", uiState->includeSamples);
+        root->setProperty("includePresets", uiState->includePresets);
         root->setProperty("excludeArps", uiState->excludeArps);
         root->setProperty("topK", uiState->topK);
         root->setProperty("loadedSamplePath", uiState->loadedSampleFile.getFullPathName());
@@ -273,6 +275,8 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
             mo->setProperty("scorePct", m.scorePct);
             mo->setProperty("cosine", m.cosine);
             mo->setProperty("presetPath", m.presetPath);
+            if (m.isSample)
+                mo->setProperty("source", "sample");
             mo->setProperty("previewWavPath", m.previewWavPath);
             mo->setProperty("alsoInText", m.alsoInText);
             mo->setProperty("duplicateCount", m.duplicateCount);
@@ -316,6 +320,8 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
     if (uiState == nullptr)
         return;
 
+    uiState->includeSamples = !root->hasProperty("includeSamples") || static_cast<bool>(root->getProperty("includeSamples"));
+    uiState->includePresets = !root->hasProperty("includePresets") || static_cast<bool>(root->getProperty("includePresets"));
     if (root->hasProperty("synthFilterId"))
         uiState->synthFilterId = juce::jlimit(1, 3, static_cast<int>(root->getProperty("synthFilterId")));
     if (root->hasProperty("excludeArps"))
@@ -372,6 +378,7 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
                 m.scorePct = static_cast<double>(mo->getProperty("scorePct"));
                 m.cosine = static_cast<double>(mo->getProperty("cosine"));
                 m.presetPath = mo->getProperty("presetPath").toString();
+                m.isSample = mo->getProperty("source").toString() == "sample";
                 m.previewWavPath = mo->getProperty("previewWavPath").toString();
                 m.alsoInText = mo->getProperty("alsoInText").toString();
                 m.duplicateCount = static_cast<int>(mo->getProperty("duplicateCount"));

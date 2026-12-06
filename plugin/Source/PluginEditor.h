@@ -104,6 +104,7 @@ private:
         juce::String synth { "serum1" };
         juce::String path;
         bool enabled { true };
+        bool isSample { false };
     };
 
     class ResultRowComponent;
@@ -142,8 +143,11 @@ private:
     void seekAndPlayLoadedSample(double seekSec);
     void updatePlaybackIcons();
     void runSearchForFile(const juce::File& file);
+    void sourceFiltersChanged();
     void populateLocalDefaults();
-    void addOrUpdateLibrary(const juce::String& name, const juce::String& synth, const juce::String& path, bool enabled);
+    void addOrUpdateLibrary(const juce::String& name, const juce::String& synth, const juce::String& path,
+                            bool enabled, bool isSample = false);
+    juce::var buildConfigPayload() const;
     void addExistingFolderInteractive();
     void createNewFolderInteractive();
     void toggleLibraryEnabled(int row, bool enabled);
@@ -195,6 +199,8 @@ private:
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
     juce::ComboBox synthFilterBox;
+    juce::ToggleButton samplesFilterToggle { "Samples" };
+    juce::ToggleButton presetsFilterToggle { "Presets" };
     juce::ToggleButton excludeArpsToggle { "Hide Arps" };
     juce::Label topKLabel { {}, "Top-K:" };
     juce::Slider topKSlider;
@@ -215,7 +221,7 @@ private:
     juce::TextEditor s2PluginEdit;
     juce::TextButton s2PluginBrowse { "..." };
 
-    juce::Label libsHeaderLbl { {}, "Preset Folders:" };
+    juce::Label libsHeaderLbl { {}, "Library Folders:" };
     juce::TextButton addLibBtn { "+ Add Folder..." };
     juce::TextButton createLibBtn { "+ Create Folder..." };
     juce::TextButton detectPathsBtn { "Auto-Detect" };

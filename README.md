@@ -7,8 +7,8 @@
 
 # Serum Finder
 
-Drop an audio sample, get the **Xfer Serum** presets that sound like it. Works offline with your own
-libraries: **Serum 1** (`.fxp`) and **Serum 2** (`.SerumPreset` and `.fxp`).
+Drop an audio sample to find similar local audio files and **Xfer Serum** presets in one ranked list.
+Works offline with your own libraries: **Serum 1** (`.fxp`) and **Serum 2** (`.SerumPreset` and `.fxp`).
 
 It ships as a 64-bit **VST3 instrument** for FL Studio and other DAWs, plus a Windows setup app. The
 matching runs in a local Python service (FastAPI) that the plugin starts on its own.
@@ -88,9 +88,10 @@ on an Instrument track) alongside Serum or Serum 2.
 
 - **Search:** drop a sample (up to 20 s) or browse for one, then get the top matches (Top-K 1–20,
   7 by default). Filter by synth (Serum 1 / Serum 2) and hide arp presets. Audition previews through
-  the channel, or drag a match (`:: Drag`) straight into Serum.
-- **Libraries & Indexer:** add, create or remove preset folders and run the indexer from inside the
-  DAW.
+  the channel, or drag a preset match (`:: Drag`) straight into Serum. Sample results audition and drag their
+  original audio. **Samples** and **Presets** are independent filters and both start enabled.
+- **Libraries & Indexer:** add a folder containing presets, samples, or both, and run the indexer inside the
+  DAW. WAV, FLAC, AIF/AIFF, and MP3 samples are analyzed directly without rendering through Serum.
 - Dark and light themes (moon / sun button). The plugin opens dark and remembers your choice; setup
   opens light. Click the logo for the About panel.
 

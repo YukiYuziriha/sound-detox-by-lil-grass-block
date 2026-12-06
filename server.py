@@ -166,9 +166,10 @@ def _append_log(msg: str) -> None:
 
 class LibraryInput(BaseModel):
     name: str
-    synth: str
+    synth: str = "serum1"
     path: str
     enabled: bool = True
+    source: str = "preset"
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -182,6 +183,8 @@ class SearchPathRequest(BaseModel):
     top_k: int = 7
     synth: str = "all"
     exclude_arps: bool = True
+    include_samples: bool = True
+    include_presets: bool = True
     start_sec: float | None = None
     end_sec: float | None = None
 
@@ -195,13 +198,14 @@ class RevealRequest(BaseModel):
     path: str
 
 
-def _lib_signature(libs: list[PresetLibraryConfig]) -> list[tuple[str, str, str, bool]]:
+def _lib_signature(libs: list[PresetLibraryConfig]) -> list[tuple[str, str, str, bool, str]]:
     return [
         (
             lib.name,
             lib.synth,
             norm_path_key(str(lib.path)),
             bool(lib.enabled),
+            lib.source,
         )
         for lib in libs
     ]
@@ -288,6 +292,7 @@ def health() -> dict[str, Any]:
         "indexed_count": stats["total"],
         "serum1_count": stats["serum1"],
         "serum2_count": stats["serum2"],
+        "sample_count": stats["samples"],
         "model_loaded": _embedder.is_loaded,
         "indexing": indexing,
     }
@@ -312,8 +317,11 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
         resolved_lib = resolve_path(lib.path, PROJECT_ROOT)
         if resolved_lib is None:
             continue
-        norm_synth = (lib.synth or "serum1").strip().lower()
-        if norm_synth not in ("serum1", "serum2"):
+        source = lib.source.strip().lower()
+        if source not in ("preset", "sample"):
+            raise HTTPException(status_code=400, detail="Invalid library source; expected 'preset' or 'sample'.")
+        norm_synth = "" if source == "sample" else (lib.synth or "serum1").strip().lower()
+        if source == "preset" and norm_synth not in ("serum1", "serum2"):
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid library synth {lib.synth!r}; expected 'serum1' or 'serum2'.",
@@ -324,6 +332,7 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
                 synth=norm_synth,
                 path=resolved_lib,
                 enabled=bool(lib.enabled),
+                source=source,
             )
         )
 
@@ -376,6 +385,8 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
             exclude_arps=req.exclude_arps,
             start_sec=req.start_sec,
             end_sec=req.end_sec,
+            include_samples=req.include_samples,
+            include_presets=req.include_presets,
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
@@ -393,6 +404,8 @@ async def search_presets(
     exclude_arps: bool = Form(True),
     start_sec: float | None = Form(None),
     end_sec: float | None = Form(None),
+    include_samples: bool = Form(True),
+    include_presets: bool = Form(True),
 ) -> dict[str, Any]:
     top_k_val, norm_synth = _validate_search_params(top_k, synth, start_sec, end_sec)
     suffix = Path(file.filename or "query.wav").suffix or ".wav"
@@ -426,6 +439,8 @@ async def search_presets(
             exclude_arps=exclude_arps,
             start_sec=start_sec,
             end_sec=end_sec,
+            include_samples=include_samples,
+            include_presets=include_presets,
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}

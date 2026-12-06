@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "../Source/LibraryFolderScan.h"
 #include "../Source/SFTheme.h"
 #include "../Source/SFLogo.h"
 
@@ -42,14 +43,14 @@ juce::String withThousands(int n)
 const juce::StringArray kPluginBundleNames { "Serum Finder.vst3" };
 const juce::StringArray kLegacyBundleNames { "Serum Finder FX.vst3" };  // removed effect, cleaned up on install
 
-struct PresetFolder
+struct LibraryFolder
 {
     juce::String name;
     juce::String synth { "serum1" };  // "serum1" (.fxp) or "serum2" (.SerumPreset)
     juce::String path;
-    int presetCount { -1 };  // all presets
-    int serum1Count { 0 }, serum2Count { 0 };
+    sf::LibraryFolderCounts counts {};
     bool enabled { true };  // kept from an existing config.json
+    bool isSample { false };
 };
 
 struct DetectedEnv
@@ -64,7 +65,7 @@ struct DetectedEnv
 #endif
     juce::String s1Plugin;
     juce::String s2Plugin;
-    juce::Array<PresetFolder> folders;
+    juce::Array<LibraryFolder> folders;
     juce::String extractError;
 };
 
@@ -308,20 +309,17 @@ juce::File findProjectRoot(juce::String& outExtractError)
     return standalone;
 }
 
-// The indexer picks the synth per file (.fxp -> Serum 1, .SerumPreset -> Serum 2), whatever the folder
-void countPresets(PresetFolder& f)
+void countLibraryFiles(LibraryFolder& f)
 {
-    juce::File dir(f.path);
+    const juce::File dir(f.path);
     if (!dir.isDirectory())
     {
-        f.presetCount = -1;
-        f.serum1Count = f.serum2Count = 0;
+        f.counts = {};
         return;
     }
-    f.serum1Count = (int) dir.findChildFiles(juce::File::findFiles, true, "*.fxp", juce::File::FollowSymlinks::no).size();
-    f.serum2Count = (int) dir.findChildFiles(juce::File::findFiles, true, "*.SerumPreset", juce::File::FollowSymlinks::no).size();
-    f.presetCount = f.serum1Count + f.serum2Count;
-    f.synth = f.serum2Count > f.serum1Count ? "serum2" : "serum1";
+    f.counts = sf::scanLibraryFolder(dir, !f.isSample, f.isSample);
+    if (!f.isSample)
+        f.synth = f.counts.serum2 > f.counts.serum1 ? "serum2" : "serum1";
 }
 
 juce::File findDocsSubdir(const juce::String& relative)
@@ -436,10 +434,11 @@ void mergeExistingConfig(DetectedEnv& env)
         env.folders.clear();
         for (const auto& lib : *libs)
         {
-            PresetFolder f;
+            LibraryFolder f;
             f.name = lib["name"].toString();
             f.synth = lib["synth"].toString() == "serum2" ? "serum2" : "serum1";
             f.path = lib["path"].toString();
+            f.isSample = lib["source"].toString() == "sample";
             f.enabled = lib.hasProperty("enabled") ? (bool) lib["enabled"] : true;
             if (f.path.isNotEmpty())
                 env.folders.add(f);
@@ -466,7 +465,9 @@ int countIndexedPresets(const juce::File& projectRoot)
     if (want >= 0 && (int) v.getProperty("feature_version", 0) != want)
         return 0;
     if (auto* arr = v["presets"].getArray())
-        return arr->size();
+        return (int) std::count_if(arr->begin(), arr->end(), [](const auto& item) {
+            return item["source"].toString() != "sample";
+        });
     return 0;
 }
 
@@ -516,7 +517,7 @@ bool writeBackendDiscovery(const juce::File& projectRoot, juce::String& outError
 }
 
 bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plugin, const juce::String& s2Plugin,
-                        const juce::Array<PresetFolder>& folders, juce::String& outError)
+                        const juce::Array<LibraryFolder>& folders, juce::String& outError)
 {
     auto cfgFile = projectRoot.getChildFile("config.json");
     juce::var existing = cfgFile.existsAsFile() ? juce::JSON::parse(cfgFile) : juce::var();
@@ -531,9 +532,11 @@ bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plu
     {
         auto* l = new juce::DynamicObject();
         l->setProperty("name", f.name.isNotEmpty() ? f.name : juce::File(f.path).getFileName());
-        l->setProperty("synth", f.synth);
+        l->setProperty("synth", f.isSample ? juce::String() : f.synth);
         l->setProperty("path", f.path);
         l->setProperty("enabled", f.enabled);
+        if (f.isSample)
+            l->setProperty("source", "sample");
         libs.add(juce::var(l));
     }
     obj->setProperty("preset_libraries", libs);
@@ -1079,7 +1082,7 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
 }
 
 bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::String& s1Plugin,
-                    const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage,
+                    const juce::String& s2Plugin, const juce::Array<LibraryFolder>& folders, juce::String& outMessage,
                     bool allowDefenderCfa = true, bool* outInUse = nullptr)
 {
     if (outInUse != nullptr)
@@ -1475,7 +1478,7 @@ public:
         addAndMakeVisible(removeBtn);
     }
 
-    void setFolder(const PresetFolder& f)
+    void setFolder(const LibraryFolder& f)
     {
         folder = f;
         repaint();
@@ -1506,7 +1509,7 @@ public:
         g.setFont(uiFont(12.0f));
         g.drawText(exists ? folder.path : "Folder not found: " + folder.path, r, juce::Justification::topLeft, true);
 
-        if (folder.presetCount < 0)
+        if (!exists)
             return;
         // "1,779 Serum 1   638 Serum 2" as two coloured chips, right-aligned
         auto chip = [&](int count, const juce::String& label, juce::Colour c) {
@@ -1522,20 +1525,25 @@ public:
             g.drawText(text, rr, juce::Justification::centred);
             countArea.removeFromRight(6);
         };
-        chip(folder.serum2Count, "Serum 2", p.serum2);
-        chip(folder.serum1Count, "Serum 1", p.serum1);
-        if (folder.presetCount == 0)
+        if (folder.isSample)
+            chip(folder.counts.samples, "Samples", p.accent);
+        else
+        {
+            chip(folder.counts.serum2, "Serum 2", p.serum2);
+            chip(folder.counts.serum1, "Serum 1", p.serum1);
+        }
+        if ((folder.isSample ? folder.counts.samples : folder.counts.presets()) == 0)
         {
             g.setColour(p.warning);
             g.setFont(uiFont(12.0f));
-            g.drawText("no presets found", countArea, juce::Justification::centredRight);
+            g.drawText(folder.isSample ? "no samples found" : "no presets found", countArea, juce::Justification::centredRight);
         }
     }
 
     void resized() override { removeBtn.setBounds(getLocalBounds().reduced(10, 9).removeFromRight(30)); }
 
 private:
-    PresetFolder folder;
+    LibraryFolder folder;
     juce::TextButton removeBtn { u8("\xc3\x97") };
 };
 
@@ -2334,7 +2342,7 @@ public:
     juce::String s1Plugin() const { return s1Row.getPath(); }
     juce::String s2Plugin() const { return s2Row.getPath(); }
     juce::File vst3Dir() const { return juce::File(vst3Row.getPath()); }
-    const juce::Array<PresetFolder>& folders() const { return env.folders; }
+    const juce::Array<LibraryFolder>& folders() const { return env.folders; }
     int totalPresets() const { return total; }
     bool allowDefenderCfa() const
     {
@@ -2388,7 +2396,7 @@ public:
     {
         const auto& p = paletteOf(*this);
         drawSectionTitle(g, p, pluginsTitle, "Serum plugins", "presets are rendered through these");
-        drawSectionTitle(g, p, foldersTitle, "Preset folders", "every preset in them becomes searchable");
+        drawSectionTitle(g, p, foldersTitle, "Library folders", "presets and samples in them become searchable");
 #if JUCE_MAC
         drawSectionTitle(g, p, destTitle, "Install to", "VST3 folder (AU for Logic Pro is installed automatically)");
 #else
@@ -2398,7 +2406,7 @@ public:
         {
             g.setColour(p.muted);
             g.setFont(uiFont(13.0f));
-            g.drawText("No preset folders yet - add the folders that contain your .fxp / .SerumPreset files.",
+            g.drawText("No library folders yet - add a folder containing presets or audio samples.",
                        folderList.getBounds(), juce::Justification::centred);
         }
 
@@ -2484,22 +2492,41 @@ private:
 
     void addFolder()
     {
-        choose(true, "Add a preset folder", {}, [this](juce::File dir) {
-            for (const auto& f : env.folders)
-                if (juce::File(f.path) == dir)
-                    return;
-            env.folders.add({ dir.getFileName(), "serum1", dir.getFullPathName() });
-            recount();
+        choose(true, "Add a preset or sample folder", {}, [this](juce::File dir) {
+            const auto counts = sf::scanLibraryFolder(dir);
+            const auto add = [&](bool isSample) {
+                for (const auto& f : env.folders)
+                    if (f.isSample == isSample && juce::File(f.path) == dir)
+                        return;
+                LibraryFolder folder { dir.getFileName(), "serum1", dir.getFullPathName() };
+                folder.isSample = isSample;
+                if (isSample)
+                    folder.counts.samples = counts.samples;
+                else
+                {
+                    folder.counts.serum1 = counts.serum1;
+                    folder.counts.serum2 = counts.serum2;
+                    folder.synth = counts.serum2 > counts.serum1 ? "serum2" : "serum1";
+                }
+                env.folders.add(folder);
+            };
+            if (counts.presets() > 0 || counts.samples == 0)
+                add(false);
+            if (counts.samples > 0)
+                add(true);
+            recount(false);
         });
     }
 
-    void recount()
+    void recount(bool refresh = true)
     {
-        total = 0;
+        total = sampleTotal = 0;
         for (auto& f : env.folders)
         {
-            countPresets(f);
-            total += juce::jmax(0, f.presetCount);
+            if (refresh)
+                countLibraryFiles(f);
+            total += f.counts.presets();
+            sampleTotal += f.counts.samples;
         }
         folderList.updateContent();
         folderList.repaint();
@@ -2539,12 +2566,15 @@ private:
 
     juce::String summaryText() const
     {
+        const auto sampleText = sampleTotal > 0 ? withThousands(sampleTotal) + " samples" : juce::String();
         if (total == 0)
-            return {};
+            return sampleText;
         const int toRender = juce::jmax(0, total - alreadyIndexed);
         const int workers = juce::jlimit(1, 8, juce::SystemStats::getNumCpus() / 2);
         const int minutes = juce::jmax(1, (int) std::ceil(toRender * 8.0 / workers / 60.0));
         auto s = withThousands(total) + " presets";
+        if (sampleText.isNotEmpty())
+            return s + " + " + sampleText;
         if (alreadyIndexed > 0 && toRender < 20)  // a handful are presets that render silent
             return s + u8(" \xc2\xb7 already indexed");
         if (alreadyIndexed > 0)
@@ -2592,7 +2622,7 @@ private:
     juce::Label errorLabel;
     juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, dawHintArea, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
-    int total = 0, alreadyIndexed = 0;
+    int total = 0, sampleTotal = 0, alreadyIndexed = 0;
     bool installBusy = false;
     PythonBanner pyBanner;
     std::unique_ptr<PythonEnvJob> pyJob;
@@ -2612,7 +2642,7 @@ public:
         pauseBtn.onClick = [this] { if (onPauseResume) onPauseResume(); };
         addAndMakeVisible(pauseBtn);
         styleButton(skipBtn, sf::kGhost);
-        skipBtn.setTooltip("Stop indexing and use the plugin with the presets indexed so far");
+        skipBtn.setTooltip("Stop indexing and use the plugin with the items indexed so far");
         skipBtn.onClick = [this] { if (onContinueAnyway) onContinueAnyway(); };
         addAndMakeVisible(skipBtn);
         styleButton(laterBtn, sf::kLink);
@@ -2672,11 +2702,11 @@ public:
 
         g.setColour(p.text);
         g.setFont(uiFont(22.0f, true));
-        g.drawText(paused ? "Indexing paused" : "Indexing your presets", r.removeFromTop(34), juce::Justification::centredLeft);
+        g.drawText(paused ? "Indexing paused" : "Indexing your libraries", r.removeFromTop(34), juce::Justification::centredLeft);
         g.setColour(p.muted);
         g.setFont(uiFont(14.0f));
-        g.drawFittedText("Every preset is played once through your Serum and fingerprinted, so the plugin can match "
-                         "sounds instantly later. It all runs on this computer.",
+        g.drawFittedText("Presets are rendered through Serum. Audio samples are analysed directly. "
+                         "It all runs on this computer.",
                          r.removeFromTop(44), juce::Justification::topLeft, 2);
         r.removeFromTop(10);
 
@@ -2692,7 +2722,7 @@ public:
         g.drawText("Keep this window open until indexing finishes.", bt.removeFromTop(19), juce::Justification::centredLeft);
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawText("The plugin only finds presets that are already indexed. You can pause and resume at any time.", bt,
+        g.drawText("The plugin only finds items that are already indexed. You can pause and resume at any time.", bt,
                    juce::Justification::centredLeft, true);
         r.removeFromTop(22);
 
@@ -2732,10 +2762,10 @@ public:
         };
         const bool finished = last.done;
         item(2, "Plugin installed", installedTo);
-        item(finished ? 2 : 1, "Index presets",
+        item(finished ? 2 : 1, "Index libraries",
              last.total > 0 ? withThousands(last.indexed) + " of " + withThousands(last.total) + " indexed" +
                                   (last.failed > 0 ? u8(" \xc2\xb7 ") + juce::String(last.failed) + " could not be rendered" : juce::String())
-                            : "Scanning preset folders...");
+                            : "Scanning library folders...");
 #if JUCE_MAC
         item(finished ? 2 : 0, "Ready to use in any VST3 / AU DAW", "");
 #else
@@ -2775,7 +2805,7 @@ public:
             g.fillRoundedRectangle(strip.removeFromLeft(4).toFloat(), 2.0f);
             g.setColour(p.text);
             g.setFont(uiFont(13.0f, true));
-            g.drawText(pausing ? u8("Pausing\xe2\x80\xa6 stopping the presets in progress.")
+            g.drawText(pausing ? u8("Pausing\xe2\x80\xa6 stopping the items in progress.")
                                : u8("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue."),
                        strip.reduced(12, 0), juce::Justification::centredLeft, true);
             r.removeFromTop(10);
@@ -2783,8 +2813,8 @@ public:
 
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawFittedText("This can take a while: every preset has to be played and analysed once, so the time depends on "
-                         "how many presets you have. It's what lets the plugin find matches instantly later.",
+        g.drawFittedText("This can take a while, especially for presets that need to be rendered in Serum. "
+                         "Indexing lets the plugin find matches quickly later.",
                          r.removeFromTop(40), juce::Justification::topLeft, 2);
     }
 
@@ -2829,11 +2859,11 @@ public:
     void setSummary(int indexed, int skipped, int total = 0)
     {
         if (total > 0)
-            summary = withThousands(indexed) + " of " + withThousands(total) + " presets indexed" +
+            summary = withThousands(indexed) + " of " + withThousands(total) + " items indexed" +
                       u8(" \xc2\xb7 ") + "the plugin searches only these for now";
         else
-            summary = withThousands(indexed) + " presets indexed" +
-                      (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped (silent or failed to render)" : juce::String());
+            summary = withThousands(indexed) + " items indexed" +
+                      (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped (silent or could not be indexed)" : juce::String());
         repaint();
     }
 
@@ -3182,7 +3212,7 @@ public:
         ConfirmOverlay::Spec s;
         s.title = "Indexing isn't finished";
         s.message = "Only " + withThousands(indexedSoFar()) + " of " + withThousands(totalPresets()) +
-                    " presets are indexed so far. The plugin won't find the others until indexing completes.\n\n"
+                    " items are indexed so far. The plugin won't find the others until indexing completes.\n\n"
                     "You can resume later by running this setup again.";
         s.primary = "Keep indexing";
         s.secondary = "Close anyway";
@@ -3281,10 +3311,10 @@ private:
         const int indexed = lastProgress.indexed, total = lastProgress.total;
         ConfirmOverlay::Spec s;
         s.title = "Continue without the rest?";
-        s.message = (total > 0 ? "Only " + withThousands(indexed) + " of " + withThousands(total) + " presets are indexed. "
+        s.message = (total > 0 ? "Only " + withThousands(indexed) + " of " + withThousands(total) + " items are indexed. "
                                : juce::String("Indexing hasn't finished. "))
-                    + "The plugin will search only among the presets indexed so far.\n\n"
-                      "To add the rest (or new preset folders) later, just run this setup again - "
+                    + "The plugin will search only among the items indexed so far.\n\n"
+                      "To add the rest (or new library folders) later, just run this setup again - "
                       "it picks up where it left off.";
         s.primary = "Keep indexing";
         s.secondary = "Continue anyway";

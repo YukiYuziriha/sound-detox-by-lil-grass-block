@@ -19,12 +19,13 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
 @dataclass
 class PresetLibraryConfig:
-    """Single Serum preset library folder configuration."""
+    """A configured Serum preset or audio sample library root."""
 
     name: str
-    synth: str  # "serum1" or "serum2"
+    synth: str  # "serum1" or "serum2" for presets; unused for samples
     path: Path
     enabled: bool = True
+    source: str = "preset"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -32,6 +33,7 @@ class PresetLibraryConfig:
             "synth": self.synth,
             "path": str(self.path),
             "enabled": self.enabled,
+            **({"source": self.source} if self.source != "preset" else {}),
         }
 
 
@@ -340,14 +342,19 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
             for item in raw_libs:
                 if not isinstance(item, dict):
                     continue
+                source = str(item.get("source", "preset")).strip().lower()
+                if source not in ("preset", "sample"):
+                    print(f"[config] Warning: ignoring library with unknown source {source!r}.", file=sys.stderr)
+                    continue
                 p = _resolve_path(item.get("path"), PROJECT_ROOT)
                 if p is not None:
                     libs.append(
                         PresetLibraryConfig(
                             name=str(item.get("name") or p.name),
-                            synth=str(item.get("synth") or "serum1"),
+                            synth="" if source == "sample" else str(item.get("synth") or "serum1"),
                             path=p,
                             enabled=bool(item.get("enabled", True)),
+                            source=source,
                         )
                     )
         if not libs and raw.get("presets_dir"):
@@ -426,7 +433,7 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
     env_presets = os.getenv("SERUM_PRESETS_DIR")
     if env_presets:
         p = _resolve_path(env_presets, PROJECT_ROOT)
-        if p is not None and not any(lib.path == p for lib in cfg.preset_libraries):
+        if p is not None and not any(lib.path == p and lib.source == "preset" for lib in cfg.preset_libraries):
             cfg.preset_libraries.append(PresetLibraryConfig(name="Env Presets", synth="serum1", path=p, enabled=True))
 
     if os.getenv("SERUM_CACHE_DIR"):

@@ -15,6 +15,8 @@ public:
 
         int activeTab { 0 };
         int synthFilterId { 1 };
+        bool includeSamples { true };
+        bool includePresets { true };
         bool excludeArps { true };
         int topK { 7 };
         int editorWidth { 820 };

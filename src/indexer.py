@@ -11,6 +11,7 @@ import os
 import queue
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,14 +22,20 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import numpy as np
+import soundfile as sf
 
 from config import PROJECT_ROOT, AppConfig, atomic_replace, load_config, norm_path_key
 from src.duplicates import compute_preset_hashes, group_duplicates
-from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio
-from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
+from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio, preprocess_clap_waveform
+from src.features import (
+    ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM, fingerprint, spectrogram, to_mono_feature_sr,
+)
 from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
+_SAMPLE_EXTENSIONS = {".wav", ".flac", ".aif", ".aiff", ".mp3"}
+_SAMPLE_BATCH_SIZE = 16
+_SAMPLE_ANALYSIS_SEC = 10.0  # Match CLAP's input window without decoding unbounded files.
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
 
 
@@ -45,6 +52,27 @@ def _preview_path_for(cache_dir: Path, preset_path: Path) -> Path:
 def _effective_synth(preset_path: Path) -> str:
     """Route .fxp presets to Serum 1 host and .SerumPreset to Serum 2 host."""
     return "serum2" if preset_path.suffix.lower() == ".serumpreset" else "serum1"
+
+
+def _can_walk_windows_dir(path: Path) -> bool:
+    # Path.is_junction() was added in Python 3.12; Windows lstat exposes the tag on 3.10/3.11 too.
+    try:
+        tag = getattr(path.lstat(), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag != stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _sample_paths(root: Path) -> Iterator[Path]:
+    """Walk real directories without following Windows junctions into other libraries or loops."""
+    for folder, dirs, files in os.walk(root):
+        parent = Path(folder)
+        if sys.platform == "win32":
+            dirs[:] = [name for name in dirs if _can_walk_windows_dir(parent / name)]
+        dirs.sort()
+        for name in sorted(files):
+            if Path(name).suffix.lower() in _SAMPLE_EXTENSIONS:
+                yield parent / name
 
 
 class PresetIndexer:
@@ -116,6 +144,7 @@ class PresetIndexer:
                     preset_path TEXT UNIQUE NOT NULL,
                     preset_name TEXT NOT NULL,
                     synth TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'preset',
                     library_name TEXT NOT NULL,
                     extension TEXT NOT NULL,
                     preview_wav TEXT NOT NULL,
@@ -132,6 +161,8 @@ class PresetIndexer:
                 """
             )
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(presets)").fetchall()}
+            if "source" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN source TEXT NOT NULL DEFAULT 'preset'")
             if "anchor_wavs" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN anchor_wavs TEXT DEFAULT '[]'")
             if "anchor_notes" not in cols:
@@ -213,15 +244,19 @@ class PresetIndexer:
         counts = {"total": 0, "pending": 0, "rendered": 0, "indexed": 0, "failed": 0}
         if not self.db_path.is_file():
             return counts
-        prefixes = self._active_library_prefixes() if active_only else []
-        if active_only and not prefixes:
+        prefixes = (
+            {source: self._active_library_prefixes(source) for source in ("preset", "sample")} if active_only else {}
+        )
+        if active_only and not any(prefixes.values()):
             return counts
         try:
             with self._connect_readonly() as conn:
                 if active_only:
-                    rows = conn.execute("SELECT preset_path, status FROM presets").fetchall()
+                    cols = {r["name"] for r in conn.execute("PRAGMA table_info(presets)")}
+                    source_sql = "source" if "source" in cols else "'preset' AS source"
+                    rows = conn.execute(f"SELECT preset_path, status, {source_sql} FROM presets")
                     for row in rows:
-                        if not self._in_library_prefixes(str(row["preset_path"]), prefixes):
+                        if not self._in_library_prefixes(str(row["preset_path"]), prefixes.get(row["source"], [])):
                             continue
                         st = str(row["status"])
                         counts["total"] += 1
@@ -242,22 +277,22 @@ class PresetIndexer:
         return counts
 
     def scan_libraries(self) -> int:
-        """Scan configured libraries: add new presets, detect edits/renames, and prune deleted files."""
+        """Discover library entries, detect edits/renames, and prune deleted files."""
         now = time.time()
         inserted = 0
         modified = 0
         removed = 0
         renamed = 0
 
-        entries = self._active_library_entries()
-        accessible_entries = [e for e in entries if e[3]]  # root_is_dir == True
-        accessible_prefixes = [e[0] for e in accessible_entries]
+        entries = {source: self._active_library_entries(source) for source in ("preset", "sample")}
+        accessible_prefixes = {source: [e[0] for e in libs if e[3]] for source, libs in entries.items()}
+        scan_roots = [(source, entry) for source, libs in entries.items() for entry in libs if entry[3]]
 
         with self._connect() as conn:
             existing_rows = conn.execute(
                 """
                 SELECT id, preset_path, library_name, status, file_hash,
-                       file_mtime, file_size, preview_wav, anchor_wavs
+                       file_mtime, file_size, preview_wav, anchor_wavs, source
                 FROM presets
                 """
             ).fetchall()
@@ -267,39 +302,49 @@ class PresetIndexer:
             seen_keys: set[str] = set()
             stale_files: list[Path] = []
 
-            for _prefix, lib_root, _lib_name, _is_dir in accessible_entries:
-                for path in sorted(lib_root.rglob("*")):
-                    if not path.is_file():
-                        continue
-                    ext_lower = path.suffix.lower()
-                    if ext_lower not in SUPPORTED_EXTENSIONS:
+            preset_previews = {
+                norm_path_key(str(r["preview_wav"])) for r in existing_rows if r["source"] == "preset"
+            }
+            for source, (_prefix, lib_root, lib_name, _is_dir) in scan_roots:
+                is_sample = source == "sample"
+                extensions = _SAMPLE_EXTENSIONS if is_sample else SUPPORTED_EXTENSIONS
+                paths = _sample_paths(lib_root) if is_sample else sorted(lib_root.rglob("*"))
+                for path in paths:
+                    if path.suffix.lower() not in extensions:
                         continue
                     try:
                         resolved_path = path.resolve()
                         st = resolved_path.stat()
-                    except OSError:
+                    except (OSError, RuntimeError):
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
                         continue
                     resolved = str(resolved_path)
                     norm_key = norm_path_key(resolved)
                     if norm_key in seen_keys:
                         continue
+                    matched = self._match_library_entry(resolved, entries[source])
+                    if is_sample and (
+                        matched is None or norm_key in preset_previews or resolved_path.suffix.lower() not in extensions
+                    ):
+                        continue
                     seen_keys.add(norm_key)
-
-                    matched = self._match_library_entry(resolved, entries)
-                    eff_lib_name = matched[2] if matched is not None else _lib_name
+                    eff_lib_name = matched[2] if matched is not None else lib_name
                     file_mtime = float(st.st_mtime)
                     file_size = int(st.st_size)
 
                     prev = existing_by_key.get(norm_key)
                     if prev is None:
-                        preview_wav = str(_preview_path_for(self.config.cache_dir, resolved_path))
-                        synth = _effective_synth(resolved_path)
+                        preview_wav = resolved if is_sample else str(_preview_path_for(self.config.cache_dir, resolved_path))
+                        synth = "" if is_sample else _effective_synth(resolved_path)
+                        if not is_sample:
+                            preset_previews.add(norm_path_key(preview_wav))
                         cur = conn.execute(
                             """
                             INSERT OR IGNORE INTO presets
-                            (preset_path, preset_name, synth, library_name, extension, preview_wav,
+                            (preset_path, preset_name, synth, library_name, extension, preview_wav, source,
                              anchor_wavs, anchor_notes, embedding_count, status, error, file_mtime, file_size, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
                             """,
                             (
                                 resolved,
@@ -308,6 +353,7 @@ class PresetIndexer:
                                 eff_lib_name,
                                 resolved_path.suffix,
                                 preview_wav,
+                                source,
                                 file_mtime,
                                 file_size,
                                 now,
@@ -332,7 +378,10 @@ class PresetIndexer:
 
                     file_changed = False
                     stat_update_needed = False
-                    if old_size >= 0:
+                    if is_sample:
+                        # Avoid hashing entire audio files just to invalidate changed analysis.
+                        file_changed = old_size != file_size or old_mtime != file_mtime
+                    elif old_size >= 0:
                         if old_size != file_size or abs(old_mtime - file_mtime) > 1e-3:
                             stat_update_needed = True
                             try:
@@ -354,9 +403,10 @@ class PresetIndexer:
                                 file_changed = True
 
                     if file_changed:
-                        for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
-                            if str(ap).endswith(".npz"):
-                                stale_files.append(Path(str(ap)))
+                        if not is_sample:
+                            for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
+                                if str(ap).endswith(".npz"):
+                                    stale_files.append(Path(str(ap)))
                         conn.execute(
                             """
                             UPDATE presets
@@ -382,12 +432,24 @@ class PresetIndexer:
                 if norm_key in seen_keys:
                     continue
                 preset_path_str = str(prev["preset_path"])
-                if not self._in_library_prefixes(preset_path_str, accessible_prefixes):
+                if not self._in_library_prefixes(preset_path_str, accessible_prefixes.get(prev["source"], [])):
                     continue
-                if os.path.isfile(preset_path_str):
+                if prev["source"] == "sample":
+                    # Permission and I/O errors are not evidence of deletion.
+                    try:
+                        Path(preset_path_str).stat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        pass
+                    except OSError:
+                        continue
+                    else:
+                        continue
+                elif os.path.isfile(preset_path_str):
                     continue
                 conn.execute("DELETE FROM presets WHERE id = ?", (int(prev["id"]),))
                 removed += 1
+                if prev["source"] == "sample":
+                    continue  # Both paths refer to original audio, never to disposable cache files.
                 for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
                     if str(ap).endswith(".npz"):
                         stale_files.append(Path(str(ap)))
@@ -463,11 +525,11 @@ class PresetIndexer:
             return self.config.serum2_plugin_path
         return self.config.serum1_plugin_path
 
-    def _active_library_entries(self) -> list[tuple[str, Path, str, bool]]:
+    def _active_library_entries(self, source: str = "preset") -> list[tuple[str, Path, str, bool]]:
         """Enabled library metadata sorted by prefix length descending (most specific root first)."""
         entries: list[tuple[str, Path, str, bool]] = []
         for lib in self.config.preset_libraries:
-            if not lib.enabled:
+            if not lib.enabled or lib.source != source:
                 continue
             try:
                 resolved_path = lib.path.resolve()
@@ -480,9 +542,9 @@ class PresetIndexer:
         entries.sort(key=lambda e: len(e[0]), reverse=True)
         return entries
 
-    def _active_library_prefixes(self) -> list[str]:
-        """Normalized directory prefixes for all enabled preset libraries in config."""
-        return [e[0] for e in self._active_library_entries()]
+    def _active_library_prefixes(self, source: str = "preset") -> list[str]:
+        """Normalized directory prefixes for enabled libraries of the given source."""
+        return [e[0] for e in self._active_library_entries(source)]
 
     @staticmethod
     def _match_library_entry(
@@ -748,7 +810,7 @@ class PresetIndexer:
                 """
                 SELECT id, preset_name, preview_wav, anchor_wavs, COALESCE(anchor_notes, '[]') AS anchor_notes
                 FROM presets
-                WHERE status = 'rendered'
+                WHERE status = 'rendered' AND source = 'preset'
                 ORDER BY id ASC
                 """
             ).fetchall()
@@ -925,6 +987,69 @@ class PresetIndexer:
                 )
         return embedded_total
 
+    def _embed_samples(
+        self,
+        rows: list[sqlite3.Row],
+        stop_event: threading.Event | None,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> Iterator[int]:
+        """Analyze original audio and yield the number committed after each bounded batch."""
+        if not rows or (stop_event is not None and stop_event.is_set()):
+            return
+
+        if progress_cb:
+            progress_cb({"current_preset": "Loading CLAP + timbre models...", "log": f"Analyzing {len(rows)} samples..."})
+        assert self.embedder is not None and self.timbre is not None
+        self.embedder.load()
+        self.timbre.load()
+        for start in range(0, len(rows), _SAMPLE_BATCH_SIZE):
+            ready: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+            for row in rows[start : start + _SAMPLE_BATCH_SIZE]:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                path = Path(str(row["preset_path"]))
+                row_id = int(row["id"])
+                if progress_cb:
+                    progress_cb({"current_preset": str(row["preset_name"])})
+                try:
+                    with sf.SoundFile(str(path), mode="r") as audio:
+                        sr = audio.samplerate
+                        mono = audio.read(int(_SAMPLE_ANALYSIS_SEC * sr), dtype="float32", always_2d=True).mean(axis=1)
+                    if mono.size == 0 or not np.isfinite(mono).all() or float(np.max(np.abs(mono))) < 1e-5:
+                        raise InvalidAudioError("Sample is empty, silent or contains non-finite audio.")
+                except (InvalidAudioError, sf.SoundFileError, OSError) as exc:
+                    self._update_row(row_id, "failed", error=str(exc))
+                    if progress_cb:
+                        progress_cb({"log": f"{path.name}: {exc}"})
+                    continue
+
+                feature_audio = to_mono_feature_sr(mono, sr)
+                fp = fingerprint(spectrogram(feature_audio)).astype(np.float16)
+                clap_audio = preprocess_clap_waveform(mono, sr=sr, apply_dereverb=False)
+                ready.append((row_id, fp, feature_audio, clap_audio))
+
+            if ready:
+                # A model failure leaves these rows pending and never touches the originals.
+                clap_vecs = self.embedder.embed_waveforms([wf for _, _, _, wf in ready])
+                timbre_vecs = self.timbre.embed_waveforms([clip for _, _, clip, _ in ready])
+                now = time.time()
+                with self._connect() as conn:
+                    conn.executemany(
+                        """
+                        UPDATE presets SET status = 'indexed', embedding = ?, fingerprints = ?, timbre_embs = ?,
+                            embedding_count = 1, error = '', updated_at = ? WHERE id = ?
+                        """,
+                        [
+                            (clap.astype(np.float32).tobytes(), fp.tobytes(), timbre.astype(np.float16).tobytes(), now, row_id)
+                            for (row_id, fp, _, _), clap, timbre in zip(ready, clap_vecs, timbre_vecs, strict=True)
+                        ],
+                    )
+            if progress_cb:
+                progress_cb(self.get_counts())
+            yield len(ready)
+            if stop_event is not None and stop_event.is_set():
+                break
+
     def export_index(self) -> int:
         """Atomically export timbre.npy + fingerprints.npy + clap.npy + metadata.json."""
         with self._connect() as conn:
@@ -935,7 +1060,7 @@ class PresetIndexer:
                 )
             rows = conn.execute(
                 """
-                SELECT id, preset_path, preset_name, synth, library_name, extension, preview_wav,
+                SELECT id, preset_path, preset_name, synth, library_name, extension, preview_wav, source,
                        embedding, fingerprints, timbre_embs, file_hash, content_hash,
                        COALESCE(anchor_notes, '[]') AS anchor_notes
                 FROM presets
@@ -944,7 +1069,7 @@ class PresetIndexer:
                 """
             ).fetchall()
 
-        active_entries = self._active_library_entries()
+        active_entries = {source: self._active_library_entries(source) for source in ("preset", "sample")}
         note_to_slot = {int(n): i for i, n in enumerate(ANCHOR_NOTES)}
         presets_meta: list[dict[str, Any]] = []
         anchor_to_preset: list[int] = []
@@ -957,11 +1082,13 @@ class PresetIndexer:
 
         for r in rows:
             preset_path_str = str(r["preset_path"])
-            matched_lib = self._match_library_entry(preset_path_str, active_entries)
+            source = str(r["source"])
+            is_sample = source == "sample"
+            matched_lib = self._match_library_entry(preset_path_str, active_entries.get(source, []))
             if matched_lib is None:
                 continue
             _lib_prefix, lib_root, lib_name, lib_is_dir = matched_lib
-            if lib_is_dir and not os.path.isfile(preset_path_str):
+            if (is_sample or lib_is_dir) and not os.path.isfile(preset_path_str):
                 # Preset file was deleted inside an accessible library folder
                 continue
             fps = np.frombuffer(r["fingerprints"], dtype=np.float16)
@@ -981,7 +1108,7 @@ class PresetIndexer:
             synth_str = str(r["synth"])
             file_hash = str(r["file_hash"] or "")
             content_hash = str(r["content_hash"] or "")
-            if not file_hash or not content_hash:
+            if not is_sample and (not file_hash or not content_hash):
                 file_hash, content_hash = compute_preset_hashes(Path(preset_path_str), synth_str)
                 if file_hash or content_hash:
                     hash_updates.append((file_hash, content_hash, int(r["id"])))
@@ -1010,6 +1137,7 @@ class PresetIndexer:
             presets_meta.append(
                 {
                     "preset_path": preset_path_str,
+                    "source": source,
                     "rel_path": rel_path,
                     "preset_name": str(r["preset_name"]),
                     "synth": synth_str,
@@ -1018,7 +1146,7 @@ class PresetIndexer:
                     "preview_wav": str(r["preview_wav"]),
                 }
             )
-            hashes.append((file_hash, content_hash))
+            hashes.append(("", "") if is_sample else (file_hash, content_hash))
             fp_chunks.append(fps)
             timbre_chunks.append(t_embs)
             clap_vecs.append(clap)
@@ -1100,24 +1228,47 @@ class PresetIndexer:
         dirty = bool(migrated or scan_stats["modified"] or scan_stats["removed"] or scan_stats["renamed"])
         last_export_t = time.monotonic()
 
+        def publish_if_due() -> None:
+            nonlocal dirty, last_export_t
+            if not dirty or (stop_event is not None and stop_event.is_set()):
+                return
+            if (
+                not (self.config.index_dir / "metadata.json").is_file()
+                or time.monotonic() - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC
+            ):
+                self.export_index()
+                dirty = False
+                last_export_t = time.monotonic()
+
         # Embed any leftover rendered rows from an interrupted run first so rows with
         # missing/corrupt .npz artefacts are reset to 'pending' and rendered in this same run.
         if stop_event is None or not stop_event.is_set():
             if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
                 dirty = True
 
-        enabled_prefixes = self._active_library_prefixes()
+        enabled_prefixes = {
+            "preset": self._active_library_prefixes(),
+            "sample": [entry[0] for entry in self._active_library_entries("sample") if entry[3]],
+        }
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, preset_path, synth, preview_wav FROM presets WHERE status = 'pending' ORDER BY synth ASC, id ASC"
+                "SELECT id, preset_path, preset_name, synth, preview_wav, source FROM presets "
+                "WHERE status = 'pending' ORDER BY source DESC, synth ASC, id ASC"
             ).fetchall()
 
-        active_rows = [r for r in rows if self._in_library_prefixes(str(r["preset_path"]), enabled_prefixes)]
+        active_rows = [
+            r for r in rows if self._in_library_prefixes(str(r["preset_path"]), enabled_prefixes.get(r["source"], []))
+        ]
         if limit is not None and limit > 0:
             active_rows = active_rows[: int(limit)]
 
+        sample_rows = [r for r in active_rows if r["source"] == "sample"]
+        sample_batches = self._embed_samples(sample_rows, stop_event, progress_cb)
+
         by_synth: dict[str, list[dict[str, Any]]] = {"serum1": [], "serum2": []}
         for r in active_rows:
+            if r["source"] != "preset":
+                continue
             by_synth.setdefault(str(r["synth"]), []).append(
                 {
                     "id": int(r["id"]),
@@ -1136,8 +1287,8 @@ class PresetIndexer:
         if progress_cb and chunks:
             progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers..."})
 
-        # Render in rounds and periodically publish the index so search works while indexing
-        # without rewriting hundreds of megabytes on every short batch.
+        # Keep preset render rounds intact. Process one sample batch between rounds so neither
+        # source has to wait for the other to finish, without running both models concurrently.
         for round_start in range(0, len(chunks), workers):
             if stop_event is not None and stop_event.is_set():
                 break
@@ -1151,12 +1302,16 @@ class PresetIndexer:
             if stop_event is None or not stop_event.is_set():
                 if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
                     dirty = True
-                now_mono = time.monotonic()
-                index_missing = not (self.config.index_dir / "metadata.json").is_file()
-                if dirty and (index_missing or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
-                    self.export_index()
-                    dirty = False
-                    last_export_t = time.monotonic()
+                publish_if_due()
+                if next(sample_batches, 0):
+                    dirty = True
+                publish_if_due()
+
+        # Sample-only runs and the sample tail of mixed runs use the same export cadence.
+        for indexed in sample_batches:
+            if indexed:
+                dirty = True
+            publish_if_due()
 
         stopped = stop_event is not None and stop_event.is_set()
         if not stopped:
@@ -1172,16 +1327,16 @@ class PresetIndexer:
             exported = self.export_index()
             counts = self.get_counts()
             if progress_cb:
-                progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} presets ready)."})
+                progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} entries ready)."})
         elif progress_cb:
             progress_cb({**counts, "current_preset": "", "log": "Indexing stopped."})
         return counts
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Batch index Serum 1 & Serum 2 presets.")
-    parser.add_argument("--limit", type=int, default=None, help="Max pending presets to render in this run.")
-    parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed presets.")
+    parser = argparse.ArgumentParser(description="Batch index Serum 1 & Serum 2 presets and audio samples.")
+    parser.add_argument("--limit", type=int, default=None, help="Max pending entries to process in this run.")
+    parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed entries.")
     parser.add_argument(
         "--export-only",
         action="store_true",
@@ -1200,7 +1355,7 @@ def main() -> int:
         exported = indexer.export_index()
         meta = json.loads((cfg.index_dir / "metadata.json").read_text(encoding="utf-8"))
         dup_groups = len(meta.get("duplicate_groups", []))
-        print(f"Exported {exported} presets ({dup_groups} duplicate groups).")
+        print(f"Exported {exported} entries ({dup_groups} duplicate groups).")
         return 0
     lock = threading.Lock()
 

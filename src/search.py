@@ -347,13 +347,14 @@ class PresetSearchEngine:
         return snap
 
     def stats(self) -> dict[str, int]:
-        """Return counts of indexed presets by synth."""
+        """Return counts of indexed entries by source and synth."""
         self.reload_if_needed()
         snap = self._snapshot
         presets = snap.presets if snap is not None else []
         s1 = sum(1 for m in presets if m.get("synth") == "serum1")
         s2 = sum(1 for m in presets if m.get("synth") == "serum2")
-        return {"total": len(presets), "serum1": s1, "serum2": s2}
+        samples = sum(1 for m in presets if m.get("source") == "sample")
+        return {"total": len(presets), "serum1": s1, "serum2": s2, "samples": samples}
 
     def _index_consistent(self) -> bool:
         """True when timbre / fingerprints / clap / metadata loaded from disk belong to the same export."""
@@ -415,15 +416,22 @@ class PresetSearchEngine:
         alpha = float(np.clip((med_slot - self.CLAP_RAMP_SLOT_LO) / span, 0.0, 1.0))
         return float(self.CLAP_WEIGHT_LOW + alpha * (self.CLAP_WEIGHT - self.CLAP_WEIGHT_LOW))
 
+    def _clap_weight_for_snapshot(
+        self, fp_scores: np.ndarray, best_slot: np.ndarray, snap: _IndexSnapshot | None,
+    ) -> float:
+        if snap is None:
+            return self._effective_clap_weight(fp_scores, best_slot, 0)
+        slot_known = snap.slot_known
+        if len(snap.presets) == fp_scores.size == best_slot.size:
+            # Samples have no MIDI anchor grid and must not change preset-derived pitch weighting.
+            preset_mask = np.asarray([item.get("source") != "sample" for item in snap.presets], dtype=bool)
+            if not preset_mask.all():
+                fp_scores, best_slot, slot_known = fp_scores[preset_mask], best_slot[preset_mask], slot_known[preset_mask]
+        return self._effective_clap_weight(fp_scores, best_slot, snap.max_anchors, slot_known=slot_known)
+
     def effective_clap_weight(self, fp_scores: np.ndarray, best_slot: np.ndarray) -> float:
         """Attenuate CLAP weight when the query lands in the low bass register far from C4."""
-        snap = self._snapshot
-        return self._effective_clap_weight(
-            fp_scores,
-            best_slot,
-            self._max_anchors,
-            slot_known=snap.slot_known if snap is not None else None,
-        )
+        return self._clap_weight_for_snapshot(fp_scores, best_slot, self._snapshot)
 
     def _resolve_query_window(
         self,
@@ -511,7 +519,7 @@ class PresetSearchEngine:
                 duration_sec=duration_sec,
             )
         clap_scores = snap.clap @ clap_q
-        cw = self._effective_clap_weight(fp_scores, best_slot, snap.max_anchors, slot_known=snap.slot_known)
+        cw = self._clap_weight_for_snapshot(fp_scores, best_slot, snap)
         denom = self.TIMBRE_WEIGHT + self.FP_WEIGHT + cw
         return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom
 
@@ -580,8 +588,11 @@ class PresetSearchEngine:
         exclude_arps: bool = True,
         start_sec: float | None = None,
         end_sec: float | None = None,
+        *,
+        include_samples: bool = True,
+        include_presets: bool = True,
     ) -> list[dict[str, Any]]:
-        """Find Top-K Serum presets that best match a reference audio file."""
+        """Find Top-K matches across enabled sources for a reference audio file."""
         k_req = int(top_k if top_k is not None else self.config.default_top_k)
         if k_req < 1 or k_req > MAX_TOP_K:
             raise ValueError(f"top_k must be between 1 and {MAX_TOP_K} (got {k_req}).")
@@ -597,16 +608,18 @@ class PresetSearchEngine:
         if snap is None or len(snap.presets) == 0:
             return []
 
-        library_roots = [lib.path for lib in self.config.preset_libraries]
-        valid = np.asarray(
-            [
-                i
-                for i, item in enumerate(snap.presets)
-                if not (norm_filter in ("serum1", "serum2") and item.get("synth") != norm_filter)
+        library_roots = [lib.path for lib in self.config.preset_libraries if lib.source == "preset"]
+
+        def eligible(item: dict[str, Any]) -> bool:
+            if item.get("source") == "sample":
+                return include_samples
+            return (
+                include_presets
+                and (norm_filter == "all" or item.get("synth") == norm_filter)
                 and not (exclude_arps and is_arp_preset(item, library_roots=library_roots))
-            ],
-            dtype=np.int64,
-        )
+            )
+
+        valid = np.asarray([i for i, item in enumerate(snap.presets) if eligible(item)], dtype=np.int64)
         if valid.size == 0:
             return []
 
@@ -641,6 +654,7 @@ class PresetSearchEngine:
             results.append(
                 {
                     "rank": rank,
+                    "source": item.get("source", "preset"),
                     "preset_name": item.get("preset_name", Path(item["preset_path"]).stem),
                     "synth": item.get("synth", "serum1"),
                     "library_name": item.get("library_name", ""),

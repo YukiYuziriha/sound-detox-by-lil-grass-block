@@ -18,6 +18,8 @@ std::unique_ptr<juce::ChildProcess>& serverProcess()
     return p;
 }
 
+constexpr auto outdatedBackendMessage = "Backend does not support samples. Restart the updated backend and reopen your DAW.";
+
 juce::String detailFrom(const juce::var& resp, const juce::String& fallback)
 {
     if (auto* obj = resp.getDynamicObject())
@@ -109,6 +111,18 @@ bool BackendClient::checkHealth(juce::var& outJson) const
     return httpGetJson("/health", outJson, 1500);
 }
 
+bool BackendClient::checkSampleCapability(bool& supported, juce::String& outError) const
+{
+    juce::var health;
+    if (!checkHealth(health) || health.getDynamicObject() == nullptr)
+    {
+        outError = "Cannot check backend version. Restart the backend and try again.";
+        return false;
+    }
+    supported = health.hasProperty("sample_count");
+    return true;
+}
+
 bool BackendClient::ensureBackendStarted()
 {
     juce::var health;
@@ -179,6 +193,16 @@ bool BackendClient::detectPaths(juce::var& outJson) const
 
 bool BackendClient::saveConfig(const juce::var& configJson, juce::String& outError) const
 {
+    // Legacy /config reads hide sample sources too, so even a preset-only payload may overwrite them.
+    bool supportsSamples = false;
+    if (!checkSampleCapability(supportsSamples, outError))
+        return false;
+    if (!supportsSamples)
+    {
+        outError = outdatedBackendMessage;
+        return false;
+    }
+
     juce::var resp;
     if (!httpPostJson("/config", configJson, resp, 15000))
     {
@@ -192,6 +216,8 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                                     int topK,
                                     const juce::String& synthFilter,
                                     bool excludeArps,
+                                    bool includeSamples,
+                                    bool includePresets,
                                     double startSec,
                                     double endSec,
                                     juce::Array<SearchMatch>& outMatches,
@@ -207,11 +233,25 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
         return false;
     }
 
+    bool supportsSamples = false;
+    if (!checkSampleCapability(supportsSamples, outError))
+        return false;
+    if (!supportsSamples && (includeSamples || !includePresets))
+    {
+        outError = outdatedBackendMessage;
+        return false;
+    }
+
     auto* reqObj = new juce::DynamicObject();
     reqObj->setProperty("path", audioFile.getFullPathName());
     reqObj->setProperty("top_k", topK);
     reqObj->setProperty("synth", synthFilter);
     reqObj->setProperty("exclude_arps", excludeArps);
+    if (supportsSamples)
+    {
+        reqObj->setProperty("include_samples", includeSamples);
+        reqObj->setProperty("include_presets", includePresets);
+    }
     if (endSec > startSec && startSec >= 0.0)
     {
         reqObj->setProperty("start_sec", startSec);
@@ -270,6 +310,9 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                 m.cosine = static_cast<double>(obj->getProperty("cosine"));
                 m.presetPath = obj->getProperty("preset_path").toString();
                 m.previewWavPath = obj->getProperty("preview_wav_path").toString();
+                m.isSample = obj->getProperty("source").toString() == "sample";
+                if (m.isSample && m.presetName.isEmpty() && m.presetPath.isNotEmpty())
+                    m.presetName = juce::File(m.presetPath).getFileName();
                 m.alsoInText = obj->getProperty("also_in_text").toString();
                 if (auto* alsoArr = obj->getProperty("also_in").getArray())
                     m.duplicateCount = alsoArr->size();
