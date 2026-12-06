@@ -33,5 +33,9 @@ dist/
 release-assets/
 docs/
 
-# Local bug history for agents (see AGENTS.md); not published
+# AI agent instructions and settings stay local, not in the public repo
+AGENTS.md
+CLAUDE.md
+GEMINI.md
 BUG_HISTORY.md
+.claude/

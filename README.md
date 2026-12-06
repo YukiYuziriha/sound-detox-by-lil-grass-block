@@ -125,7 +125,7 @@ testing; both are git-ignored (released installers come from GitHub Actions). Lo
 files are generated from the mark geometry by `plugin/Resources/make_icons.py` (needs Pillow).
 
 Contributors: enable the pre-push guard once per clone with `git config core.hooksPath .githooks`
-(see [AGENTS.md](AGENTS.md)).
+(it blocks committed build outputs and, on Windows, pushing installer changes without a rebuild).
 
 ## Install (macOS)
 
