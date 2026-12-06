@@ -10,8 +10,11 @@
 Drop an audio sample, get the **Xfer Serum** presets that sound like it. Works offline with your own
 libraries: **Serum 1** (`.fxp`) and **Serum 2** (`.SerumPreset` and `.fxp`).
 
-It ships as a 64-bit **VST3 instrument** for FL Studio and other DAWs, plus a Windows setup app. The
-matching runs in a local Python service (FastAPI) that the plugin starts on its own.
+It ships as a 64-bit **VST3 instrument** for FL Studio and other DAWs (plus AU on macOS), as a
+**desktop app** that runs without a DAW, and with a setup app that installs both. The matching runs
+in a local Python service (FastAPI) that the plugin starts on its own.
+
+News and updates: Telegram channel [t.me/serumfinder](https://t.me/serumfinder).
 
 ## How matching works
 
@@ -76,7 +79,8 @@ plugin, ONNX model, and Python backend inside a single executable and unpacks th
    Serum 2 presets it holds. An optional checkbox allows the Python renderer through Windows
    Defender Controlled Folder Access, so indexing does not trigger "blocked" alerts.
 2. **Install & index.** Copies `Serum Finder.vst3` to the VST3 folder (one UAC prompt for
-   `Program Files`), then renders and analyses every preset through your Serum: about 1 hour
+   `Program Files`) and the **Serum Finder** desktop app to `%LOCALAPPDATA%\Programs\Serum Finder`
+   with shortcuts on the Desktop and in the Start menu (on macOS the app goes to Applications), then renders and analyses every preset through your Serum: about 1 hour
    per 4,000 presets on 16 threads. You can pause and resume. Later runs index only new presets.
 3. **Done.** Open your DAW (FL Studio, Ableton Live, Reaper, Cubase, Studio One, or any 64-bit VST3
    host), scan for new VST3 plugins, and load **Serum Finder** as a VST3 instrument.
@@ -90,9 +94,13 @@ on an Instrument track) alongside Serum or Serum 2.
   7 by default). Filter by synth (Serum 1 / Serum 2) and hide arp presets. Audition previews through
   the channel, or drag a match (`:: Drag`) straight into Serum.
 - **Libraries & Indexer:** add, create or remove preset folders and run the indexer from inside the
-  DAW.
+  DAW. While it runs, it shows about how long is left.
+- **Desktop app:** the same window as a standalone program (Desktop / Start menu shortcut on Windows,
+  Applications on macOS), for searching without opening a DAW. Previews play through the audio
+  output chosen under *Options*.
 - Dark and light themes (moon / sun button). The plugin opens dark and remembers your choice; setup
-  opens light. Click the logo for the About panel.
+  opens light. Click the logo for the Telegram channel (news and updates), and the *i* button for
+  the About panel.
 
 ## Build from source
 
@@ -103,7 +111,7 @@ cmake -S plugin -B plugin/build -G "Visual Studio 18 2026" -A x64 -DFETCHCONTENT
 ```
 
 ```powershell
-cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderSetup --parallel
+cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinder_Standalone SerumFinderSetup --parallel
 ```
 
 Or do both steps and verify the embedded payload in one go:
