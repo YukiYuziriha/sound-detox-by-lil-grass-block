@@ -850,6 +850,60 @@ juce::String formatInUseMessage(const juce::File& targetVst3Dir)
     return "Serum Finder.vst3 is in use. Close your DAW or click Force close.";
 }
 
+// Stops the Serum Finder backend/indexer Python processes of this install and returns their names.
+// A backend started by an older plugin build inherited the DAW's open handles (Ableton's Undo
+// history file among them) and outlives the DAW, so an update must not leave it running.
+juce::StringArray stopBackendProcesses(const juce::File& projectRoot)
+{
+    juce::StringArray killed;
+#if JUCE_WINDOWS
+    const auto rootEsc = projectRoot.getFullPathName().replace("'", "''");
+    const juce::String ps =
+        "$root = '" + rootEsc + "'; "
+        "$killed = @(); "
+        "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" -ErrorAction SilentlyContinue | "
+        "ForEach-Object { "
+        "  $cl = $_.CommandLine; "
+        "  if ($cl -and ($cl -like '*server.py*' -or $cl -like '*index_library.py*' -or $cl -like '*render_worker*') "
+        "      -and ($cl -like ('*' + $root + '*') -or $cl -like '*SerumFinder*' -or $cl -like '*serum-finder*')) { "
+        "    try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $killed += $_.Name } catch {} "
+        "  } "
+        "}; "
+        "if ($killed.Count -gt 0) { ($killed | Select-Object -Unique) -join ',' }";
+    juce::ChildProcess cp;
+    if (cp.start(juce::StringArray { "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps },
+                 juce::ChildProcess::wantStdOut))
+    {
+        const double deadline = juce::Time::getMillisecondCounterHiRes() + 8000.0;
+        while (!cp.waitForProcessToFinish(50))
+        {
+            if (juce::Time::getMillisecondCounterHiRes() > deadline)
+            {
+                cp.kill();
+                break;
+            }
+        }
+        auto out = cp.readAllProcessOutput().trim();
+        if (out.isNotEmpty())
+        {
+            juce::StringArray pyNames;
+            pyNames.addTokens(out, ",", "");
+            for (const auto& n : pyNames)
+                if (n.trim().isNotEmpty())
+                    killed.addIfNotAlreadyThere(n.trim(), true);
+        }
+    }
+#elif JUCE_MAC
+    const auto rootPath = projectRoot.getFullPathName();
+    juce::String out;
+    runToolSync({ "/usr/bin/pkill", "-f", rootPath + "/(server|index_library)\\.py" }, out, 5000);
+    runToolSync({ "/usr/bin/pkill", "-f", "src\\.render_worker" }, out, 5000);
+#else
+    juce::ignoreUnused(projectRoot);
+#endif
+    return killed;
+}
+
 bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::File& projectRoot, juce::String& outSummary)
 {
 #if JUCE_WINDOWS
@@ -878,44 +932,8 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
     }
 
     // 2. Also stop any lingering Serum Finder backend/indexer Python processes for this install
-    {
-        const auto rootEsc = projectRoot.getFullPathName().replace("'", "''");
-        const juce::String ps =
-            "$root = '" + rootEsc + "'; "
-            "$killed = @(); "
-            "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" -ErrorAction SilentlyContinue | "
-            "ForEach-Object { "
-            "  $cl = $_.CommandLine; "
-            "  if ($cl -and ($cl -like '*server.py*' -or $cl -like '*index_library.py*' -or $cl -like '*render_worker*') "
-            "      -and ($cl -like ('*' + $root + '*') -or $cl -like '*SerumFinder*' -or $cl -like '*serum-finder*')) { "
-            "    try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $killed += $_.Name } catch {} "
-            "  } "
-            "}; "
-            "if ($killed.Count -gt 0) { ($killed | Select-Object -Unique) -join ',' }";
-        juce::ChildProcess cp;
-        if (cp.start(juce::StringArray { "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps },
-                     juce::ChildProcess::wantStdOut))
-        {
-            const double deadline = juce::Time::getMillisecondCounterHiRes() + 8000.0;
-            while (!cp.waitForProcessToFinish(50))
-            {
-                if (juce::Time::getMillisecondCounterHiRes() > deadline)
-                {
-                    cp.kill();
-                    break;
-                }
-            }
-            auto out = cp.readAllProcessOutput().trim();
-            if (out.isNotEmpty())
-            {
-                juce::StringArray pyNames;
-                pyNames.addTokens(out, ",", "");
-                for (const auto& n : pyNames)
-                    if (n.trim().isNotEmpty())
-                        closedNames.addIfNotAlreadyThere(n.trim(), true);
-            }
-        }
-    }
+    for (const auto& n : stopBackendProcesses(projectRoot))
+        closedNames.addIfNotAlreadyThere(n, true);
 
     // 3. If a locking DAW process was elevated, kill it via one elevated taskkill call
     if (!needElevatedPids.isEmpty())
@@ -942,10 +960,7 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
     return true;
 #elif JUCE_MAC
     juce::ignoreUnused(targetVst3Dir);
-    const auto rootPath = projectRoot.getFullPathName();
-    juce::String out;
-    runToolSync({ "/usr/bin/pkill", "-f", rootPath + "/(server|index_library)\\.py" }, out, 5000);
-    runToolSync({ "/usr/bin/pkill", "-f", "src\\.render_worker" }, out, 5000);
+    stopBackendProcesses(projectRoot);
     outSummary = "Stopped background Serum Finder services. Click Install to continue.";
     return true;
 #else
@@ -1111,6 +1126,8 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
         outMessage = err;
         return false;
     }
+    // The plugin restarts the backend on demand, now from this build's server.py.
+    stopBackendProcesses(env.projectRoot);
 
     juce::StringArray removeNames(kPluginBundleNames);
     removeNames.addArray(kLegacyBundleNames);

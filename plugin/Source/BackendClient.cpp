@@ -12,10 +12,19 @@
  #include <windows.h>
 #else
  #include <cerrno>
+ #include <fcntl.h>
  #include <signal.h>
+ #include <spawn.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ #include <string>
+ #include <vector>
  #if JUCE_MAC
+  #include <crt_externs.h>
   #include <libproc.h>
   #include <sys/sysctl.h>
+ #else
+extern char** environ;
  #endif
 #endif
 
@@ -26,12 +35,193 @@ constexpr int kAutoStartBackoffMs[] = { 0, 3000, 10000 };
 constexpr double kStartupTimeoutSec = 300.0;     // a cold first start on macOS can take minutes
 constexpr juce::int64 kNotRespondingMs = 30000;  // process up but /health silent this long
 
+// Launches the backend so that it inherits none of the DAW's open handles / file descriptors.
+// juce::ChildProcess cannot do this: on Windows it calls CreateProcess with bInheritHandles=TRUE,
+// on macOS it fork()s without closing descriptors. The backend deliberately outlives the DAW, so an
+// inherited handle stays open after the DAW quits; Ableton then cannot reopen its own Undo history
+// file on the next start ("Failed to access the Undo history file" / "Undo history is broken").
+class BackendProcess
+{
+public:
+    BackendProcess() = default;
+    BackendProcess(const BackendProcess&) = delete;
+    BackendProcess& operator=(const BackendProcess&) = delete;
+
+    ~BackendProcess()
+    {
+        // Leaves the process running, like juce::ChildProcess: the backend is shared and outlives us.
+#if JUCE_WINDOWS
+        if (process != nullptr)
+            CloseHandle(process);
+#endif
+    }
+
+    bool start(const juce::StringArray& args, const juce::File& workingDir)
+    {
+        if (args.isEmpty())
+            return false;
+#if JUCE_WINDOWS
+        juce::String cmd;
+        for (const auto& a : args)
+            cmd << quoteWindowsArg(a) << " ";
+        std::wstring cmdLine(cmd.trimEnd().toWideCharPointer());  // CreateProcessW may write to it
+        const juce::String dir = workingDir.isDirectory() ? workingDir.getFullPathName() : juce::String();
+
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr,
+                            FALSE,  // bInheritHandles: the whole point of this class
+                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP,
+                            nullptr, dir.isNotEmpty() ? dir.toWideCharPointer() : nullptr, &si, &pi))
+            return false;
+        CloseHandle(pi.hThread);
+        process = pi.hProcess;
+        return true;
+#else
+        std::vector<std::string> storage;
+        for (const auto& a : args)
+            storage.push_back(a.toStdString());
+        std::vector<char*> argv;
+        for (auto& a : storage)
+            argv.push_back(a.data());
+        argv.push_back(nullptr);
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        for (int fd = 0; fd < 3; ++fd)
+            posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+       #if JUCE_MAC
+        if (workingDir.isDirectory())
+            posix_spawn_file_actions_addchdir_np(&actions, workingDir.getFullPathName().toRawUTF8());
+       #endif
+
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+       #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;  // close every descriptor not set up in `actions`
+       #endif
+        posix_spawnattr_setflags(&attr, flags);
+        posix_spawnattr_setpgroup(&attr, 0);
+        sigset_t noSignals, allSignals;
+        sigemptyset(&noSignals);
+        sigfillset(&allSignals);
+        posix_spawnattr_setsigmask(&attr, &noSignals);     // the calling DAW thread may block signals
+        posix_spawnattr_setsigdefault(&attr, &allSignals); // and the DAW may ignore some
+
+       #if JUCE_MAC
+        char** envp = *_NSGetEnviron();
+       #else
+        char** envp = environ;
+       #endif
+        pid_t child = 0;
+        const int rc = posix_spawn(&child, argv[0], &actions, &attr, argv.data(), envp);
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
+        if (rc != 0 || child <= 0)
+            return false;
+        pid = child;
+        return true;
+#endif
+    }
+
+    bool isRunning()
+    {
+#if JUCE_WINDOWS
+        return process != nullptr && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+#else
+        if (pid <= 0 || exited)
+            return false;
+        int status = 0;
+        const pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == 0)
+            return true;
+        if (r == pid)
+        {
+            exited = true;
+            exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+            return false;
+        }
+        // Already reaped elsewhere (e.g. the host ignores SIGCHLD): fall back to a liveness probe.
+        if (::kill(pid, 0) == 0)
+            return true;
+        exited = true;
+        return false;
+#endif
+    }
+
+    int getExitCode()
+    {
+#if JUCE_WINDOWS
+        DWORD code = 0;
+        if (process != nullptr && GetExitCodeProcess(process, &code))
+            return static_cast<int>(code);
+        return 0;
+#else
+        isRunning();
+        return exitCode;
+#endif
+    }
+
+    void kill()
+    {
+#if JUCE_WINDOWS
+        if (process != nullptr)
+        {
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, 3000);
+        }
+#else
+        if (!isRunning())
+            return;
+        ::kill(pid, SIGKILL);
+        for (int i = 0; i < 30 && isRunning(); ++i)
+            juce::Thread::sleep(100);
+#endif
+    }
+
+private:
+#if JUCE_WINDOWS
+    // MSVC CRT command-line quoting (what Python's argv parser expects).
+    static juce::String quoteWindowsArg(const juce::String& arg)
+    {
+        if (arg.isNotEmpty() && !arg.containsAnyOf(" \t\n\v\""))
+            return arg;
+        juce::String out("\"");
+        int backslashes = 0;
+        for (int i = 0; i < arg.length(); ++i)
+        {
+            const auto c = arg[i];
+            if (c == '\\')
+            {
+                ++backslashes;
+                continue;
+            }
+            if (c == '"')
+                out << juce::String::repeatedString("\\", backslashes * 2 + 1) << "\"";
+            else
+                out << juce::String::repeatedString("\\", backslashes) << juce::String::charToString(c);
+            backslashes = 0;
+        }
+        out << juce::String::repeatedString("\\", backslashes * 2) << "\"";
+        return out;
+    }
+
+    HANDLE process { nullptr };
+#else
+    pid_t pid { 0 };
+    bool exited { false };
+    int exitCode { 0 };
+#endif
+};
+
 // The backend server is one per machine, so its process handle and the supervision state are
 // shared by every plugin instance and every background thread in this DAW process.
 struct Supervisor
 {
     std::mutex mutex;  // guards everything below
-    std::unique_ptr<juce::ChildProcess> proc;
+    std::unique_ptr<BackendProcess> proc;
     int autoStarts { 0 };
     juce::int64 lastSpawnMs { 0 };
     juce::String spawnError;        // short cause when we could not even launch the process
@@ -387,11 +577,11 @@ BackendStatus BackendClient::evaluateOfflineLocked(bool allowAutoStart)
     }
     else if (sv.proc != nullptr)
     {
-        const auto code = sv.proc->getExitCode();
+        const int code = sv.proc->getExitCode();
         const bool duringStartup = info.stage.isNotEmpty() && info.stage != "ready";
         reason = duringStartup ? "crashed while " + stageLabel(info.stage)
-                               : "backend exited (code " + juce::String(static_cast<int>(code)) + ")";
-        detail = "The backend process exited with code " + juce::String(static_cast<int>(code)) + ".\n" + formatLogHint();
+                               : "backend exited (code " + juce::String(code) + ")";
+        detail = "The backend process exited with code " + juce::String(code) + ".\n" + formatLogHint();
     }
     else
     {
@@ -495,8 +685,8 @@ bool BackendClient::launchServerLocked()
         args.insert(0, "/usr/bin/arch");
     }
 #endif
-    sv.proc = std::make_unique<juce::ChildProcess>();
-    if (!sv.proc->start(args, 0))
+    sv.proc = std::make_unique<BackendProcess>();
+    if (!sv.proc->start(args, juce::File(disc.serverScript).getParentDirectory()))
     {
         sv.proc.reset();
         startupFile().deleteFile();
