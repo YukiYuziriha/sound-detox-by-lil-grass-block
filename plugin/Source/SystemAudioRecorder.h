@@ -38,6 +38,9 @@ public:
     void stop();
 
     bool isRecording() const;
+    // Paused: the device stays open, but nothing is added to the recording.
+    void setPaused(bool shouldPause);
+    bool isPaused() const;
     // True once the capture thread ended by itself (max length reached or device error).
     bool hasStoppedByItself() const;
     std::string getAsyncError() const;  // device error that ended the capture, if any

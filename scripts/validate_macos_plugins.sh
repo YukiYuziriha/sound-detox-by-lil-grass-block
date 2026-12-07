@@ -4,6 +4,7 @@ set -euo pipefail
 # Validate the built macOS plugins the way a DAW would load them:
 #   - auval     (Apple's AU validator; Logic refuses AUs that fail it)
 #   - pluginval (Tracktion's host-compat tester; VST3 + AU, opens/closes the editor, runs audio)
+# Both plugins are checked: "Serum Finder" (instrument) and "Serum Finder Capture" (effect).
 # Each check runs natively and again as x86_64 under Rosetta when the runner has it, so the
 # Intel half of the Universal binary is exercised too.
 #
@@ -29,23 +30,28 @@ LOG_DIR="${LOG_DIR:-dist/validation-logs}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sf-validate.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Must match juce_add_plugin() in plugin/CMakeLists.txt: IS_SYNTH -> aumu, PLUGIN_CODE, PLUGIN_MANUFACTURER_CODE.
-AU_TYPE="aumu"
-AU_SUBTYPE="Srf1"
+# Must match juce_add_plugin() in plugin/CMakeLists.txt:
+#   IS_SYNTH -> aumu, effect (AU_MAIN_TYPE kAudioUnitType_Effect) -> aufx; PLUGIN_CODE; PLUGIN_MANUFACTURER_CODE.
+# Fields: log label | product name (bundle / binary name) | AU type | AU subtype
 AU_MANUFACTURER="Srfm"
+PLUGINS=(
+    "synth|Serum Finder|aumu|Srf1"
+    "capture|Serum Finder Capture|aufx|Srf3"
+)
 
 warn() {
     echo "WARNING: $*" >&2
     if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::warning::$*"; fi
 }
 
-VST3_SRC="${BUNDLE_DIR}/Serum Finder.vst3"
-AU_SRC="${BUNDLE_DIR}/Serum Finder.component"
-for b in "$VST3_SRC" "$AU_SRC"; do
-    if [[ ! -d "$b" ]]; then
-        echo "Error: bundle not found: $b (run scripts/build_macos.sh first)" >&2
-        exit 1
-    fi
+for entry in "${PLUGINS[@]}"; do
+    IFS='|' read -r _ name _ _ <<<"$entry"
+    for b in "${BUNDLE_DIR}/${name}.vst3" "${BUNDLE_DIR}/${name}.component"; do
+        if [[ ! -d "$b" ]]; then
+            echo "Error: bundle not found: $b (run scripts/build_macos.sh first)" >&2
+            exit 1
+        fi
+    done
 done
 
 # The plugin auto-starts the Python backend only when backend.json exists; without it the editor just shows "offline".
@@ -58,28 +64,32 @@ FAILED=()
 
 echo "==> Installing bundles into ~/Library/Audio/Plug-Ins"
 PLUGIN_ROOT="$HOME/Library/Audio/Plug-Ins"
-VST3_PATH="${PLUGIN_ROOT}/VST3/Serum Finder.vst3"
-AU_PATH="${PLUGIN_ROOT}/Components/Serum Finder.component"
 mkdir -p "${PLUGIN_ROOT}/VST3" "${PLUGIN_ROOT}/Components"
-rm -rf "$VST3_PATH" "$AU_PATH"
-ditto "$VST3_SRC" "$VST3_PATH"
-ditto "$AU_SRC" "$AU_PATH"
+for entry in "${PLUGINS[@]}"; do
+    IFS='|' read -r _ name _ _ <<<"$entry"
+    rm -rf "${PLUGIN_ROOT}/VST3/${name}.vst3" "${PLUGIN_ROOT}/Components/${name}.component"
+    ditto "${BUNDLE_DIR}/${name}.vst3" "${PLUGIN_ROOT}/VST3/${name}.vst3"
+    ditto "${BUNDLE_DIR}/${name}.component" "${PLUGIN_ROOT}/Components/${name}.component"
+done
 # Force the AU registry to rescan instead of serving a cached component list.
 killall -9 AudioComponentRegistrar >/dev/null 2>&1 || true
 
-echo "==> Waiting for the AU to register (${AU_TYPE} ${AU_SUBTYPE} ${AU_MANUFACTURER})"
-registered=0
-for _ in $(seq 1 15); do
-    if auval -a 2>/dev/null | grep -q "${AU_TYPE} ${AU_SUBTYPE} ${AU_MANUFACTURER}"; then
-        registered=1
-        break
+for entry in "${PLUGINS[@]}"; do
+    IFS='|' read -r _ name au_type au_subtype <<<"$entry"
+    echo "==> Waiting for the AU to register: ${name} (${au_type} ${au_subtype} ${AU_MANUFACTURER})"
+    registered=0
+    for _ in $(seq 1 15); do
+        if auval -a 2>/dev/null | grep -q "${au_type} ${au_subtype} ${AU_MANUFACTURER}"; then
+            registered=1
+            break
+        fi
+        sleep 2
+    done
+    if [[ "$registered" != 1 ]]; then
+        echo "Error: AU ${au_type} ${au_subtype} ${AU_MANUFACTURER} (${name}) did not show up in 'auval -a'." >&2
+        exit 1
     fi
-    sleep 2
 done
-if [[ "$registered" != 1 ]]; then
-    echo "Error: AU ${AU_TYPE} ${AU_SUBTYPE} ${AU_MANUFACTURER} did not show up in 'auval -a'." >&2
-    exit 1
-fi
 
 HOST_ARCH="$(uname -m)"
 ROSETTA=0
@@ -89,12 +99,12 @@ elif [[ "$HOST_ARCH" == "arm64" ]]; then
     warn "Rosetta 2 is not available: the x86_64 (Intel) slice is NOT validated."
 fi
 
-# $1 = label, rest = command prefix ("env" for native, "arch -x86_64" for Rosetta)
+# $1 = label, $2 = AU type, $3 = AU subtype, rest = command prefix ("env" for native, "arch -x86_64" for Rosetta)
 run_auval() {
-    local label="$1"; shift
+    local label="$1" au_type="$2" au_subtype="$3"; shift 3
     local log="${LOG_DIR}/auval-${label}.txt"
     echo "==> auval (${label})"
-    if "$@" auval -v "$AU_TYPE" "$AU_SUBTYPE" "$AU_MANUFACTURER" >"$log" 2>&1 \
+    if "$@" auval -v "$au_type" "$au_subtype" "$AU_MANUFACTURER" >"$log" 2>&1 \
         && grep -q "AU VALIDATION SUCCEEDED" "$log"; then
         echo "    passed"
     else
@@ -104,10 +114,13 @@ run_auval() {
     fi
 }
 
-run_auval "$HOST_ARCH" env
-if [[ "$ROSETTA" == 1 ]]; then
-    run_auval "x86_64-rosetta" arch -x86_64
-fi
+for entry in "${PLUGINS[@]}"; do
+    IFS='|' read -r slug _ au_type au_subtype <<<"$entry"
+    run_auval "${slug}-${HOST_ARCH}" "$au_type" "$au_subtype" env
+    if [[ "$ROSETTA" == 1 ]]; then
+        run_auval "${slug}-x86_64-rosetta" "$au_type" "$au_subtype" arch -x86_64
+    fi
+done
 
 if [[ -n "${PLUGINVAL:-}" ]]; then
     PV="$PLUGINVAL"
@@ -141,16 +154,26 @@ run_pluginval() {
     fi
 }
 
-run_pluginval "vst3-${HOST_ARCH}" "$VST3_PATH" env
-run_pluginval "au-${HOST_ARCH}" "$AU_PATH" env
+PV_ROSETTA=0
 if [[ "$ROSETTA" == 1 ]]; then
     if [[ " ${PV_ARCHS} " == *" x86_64 "* ]]; then
-        run_pluginval "vst3-x86_64-rosetta" "$VST3_PATH" arch -x86_64
-        run_pluginval "au-x86_64-rosetta" "$AU_PATH" arch -x86_64
+        PV_ROSETTA=1
     else
         warn "pluginval ${PLUGINVAL_VERSION} has no x86_64 slice; the Intel slice is covered by auval only."
     fi
 fi
+
+for entry in "${PLUGINS[@]}"; do
+    IFS='|' read -r slug name _ _ <<<"$entry"
+    vst3_path="${PLUGIN_ROOT}/VST3/${name}.vst3"
+    au_path="${PLUGIN_ROOT}/Components/${name}.component"
+    run_pluginval "${slug}-vst3-${HOST_ARCH}" "$vst3_path" env
+    run_pluginval "${slug}-au-${HOST_ARCH}" "$au_path" env
+    if [[ "$PV_ROSETTA" == 1 ]]; then
+        run_pluginval "${slug}-vst3-x86_64-rosetta" "$vst3_path" arch -x86_64
+        run_pluginval "${slug}-au-x86_64-rosetta" "$au_path" arch -x86_64
+    fi
+done
 
 if [[ ${#FAILED[@]} -gt 0 ]]; then
     echo "==> FAILED: ${FAILED[*]}" >&2

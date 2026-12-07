@@ -34,6 +34,7 @@ struct SystemAudioRecorder::Impl
     std::thread thread;
     std::atomic<bool> running { false };
     std::atomic<bool> stoppedByItself { false };
+    std::atomic<bool> paused { false };  // packets are read and dropped while set
     std::atomic<int> sampleRate { 0 };
     std::atomic<int> numChannels { 0 };
     std::atomic<long long> framesCaptured { 0 };
@@ -283,7 +284,7 @@ void captureThread(SystemAudioRecorder::Impl* impl, std::wstring deviceId, std::
             if (FAILED(hr))
                 break;
 
-            const long long room = maxFrames - impl->framesCaptured.load();
+            const long long room = impl->paused.load() ? 0 : (maxFrames - impl->framesCaptured.load());
             const UINT32 take = static_cast<UINT32>(std::max<long long>(0, std::min<long long>(frames, room)));
             chunk.assign(static_cast<size_t>(take) * outChannels, 0.0f);
             float blockPeak = 0.0f;
@@ -444,6 +445,7 @@ bool SystemAudioRecorder::start(const std::wstring& deviceId, double maxSeconds,
     impl->stoppedByItself = false;
     impl->framesCaptured = 0;
     impl->peak = 0.0f;
+    impl->paused = false;
     impl->sampleRate = 0;
     impl->numChannels = 0;
     impl->maxSeconds = std::max(1.0, maxSeconds);
@@ -489,6 +491,16 @@ void SystemAudioRecorder::stop()
 bool SystemAudioRecorder::isRecording() const
 {
     return impl->running.load();
+}
+
+void SystemAudioRecorder::setPaused(bool shouldPause)
+{
+    impl->paused = shouldPause;
+}
+
+bool SystemAudioRecorder::isPaused() const
+{
+    return impl->paused.load();
 }
 
 bool SystemAudioRecorder::hasStoppedByItself() const

@@ -6,6 +6,12 @@
 #include <vector>
 #include "BackendClient.h"
 
+// 1 in "Serum Finder Capture" (audio effect for a mixer insert / the master bus), 0 in the
+// "Serum Finder" instrument and desktop app. Set per target in plugin/CMakeLists.txt.
+#ifndef SF_CAPTURE_PLUGIN
+#define SF_CAPTURE_PLUGIN 0
+#endif
+
 class SerumFinderAudioProcessor : public juce::AudioProcessor
 {
 public:
@@ -32,17 +38,28 @@ public:
         juce::Array<SearchMatch> matches;
         bool isSearching { false };
         juce::uint64 searchGeneration { 0 };
-#if JUCE_MAC
-        juce::String queryInfoText { "Drop any sample from Finder or your DAW browser." };
-#else
-        juce::String queryInfoText { "Drop any sample from Explorer or your DAW browser." };
-#endif
+        juce::String queryInfoText { defaultQueryInfoText() };
         InfoTone queryInfoTone { InfoTone::Muted };
 
         juce::String currentlyPlayingPath;
         juce::String statusText { "Connecting to backend..." };
         InfoTone statusTone { InfoTone::Muted };
     };
+
+    static constexpr bool isCapturePlugin = (SF_CAPTURE_PLUGIN != 0);
+    static constexpr double kCaptureMaxSeconds = 60.0;   // a recording stops by itself here
+    static constexpr int kCapturePeaksPerSecond = 100;     // live waveform resolution
+
+    static juce::String defaultQueryInfoText()
+    {
+        if (isCapturePlugin)
+            return "Press Record, play your track, then press Stop. Or drop any sample here.";
+#if JUCE_MAC
+        return "Drop any sample from Finder or your DAW browser.";
+#else
+        return "Drop any sample from Explorer or your DAW browser.";
+#endif
+    }
 
     SerumFinderAudioProcessor();
     ~SerumFinderAudioProcessor() override;
@@ -56,7 +73,7 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return JucePlugin_Name; }
-    bool acceptsMidi() const override { return true; }
+    bool acceptsMidi() const override { return !isCapturePlugin; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
@@ -81,10 +98,27 @@ public:
     void setPreviewGain(float gain);
     float getPreviewGain() const;
 
+    // Capture plugin: records what passes through the insert between Record and Stop (up to
+    // kCaptureMaxSeconds). All message thread. Recording continues while the editor is closed.
+    bool startCaptureRecording();        // false: the host has not prepared audio yet
+    void stopCaptureRecording();
+    bool isCaptureRecording() const;
+    void setCapturePaused(bool shouldPause);  // paused: audio passes through but is not recorded
+    bool isCapturePaused() const;
+    bool takeCaptureStoppedByItself();   // true once after the max length was reached
+    double getCaptureRecordedSeconds() const;
+    // Appends the live waveform peaks (0..1, kCapturePeaksPerSecond per second) from index
+    // out.size() on, so the caller can poll with the same vector.
+    void appendCapturePeaks(std::vector<float>& out) const;
+    // Copies the recorded audio (1 or 2 channels). False when nothing was recorded.
+    bool copyCapturedAudio(juce::AudioBuffer<float>& out, double& outSampleRate) const;
+
     // UI/search state persists across DAW editor close/reopen (e.g. switching to Serum in FL Studio)
     std::shared_ptr<UiState> getUiState() const { return uiState; }
 
 private:
+    static BusesProperties makeBusesProperties();
+
     double currentSampleRate { 48000.0 };
 
     // Preview playback
@@ -104,6 +138,25 @@ private:
     std::atomic<float> previewGain { 0.80f };
     juce::SmoothedValue<float> smoothedPreviewGain;
     std::shared_ptr<UiState> uiState { std::make_shared<UiState>() };
+
+    // Capture recording buffer (capture plugin only), sized in prepareToPlay. processBlock writes
+    // it without locks or allocations while captureRecording is set and publishes captureWritten
+    // (frames recorded) and capturePeakCount. captureAllocLock is taken only by prepareToPlay and
+    // the message-thread calls above, never by processBlock.
+    void prepareCaptureBuffer(double sampleRate, int numInputChannels);
+    void writeCapture(const juce::AudioBuffer<float>& buffer, int numInputChannels);
+    juce::CriticalSection captureAllocLock;
+    juce::AudioBuffer<float> captureBuffer;
+    std::vector<float> capturePeaks;
+    int captureCapacity { 0 };
+    int capturePeakBucket { 1 };  // samples per live waveform peak
+    double captureSampleRate { 0.0 };
+    std::atomic<int> captureChannels { 0 };
+    std::atomic<bool> captureRecording { false };
+    std::atomic<bool> captureStoppedByItself { false };
+    std::atomic<bool> capturePaused { false };
+    std::atomic<int> captureWritten { 0 };
+    std::atomic<int> capturePeakCount { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SerumFinderAudioProcessor)
 };

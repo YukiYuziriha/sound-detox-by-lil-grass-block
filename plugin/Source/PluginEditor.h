@@ -130,6 +130,96 @@ private:
     bool recording { false };
 };
 
+namespace sf
+{
+// Small button with a down chevron (menu of options for the button on its left).
+class DropdownArrowButton : public juce::TextButton
+{
+public:
+    DropdownArrowButton() : juce::TextButton("Recording source") {}
+
+    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        auto& lf = getLookAndFeel();
+        lf.drawButtonBackground(g, *this, findColour(juce::TextButton::buttonColourId),
+                                shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
+        auto* sfLf = dynamic_cast<sf::LookAndFeel*>(&lf);
+        const sf::Palette pal = sfLf != nullptr ? sfLf->palette() : sf::makeDarkPalette();
+        const float cx = static_cast<float>(getWidth()) * 0.5f;
+        const float cy = static_cast<float>(getHeight()) * 0.5f + 1.0f;
+        const float w = juce::jmin(8.0f, static_cast<float>(getWidth()) * 0.36f);
+        juce::Path chevron;
+        chevron.startNewSubPath(cx - w * 0.5f, cy - w * 0.25f);
+        chevron.lineTo(cx, cy + w * 0.25f);
+        chevron.lineTo(cx + w * 0.5f, cy - w * 0.25f);
+        g.setColour(isEnabled() ? pal.text : pal.faint);
+        g.strokePath(chevron, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+};
+} // namespace sf
+
+// Yellow "Pause" / "Resume" next to the Record button, shown only while recording.
+class PauseRecordButton : public juce::TextButton
+{
+public:
+    PauseRecordButton() : juce::TextButton("Pause") {}
+
+    void setPaused(bool shouldShowPaused)
+    {
+        if (paused != shouldShowPaused)
+        {
+            paused = shouldShowPaused;
+            setButtonText(paused ? "Resume" : "Pause");
+            repaint();
+        }
+    }
+    bool isPaused() const { return paused; }
+
+    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        auto& lf = getLookAndFeel();
+        lf.drawButtonBackground(g, *this, findColour(juce::TextButton::buttonColourId),
+                                shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
+
+        auto* sfLf = dynamic_cast<sf::LookAndFeel*>(&lf);
+        const sf::Palette pal = sfLf != nullptr ? sfLf->palette() : sf::makeDarkPalette();
+        const juce::Font font(juce::FontOptions(juce::jmin(13.0f, static_cast<float>(getHeight()) * 0.56f)));
+        const float textW = juce::GlyphArrangement::getStringWidth(font, getButtonText());
+        const float icon = juce::jmin(10.0f, static_cast<float>(getHeight()) * 0.42f);
+        const float gap = 6.0f;
+        const float x = juce::jmax(6.0f, (static_cast<float>(getWidth()) - (icon + gap + textW)) * 0.5f);
+        const float cy = static_cast<float>(getHeight()) * 0.5f;
+
+        juce::Colour yellow = pal.warning;
+        if (!isEnabled())
+            yellow = yellow.withMultipliedAlpha(0.5f);
+        g.setColour(yellow);
+        if (paused)
+        {
+            juce::Path tri;  // Resume: play triangle
+            tri.addTriangle(x, cy - icon * 0.5f, x, cy + icon * 0.5f, x + icon, cy);
+            g.fillPath(tri);
+        }
+        else
+        {
+            const float barW = icon * 0.34f;  // Pause: two bars
+            g.fillRoundedRectangle(x, cy - icon * 0.5f, barW, icon, 1.0f);
+            g.fillRoundedRectangle(x + icon - barW, cy - icon * 0.5f, barW, icon, 1.0f);
+        }
+
+        const float textX = x + icon + gap;
+        g.setFont(font);
+        g.setColour(yellow);
+        g.drawText(getButtonText(),
+                   juce::Rectangle<float>(textX, 0.0f, juce::jmax(0.0f, static_cast<float>(getWidth()) - textX - 4.0f),
+                                          static_cast<float>(getHeight())),
+                   juce::Justification::centredLeft, true);
+    }
+
+private:
+    bool paused { false };
+};
+
 class SerumFinderAudioProcessorEditor : public juce::AudioProcessorEditor,
                                         public juce::FileDragAndDropTarget,
                                         public juce::DragAndDropContainer,
@@ -211,10 +301,30 @@ private:
     void scheduleSelectionSearch();
     // Desktop app on Windows: record what the computer plays (WASAPI loopback).
     bool canRecordSystemAudio() const;
-    void showRecordMenu();
+    void showRecordSourceMenu();                 // the arrow next to Record: pick + remember the device
+    void startSystemRecordingFromSavedSource();  // Record: starts at once (saved device or the default)
     void startSystemRecording(const std::wstring& deviceId, const juce::String& deviceName);
     void finishSystemRecording(bool keepAudio);
     void updateRecordingUi();
+    // Capture plugin: record what passes through this insert, then search with it.
+    void startCaptureRecording();
+    void finishCaptureRecording(bool keepAudio);
+    void setRecordButtonRecording(bool isRecording);
+    void toggleRecordingPause();
+    bool isRecordingPaused() const;
+    // Record button in the drop zone: "Record PC Audio" (desktop app) or "Record" (Capture plugin).
+    bool hasRecordButton() const;
+    // Live waveform of the recording in progress, drawn where the sample waveform normally is.
+    void beginLiveRecordingView(const juce::String& sourceName, double peaksPerSecond, double maxSeconds);
+    void endLiveRecordingView();
+    void paintLiveRecording(juce::Graphics& g, juce::Rectangle<int> titleRect);
+    float recentLivePeak() const;
+    double liveRecordedSeconds() const;
+    int recordControlsRight() const;  // x where the drop zone title starts after the record buttons
+    // Trims silence at both ends, saves Recordings/Recording <time>.wav, loads it and searches.
+    // Shows `silentMessage` when there is no sound at all. Shared by both record paths.
+    bool storeAndSearchRecording(const juce::AudioBuffer<float>& audio, double sampleRate,
+                                 const juce::String& silentMessage);
     void populateLocalDefaults();
     void addOrUpdateLibrary(const juce::String& name, const juce::String& synth, const juce::String& path, bool enabled);
     void addExistingFolderInteractive();
@@ -283,9 +393,16 @@ private:
     juce::Label longAudioHintLabel;
     juce::TextButton browseAudioBtn { "Browse / Replace..." };
     juce::TextButton clearInputBtn { "Clear" };
-    RecordButton recordBtn;  // top-left corner of the drop zone (Windows desktop app only)
+    RecordButton recordBtn;  // top-left corner of the drop zone (Windows desktop app, Capture plugin)
     std::unique_ptr<sf::SystemAudioRecorder> recorder;
     juce::String recordingDeviceName;
+    bool liveRecording { false };      // either record path is running
+    std::vector<float> livePeaks;      // 0..1 per step, oldest first
+    double livePeaksPerSec { 30.0 };
+    double liveMaxSec { 60.0 };
+    juce::Rectangle<int> liveWaveArea; // set in resized()
+    PauseRecordButton pauseRecordBtn;  // right of recordBtn while recording
+    sf::DropdownArrowButton recordSourceBtn;  // desktop app: right of recordBtn, picks the device
     // Moving the fragment re-runs the search after a short pause (0 = nothing pending).
     juce::uint32 selectionSearchDueMs { 0 };
     juce::Label volumeLabel { {}, "Vol:" };

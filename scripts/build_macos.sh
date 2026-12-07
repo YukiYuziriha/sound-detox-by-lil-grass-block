@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Universal (arm64 + x86_64) Serum Finder VST3, AU, and SerumFinderSetup.app + .dmg on macOS.
+# Build Universal (arm64 + x86_64) Serum Finder + Serum Finder Capture VST3/AU, and SerumFinderSetup.app + .dmg on macOS.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -32,13 +32,14 @@ cmake -S plugin -B "${BUILD_DIR}" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET}" \
     -DFETCHCONTENT_BASE_DIR="${DEPS_DIR}"
 
-echo "==> Stage 1: Building SerumFinder VST3, AU and the desktop app"
-cmake --build "${BUILD_DIR}" --config Release --target SerumFinder_VST3 SerumFinder_AU SerumFinder_Standalone --parallel "${JOBS}"
+echo "==> Stage 1: Building SerumFinder VST3, AU, the desktop app and Serum Finder Capture VST3, AU"
+cmake --build "${BUILD_DIR}" --config Release     --target SerumFinder_VST3 SerumFinder_AU SerumFinder_Standalone SerumFinderCapture_VST3 SerumFinderCapture_AU     --parallel "${JOBS}"
 
+# $1 = CMake target (artefacts folder), $2 = bundle path inside it
 locate_bundle() {
-    local sub="$1"
-    local c1="${BUILD_DIR}/SerumFinder_artefacts/Release/${sub}"
-    local c2="${BUILD_DIR}/SerumFinder_artefacts/${sub}"
+    local target="$1" sub="$2"
+    local c1="${BUILD_DIR}/${target}_artefacts/Release/${sub}"
+    local c2="${BUILD_DIR}/${target}_artefacts/${sub}"
     if [[ -d "$c1" ]]; then
         echo "$c1"
     elif [[ -d "$c2" ]]; then
@@ -49,14 +50,18 @@ locate_bundle() {
     fi
 }
 
-VST3_BUNDLE="$(locate_bundle "VST3/Serum Finder.vst3")"
-AU_BUNDLE="$(locate_bundle "AU/Serum Finder.component")"
-APP_BUNDLE="$(locate_bundle "Standalone/Serum Finder.app")"
+VST3_BUNDLE="$(locate_bundle SerumFinder "VST3/Serum Finder.vst3")"
+AU_BUNDLE="$(locate_bundle SerumFinder "AU/Serum Finder.component")"
+APP_BUNDLE="$(locate_bundle SerumFinder "Standalone/Serum Finder.app")"
+CAPTURE_VST3_BUNDLE="$(locate_bundle SerumFinderCapture "VST3/Serum Finder Capture.vst3")"
+CAPTURE_AU_BUNDLE="$(locate_bundle SerumFinderCapture "AU/Serum Finder Capture.component")"
 
 echo "==> Stage 2: Signing plugin bundles (identity: ${CODESIGN_IDENTITY})"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${VST3_BUNDLE}"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${AU_BUNDLE}"
 codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
+codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${CAPTURE_VST3_BUNDLE}"
+codesign --force --deep --sign "${CODESIGN_IDENTITY}" "${CAPTURE_AU_BUNDLE}"
 
 echo "==> Stage 3: Packing payload & building SerumFinderSetup.app"
 cmake --build "${BUILD_DIR}" --config Release --target SerumFinderSetup --parallel "${JOBS}"
@@ -84,11 +89,15 @@ echo "==> Stage 4: Verifying bundles & architectures"
 codesign --verify --deep --strict "${VST3_BUNDLE}"
 codesign --verify --deep --strict "${AU_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
+codesign --verify --deep --strict "${CAPTURE_VST3_BUNDLE}"
+codesign --verify --deep --strict "${CAPTURE_AU_BUNDLE}"
 codesign --verify --deep --strict "${SETUP_APP}"
 
 lipo -info "${VST3_BUNDLE}/Contents/MacOS/Serum Finder"
 lipo -info "${AU_BUNDLE}/Contents/MacOS/Serum Finder"
 lipo -info "${APP_BUNDLE}/Contents/MacOS/Serum Finder"
+lipo -info "${CAPTURE_VST3_BUNDLE}/Contents/MacOS/Serum Finder Capture"
+lipo -info "${CAPTURE_AU_BUNDLE}/Contents/MacOS/Serum Finder Capture"
 lipo -info "${SETUP_APP}/Contents/MacOS/SerumFinderSetup"
 
 python3 - "${SETUP_APP}/Contents/Resources/payload.zip" <<'PY'
@@ -102,6 +111,8 @@ assert "server.py" in names, "missing server.py"
 assert any(n.startswith("Serum Finder.vst3/") for n in names), "missing VST3 in payload.zip"
 assert any(n.startswith("Serum Finder.component/") for n in names), "missing AU in payload.zip"
 assert any(n.startswith("Serum Finder.app/Contents/MacOS/") for n in names), "missing desktop app (Serum Finder.app) in payload.zip"
+assert any(n.startswith("Serum Finder Capture.vst3/Contents/MacOS/") for n in names), "missing Capture VST3 (macOS binary) in payload.zip"
+assert any(n.startswith("Serum Finder Capture.component/Contents/MacOS/") for n in names), "missing Capture AU in payload.zip"
 win = [n for n in names if "x86_64-win" in n or n.lower().endswith((".exe", ".dll", ".pdb", ".ico")) or n.lower().endswith("desktop.ini")]
 assert not win, f"Windows artifacts leaked into macOS payload.zip: {win[:10]}"
 assert any(n.startswith("Serum Finder.vst3/Contents/MacOS/") for n in names), "VST3 in payload.zip has no macOS binary"
@@ -114,6 +125,8 @@ mkdir -p "${OUT_DIR}"
 ditto "${SETUP_APP}" "${OUT_DIR}/SerumFinderSetup.app"
 ditto "${VST3_BUNDLE}" "${OUT_DIR}/Serum Finder.vst3"
 ditto "${AU_BUNDLE}" "${OUT_DIR}/Serum Finder.component"
+ditto "${CAPTURE_VST3_BUNDLE}" "${OUT_DIR}/Serum Finder Capture.vst3"
+ditto "${CAPTURE_AU_BUNDLE}" "${OUT_DIR}/Serum Finder Capture.component"
 
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/sf-dmg.XXXXXX")"
 trap 'rm -rf "$DMG_STAGE"' EXIT
@@ -151,7 +164,9 @@ Serum Finder for macOS
    Terminal and send the output with your bug report:
      /Applications/SerumFinderSetup.app/Contents/MacOS/SerumFinderSetup
 3. Follow the setup wizard to install Python 3.12 (3.10-3.14 on Apple Silicon; 3.10-3.12 on Intel) dependencies, Serum Finder.vst3,
-   Serum Finder.component (AU), and index your Serum 1 / Serum 2 presets.
+   Serum Finder.component (AU), Serum Finder Capture (VST3 + AU), and index your Serum 1 / Serum 2 presets.
+4. To search with a sound from your project: put "Serum Finder Capture" on the track or the master
+   bus, press Record in its window, play the sound, then press Stop.
 TXT
 
 DMG_PATH="${OUT_DIR}/SerumFinderSetup-macOS.dmg"

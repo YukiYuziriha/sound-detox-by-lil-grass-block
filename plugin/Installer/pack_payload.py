@@ -1,4 +1,4 @@
-"""Bundle VST3/AU, the desktop app, ONNX model, and Python backend into a zip payload for SerumFinderSetup."""
+"""Bundle VST3/AU (Serum Finder + Serum Finder Capture), the desktop app, ONNX model, and Python backend into a zip payload for SerumFinderSetup."""
 
 from __future__ import annotations
 
@@ -43,6 +43,8 @@ def main() -> int:
     ap.add_argument("--repo-root", type=Path, required=True)
     ap.add_argument("--vst3-dir", type=Path, required=True)
     ap.add_argument("--au-dir", type=Path, default=None)
+    ap.add_argument("--capture-vst3-dir", type=Path, default=None, help="'Serum Finder Capture.vst3' (audio effect)")
+    ap.add_argument("--capture-au-dir", type=Path, default=None, help="'Serum Finder Capture.component' (macOS)")
     ap.add_argument(
         "--app-path",
         type=Path,
@@ -66,6 +68,17 @@ def main() -> int:
         if not au.is_dir():
             raise FileNotFoundError(f"Missing AU component directory: {au}")
         _collect_bundle_entries(au, "Serum Finder.component", entries)
+
+    for opt, root_name in (
+        (args.capture_vst3_dir, "Serum Finder Capture.vst3"),
+        (args.capture_au_dir, "Serum Finder Capture.component"),
+    ):
+        if opt is None:
+            continue
+        bundle = opt.resolve()
+        if not bundle.is_dir():
+            raise FileNotFoundError(f"Missing capture plugin bundle: {bundle}")
+        _collect_bundle_entries(bundle, root_name, entries)
 
     if args.app_path is not None:
         app = args.app_path.resolve()

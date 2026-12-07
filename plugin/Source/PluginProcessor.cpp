@@ -2,9 +2,18 @@
 #include "PluginEditor.h"
 #include <cmath>
 
+// Instrument: stereo out only. Capture effect: input = output, audio passes through.
+juce::AudioProcessor::BusesProperties SerumFinderAudioProcessor::makeBusesProperties()
+{
+    if (isCapturePlugin)
+        return BusesProperties()
+            .withInput("Input", juce::AudioChannelSet::stereo(), true)
+            .withOutput("Output", juce::AudioChannelSet::stereo(), true);
+    return BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true);
+}
+
 SerumFinderAudioProcessor::SerumFinderAudioProcessor()
-    : AudioProcessor(BusesProperties()
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+    : AudioProcessor(makeBusesProperties())
 {
     formatManager.registerBasicFormats();
     previewMixBuffer.setSize(2, 1024, false, true, true);
@@ -27,6 +36,154 @@ void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
     smoothedPreviewGain.reset(currentSampleRate, 0.008);
     smoothedPreviewGain.setCurrentAndTargetValue(previewGain.load(std::memory_order_relaxed));
     transportSource.prepareToPlay(preparedBlockSize, currentSampleRate);
+
+    if (isCapturePlugin)
+        prepareCaptureBuffer(currentSampleRate, getTotalNumInputChannels());
+}
+
+void SerumFinderAudioProcessor::prepareCaptureBuffer(double sampleRate, int numInputChannels)
+{
+    const int capacity = static_cast<int>(std::ceil(sampleRate * kCaptureMaxSeconds));
+    const int channels = juce::jlimit(1, 2, numInputChannels);
+    const juce::ScopedLock sl(captureAllocLock);
+    // Hosts call prepareToPlay again on many occasions (transport start, buffer size change).
+    // Keep the recording unless the format really changed.
+    if (capacity == captureCapacity && channels == captureChannels.load(std::memory_order_relaxed)
+        && std::abs(sampleRate - captureSampleRate) < 1e-6)
+        return;
+    captureRecording.store(false, std::memory_order_release);
+    captureBuffer.setSize(channels, juce::jmax(1, capacity), false, true, false);
+    captureBuffer.clear();
+    capturePeakBucket = juce::jmax(1, juce::roundToInt(sampleRate / kCapturePeaksPerSecond));
+    capturePeaks.assign(static_cast<size_t>(capacity / capturePeakBucket + 2), 0.0f);
+    captureCapacity = capacity;
+    captureSampleRate = sampleRate;
+    captureChannels.store(channels, std::memory_order_relaxed);
+    captureWritten.store(0, std::memory_order_release);
+    capturePeakCount.store(0, std::memory_order_release);
+}
+
+// Audio thread: no locks, no allocations. Only prepareToPlay changes the buffer, and hosts never
+// call it while processBlock runs.
+void SerumFinderAudioProcessor::writeCapture(const juce::AudioBuffer<float>& buffer, int numInputChannels)
+{
+    if (!captureRecording.load(std::memory_order_acquire) || capturePaused.load(std::memory_order_relaxed))
+        return;
+    const int capacity = captureCapacity;
+    const int written = captureWritten.load(std::memory_order_acquire);
+    const int n = juce::jmin(buffer.getNumSamples(), capacity - written);
+    const int channels = juce::jmin(captureChannels.load(std::memory_order_relaxed), captureBuffer.getNumChannels());
+    if (n > 0 && channels > 0)
+    {
+        for (int c = 0; c < channels; ++c)
+        {
+            auto* dst = captureBuffer.getWritePointer(c) + written;
+            if (numInputChannels <= 0)
+                juce::FloatVectorOperations::clear(dst, n);
+            else
+                juce::FloatVectorOperations::copy(dst, buffer.getReadPointer(juce::jmin(c, numInputChannels - 1)), n);
+        }
+
+        // Live waveform: one peak per capturePeakBucket samples, absolute positions, so a
+        // restart (captureWritten back to 0) needs no extra state here.
+        const int bucket = capturePeakBucket;
+        const int maxPeaks = static_cast<int>(capturePeaks.size());
+        for (int pos = written; pos < written + n;)
+        {
+            const int idx = pos / bucket;
+            const int segEnd = juce::jmin(written + n, (idx + 1) * bucket);
+            float peak = 0.0f;
+            for (int c = 0; c < channels; ++c)
+            {
+                const auto range = juce::FloatVectorOperations::findMinAndMax(
+                    captureBuffer.getReadPointer(c) + pos, segEnd - pos);
+                peak = juce::jmax(peak, std::abs(range.getStart()), std::abs(range.getEnd()));
+            }
+            if (idx < maxPeaks)
+                capturePeaks[static_cast<size_t>(idx)] = (pos % bucket == 0) ? peak
+                                                                             : juce::jmax(capturePeaks[static_cast<size_t>(idx)], peak);
+            pos = segEnd;
+        }
+
+        int expected = written;
+        if (!captureWritten.compare_exchange_strong(expected, written + n, std::memory_order_acq_rel))
+            return;  // Record was pressed again while this block was written: drop the block
+        capturePeakCount.store((written + n) / bucket, std::memory_order_release);
+    }
+    if (written + n >= capacity)
+    {
+        captureRecording.store(false, std::memory_order_release);
+        captureStoppedByItself.store(true, std::memory_order_release);
+    }
+}
+
+bool SerumFinderAudioProcessor::startCaptureRecording()
+{
+    const juce::ScopedLock sl(captureAllocLock);
+    if (!isCapturePlugin || captureCapacity <= 0)
+        return false;
+    captureRecording.store(false, std::memory_order_release);
+    captureStoppedByItself.store(false, std::memory_order_relaxed);
+    capturePaused.store(false, std::memory_order_relaxed);
+    captureWritten.store(0, std::memory_order_release);
+    capturePeakCount.store(0, std::memory_order_release);
+    captureRecording.store(true, std::memory_order_release);
+    return true;
+}
+
+void SerumFinderAudioProcessor::stopCaptureRecording()
+{
+    captureRecording.store(false, std::memory_order_release);
+}
+
+bool SerumFinderAudioProcessor::isCaptureRecording() const
+{
+    return captureRecording.load(std::memory_order_acquire);
+}
+
+void SerumFinderAudioProcessor::setCapturePaused(bool shouldPause)
+{
+    capturePaused.store(shouldPause, std::memory_order_relaxed);
+}
+
+bool SerumFinderAudioProcessor::isCapturePaused() const
+{
+    return capturePaused.load(std::memory_order_relaxed);
+}
+
+bool SerumFinderAudioProcessor::takeCaptureStoppedByItself()
+{
+    return captureStoppedByItself.exchange(false, std::memory_order_acq_rel);
+}
+
+double SerumFinderAudioProcessor::getCaptureRecordedSeconds() const
+{
+    const double rate = captureSampleRate;
+    return rate > 0.0 ? captureWritten.load(std::memory_order_acquire) / rate : 0.0;
+}
+
+void SerumFinderAudioProcessor::appendCapturePeaks(std::vector<float>& out) const
+{
+    const juce::ScopedLock sl(captureAllocLock);
+    const int count = juce::jmin(capturePeakCount.load(std::memory_order_acquire), static_cast<int>(capturePeaks.size()));
+    if (static_cast<int>(out.size()) > count)
+        out.clear();  // a new recording started
+    for (int i = static_cast<int>(out.size()); i < count; ++i)
+        out.push_back(capturePeaks[static_cast<size_t>(i)]);
+}
+
+bool SerumFinderAudioProcessor::copyCapturedAudio(juce::AudioBuffer<float>& out, double& outSampleRate) const
+{
+    const juce::ScopedLock sl(captureAllocLock);
+    const int channels = juce::jmin(captureChannels.load(std::memory_order_relaxed), captureBuffer.getNumChannels());
+    const int frames = juce::jmin(captureWritten.load(std::memory_order_acquire), captureCapacity);
+    if (!isCapturePlugin || channels <= 0 || frames <= 0 || captureSampleRate <= 0.0)
+        return false;
+    out.setSize(channels, frames, false, false, false);
+    for (int c = 0; c < channels; ++c)
+        out.copyFrom(c, 0, captureBuffer, c, 0, frames);
+    outSampleRate = captureSampleRate;
+    return true;
 }
 
 void SerumFinderAudioProcessor::releaseResources()
@@ -37,7 +194,13 @@ void SerumFinderAudioProcessor::releaseResources()
 
 bool SerumFinderAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    const auto out = layouts.getMainOutputChannelSet();
+    if (!isCapturePlugin)
+        return out == juce::AudioChannelSet::stereo();
+    // Capture: mono or stereo, input = output (a pass-through insert)
+    if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
+        return false;
+    return layouts.getMainInputChannelSet() == out;
 }
 
 void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -47,13 +210,25 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
 
-    buffer.clear();
+    if (isCapturePlugin)
+    {
+        // Pass-through, no latency: record what came in, before the preview is mixed in, so
+        // previews never end up in a capture.
+        const int numIn = juce::jmin(getTotalNumInputChannels(), numChannels);
+        for (int ch = numIn; ch < numChannels; ++ch)
+            buffer.clear(ch, 0, numSamples);
+        writeCapture(buffer, numIn);
+    }
+    else
+    {
+        buffer.clear();
+    }
 
-    // Mix preview playback non-blockingly into stereo output
+    // Mix preview playback non-blockingly into the output (mono: both preview channels summed)
     const juce::ScopedTryLock tryLock(previewLock);
     if (tryLock.isLocked())
     {
-        if (previewPlayingFlag.load(std::memory_order_acquire) && transportSource.isPlaying() && numChannels >= 2)
+        if (previewPlayingFlag.load(std::memory_order_acquire) && transportSource.isPlaying() && numChannels >= 1)
         {
             smoothedPreviewGain.setTargetValue(previewGain.load(std::memory_order_relaxed));
             // Hosts may send blocks larger than announced in prepareToPlay: mix in slices
@@ -65,8 +240,16 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
                 juce::AudioSourceChannelInfo info(&previewMixBuffer, 0, n);
                 transportSource.getNextAudioBlock(info);
                 smoothedPreviewGain.applyGain(previewMixBuffer, n);
-                for (int ch = 0; ch < 2; ++ch)
-                    buffer.addFrom(ch, start, previewMixBuffer, ch, 0, n, 1.0f);
+                if (numChannels >= 2)
+                {
+                    for (int ch = 0; ch < 2; ++ch)
+                        buffer.addFrom(ch, start, previewMixBuffer, ch, 0, n, 1.0f);
+                }
+                else
+                {
+                    buffer.addFrom(0, start, previewMixBuffer, 0, 0, n, 0.5f);
+                    buffer.addFrom(0, start, previewMixBuffer, 1, 0, n, 0.5f);
+                }
             }
 
             if (transportSource.hasStreamFinished() || !transportSource.isPlaying())

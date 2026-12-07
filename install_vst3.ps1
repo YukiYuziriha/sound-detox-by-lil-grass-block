@@ -6,7 +6,8 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildRoot = Join-Path $ProjectRoot "plugin\build"
 $Bundles = @(
-    (Join-Path $BuildRoot "SerumFinder_artefacts\Release\VST3\Serum Finder.vst3")
+    (Join-Path $BuildRoot "SerumFinder_artefacts\Release\VST3\Serum Finder.vst3"),
+    (Join-Path $BuildRoot "SerumFinderCapture_artefacts\Release\VST3\Serum Finder Capture.vst3")
 )
 
 foreach ($b in $Bundles) {

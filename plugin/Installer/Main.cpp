@@ -41,7 +41,14 @@ juce::String withThousands(int n)
     return s;
 }
 
-const juce::StringArray kPluginBundleNames { "Serum Finder.vst3" };
+// Instrument + capture effect ("Serum Finder Capture": mixer insert / master bus). Both are
+// installed, updated and removed together.
+const juce::StringArray kPluginBundleNames { "Serum Finder.vst3", "Serum Finder Capture.vst3" };
+const juce::StringArray kAuBundleNames { "Serum Finder.component", "Serum Finder Capture.component" };
+// Everything in the payload that is unpacked to a staging folder and swapped in as a whole.
+const juce::StringArray kPayloadBundleNames { "Serum Finder.vst3", "Serum Finder Capture.vst3",
+                                              "Serum Finder.component", "Serum Finder Capture.component",
+                                              "Serum Finder.app" };
 const juce::StringArray kLegacyBundleNames { "Serum Finder FX.vst3" };  // removed effect, cleaned up on install
 
 struct PresetFolder
@@ -66,6 +73,8 @@ struct DetectedEnv
     juce::File projectRoot;
     juce::File synthVst3;
     juce::File synthAu;
+    juce::File captureVst3;  // "Serum Finder Capture.vst3"; may be missing in old dev builds
+    juce::File captureAu;
     juce::File desktopApp;  // Standalone build: "Serum Finder.exe" / "Serum Finder.app"; may be missing
 #if JUCE_MAC
     juce::String defaultVst3Dir { "/Library/Audio/Plug-Ins/VST3" };
@@ -152,32 +161,40 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             embeddedVersion = s->readEntireStreamAsString().trim();
     }
 
-    bool zipHasAu = false, zipHasApp = false;
+    // Bundle the entry belongs to ("Serum Finder Capture.vst3", ...), empty for loose files.
+    auto bundleOfEntry = [](const juce::String& filename) -> juce::String {
+        for (const auto& b : kPayloadBundleNames)
+            if (filename.startsWith(b + "/") || filename.startsWith(b + "\\"))
+                return b;
+        return {};
+    };
+
+    juce::StringArray zipBundles;
+    bool zipHasApp = false;
     for (int i = 0; i < zip.getNumEntries(); ++i)
     {
         if (const auto* e = zip.getEntry(i); e != nullptr)
         {
-            zipHasAu = zipHasAu || e->filename.startsWith("Serum Finder.component/");
+            if (const auto b = bundleOfEntry(e->filename); b.isNotEmpty())
+                zipBundles.addIfNotAlreadyThere(b);
             zipHasApp = zipHasApp || e->filename.startsWith(kDesktopAppName);
         }
     }
 
     const auto installedVersionFile = targetDir.getChildFile("payload_version.txt");
-    const bool alreadyUpToDate = embeddedVersion.isNotEmpty()
+    bool alreadyUpToDate = embeddedVersion.isNotEmpty()
         && installedVersionFile.existsAsFile()
         && installedVersionFile.loadFileAsString().trim() == embeddedVersion
         && isRepoRoot(targetDir)
         && targetDir.getChildFile("Serum Finder.vst3").isDirectory()
-        && (!zipHasAu || targetDir.getChildFile("Serum Finder.component").isDirectory())
         && (!zipHasApp || targetDir.getChildFile(kDesktopAppName).exists());
+    for (const auto& b : zipBundles)
+        alreadyUpToDate = alreadyUpToDate && targetDir.getChildFile(b).isDirectory();
     if (alreadyUpToDate)
     {
 #if JUCE_MAC
-        fixMacBundlePermissions(targetDir.getChildFile("Serum Finder.vst3"));
-        if (zipHasAu)
-            fixMacBundlePermissions(targetDir.getChildFile("Serum Finder.component"));
-        if (zipHasApp)
-            fixMacBundlePermissions(targetDir.getChildFile(kDesktopAppName));
+        for (const auto& b : zipBundles)
+            fixMacBundlePermissions(targetDir.getChildFile(b));
 #endif
         return true;
     }
@@ -203,13 +220,7 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         if (i == verIdx)
             continue;  // written last only after everything else succeeded
         const auto* entry = zip.getEntry(i);
-        const bool isBundleEntry = entry != nullptr
-            && (entry->filename.startsWith("Serum Finder.vst3/")
-                || entry->filename.startsWith("Serum Finder.vst3\\")
-                || entry->filename.startsWith("Serum Finder.component/")
-                || entry->filename.startsWith("Serum Finder.component\\")
-                || entry->filename.startsWith("Serum Finder.app/")
-                || entry->filename.startsWith("Serum Finder.app\\"));
+        const bool isBundleEntry = entry != nullptr && bundleOfEntry(entry->filename).isNotEmpty();
         const auto resUnpack = zip.uncompressEntry(i, isBundleEntry ? stageDir : targetDir, true);
         if (resUnpack.failed())
         {
@@ -249,11 +260,13 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         return true;
     };
 
-    if (!swapStagedBundle("Serum Finder.vst3") || !swapStagedBundle("Serum Finder.component")
-        || !swapStagedBundle("Serum Finder.app"))
+    for (const auto& b : kPayloadBundleNames)
     {
-        stageDir.deleteRecursively();
-        return false;
+        if (!swapStagedBundle(b))
+        {
+            stageDir.deleteRecursively();
+            return false;
+        }
     }
     stageDir.deleteRecursively();
 
@@ -371,6 +384,20 @@ DetectedEnv detectEnvironment()
                            localDir.getChildFile("Serum Finder.component") })
         if (c.exists()) { env.synthAu = c; break; }
 
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinderCapture_artefacts/Release/VST3/Serum Finder Capture.vst3"),
+                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinderCapture_artefacts/VST3/Serum Finder Capture.vst3"),
+                           env.projectRoot.getChildFile("plugin/build/SerumFinderCapture_artefacts/Release/VST3/Serum Finder Capture.vst3"),
+                           env.projectRoot.getChildFile("Serum Finder Capture.vst3"),
+                           localDir.getChildFile("Serum Finder Capture.vst3") })
+        if (c.exists()) { env.captureVst3 = c; break; }
+
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinderCapture_artefacts/Release/AU/Serum Finder Capture.component"),
+                           env.projectRoot.getChildFile("plugin/build-macos/SerumFinderCapture_artefacts/AU/Serum Finder Capture.component"),
+                           env.projectRoot.getChildFile("plugin/build/SerumFinderCapture_artefacts/Release/AU/Serum Finder Capture.component"),
+                           env.projectRoot.getChildFile("Serum Finder Capture.component"),
+                           localDir.getChildFile("Serum Finder Capture.component") })
+        if (c.exists()) { env.captureAu = c; break; }
+
     for (const auto& c : { env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Release/Standalone/Serum Finder.app"),
                            env.projectRoot.getChildFile("plugin/build-macos/SerumFinder_artefacts/Standalone/Serum Finder.app"),
                            env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/Standalone/Serum Finder.app"),
@@ -417,6 +444,10 @@ DetectedEnv detectEnvironment()
     auto synthInLocal = localDir.getChildFile("Serum Finder.vst3");
     env.synthVst3 = synthInBuild.exists() ? synthInBuild
                   : (synthInRoot.exists() ? synthInRoot : synthInLocal);
+    for (const auto& c : { env.projectRoot.getChildFile("plugin/build/SerumFinderCapture_artefacts/Release/VST3/Serum Finder Capture.vst3"),
+                           env.projectRoot.getChildFile("Serum Finder Capture.vst3"),
+                           localDir.getChildFile("Serum Finder Capture.vst3") })
+        if (c.exists()) { env.captureVst3 = c; break; }
     // Built app in a dev checkout; "Serum Finder.exe" in the root comes from the unpacked payload.
     for (const auto& c : { env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/Standalone/Serum Finder.exe"),
                            env.projectRoot.getChildFile("Serum Finder.exe") })
@@ -625,7 +656,7 @@ bool runElevatedBatchScript(const juce::String& batchBody, juce::String& outErro
     batFile.deleteFile();
     if (exitCode == 2)
     {
-        outError = "Serum Finder.vst3 is in use. Please close your DAW and try again.";
+        outError = "The Serum Finder plugins are in use. Please close your DAW and try again.";
         return false;
     }
     if (exitCode != 0)
@@ -871,9 +902,9 @@ juce::String formatInUseMessage(const juce::File& targetVst3Dir)
         juce::StringArray names;
         for (const auto& p : procs)
             names.addIfNotAlreadyThere(p.name, true);
-        return "Serum Finder.vst3 is in use by " + names.joinIntoString(", ") + ". Close it or click Force close.";
+        return "The Serum Finder plugins are in use by " + names.joinIntoString(", ") + ". Close it or click Force close.";
     }
-    return "Serum Finder.vst3 is in use. Close your DAW or click Force close.";
+    return "The Serum Finder plugins are in use. Close your DAW or click Force close.";
 }
 
 // Stops the Serum Finder backend/indexer Python processes of this install and returns their names.
@@ -1269,12 +1300,142 @@ juce::String uninstallDesktopApp()
 #endif
 }
 
-bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::String& s1Plugin,
-                    const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders, juce::String& outMessage,
-                    bool allowDefenderCfa = true, bool* outInUse = nullptr)
+// Where "Serum Finder Capture" (the mixer effect) was installed last time; setup offers it again.
+// Empty when it has never been installed or went into the instrument's VST3 folder.
+juce::File installSettingsFile() { return appDataDir().getChildFile("install.json"); }
+
+juce::String loadSavedCaptureDir()
+{
+    auto v = juce::JSON::parse(installSettingsFile());
+    if (auto* obj = v.getDynamicObject())
+        return obj->getProperty("capture_vst3_dir").toString();
+    return {};
+}
+
+void saveCaptureDir(const juce::File& dir)
+{
+    auto f = installSettingsFile();
+    f.getParentDirectory().createDirectory();
+    auto v = juce::JSON::parse(f);
+    auto* obj = v.getDynamicObject();
+    if (obj == nullptr)
+        v = juce::var(obj = new juce::DynamicObject());
+    obj->setProperty("capture_vst3_dir", dir.getFullPathName());
+    f.replaceWithText(juce::JSON::toString(v, false));
+}
+
+// One folder: bundles to remove first, then bundles to copy in.
+struct BundleJob
+{
+    juce::File dir;
+    juce::Array<juce::File> sources;
+    juce::StringArray removeNames;
+};
+
+const juce::String kCaptureVst3Name { "Serum Finder Capture.vst3" };
+const juce::String kCaptureAuName { "Serum Finder Capture.component" };
+
+// The instrument goes to vst3Dir; the capture effect to captureDir (may be the same folder). A
+// capture copy left in the other folder is removed, so a DAW never lists it twice.
+juce::Array<BundleJob> makeInstallJobs(const DetectedEnv& env, const juce::File& vst3Dir, const juce::File& captureDir)
+{
+    juce::Array<BundleJob> jobs;
+    const bool sameVst3 = captureDir == juce::File() || captureDir == vst3Dir;
+    const bool haveCapture = env.captureVst3.exists();
+
+    BundleJob mainVst3 { vst3Dir, { env.synthVst3 }, kPluginBundleNames };
+    mainVst3.removeNames.addArray(kLegacyBundleNames);
+    if (haveCapture && sameVst3)
+        mainVst3.sources.add(env.captureVst3);
+    jobs.add(mainVst3);
+    if (haveCapture && !sameVst3)
+        jobs.add({ captureDir, { env.captureVst3 }, { kCaptureVst3Name } });
+#if JUCE_MAC
+    const auto auDir = resolveAuDirForVst3Dir(vst3Dir);
+    const auto captureAuDir = resolveAuDirForVst3Dir(sameVst3 ? vst3Dir : captureDir);
+    const bool sameAu = auDir == captureAuDir;
+    BundleJob mainAu { auDir, {}, kAuBundleNames };
+    if (env.synthAu.exists())
+        mainAu.sources.add(env.synthAu);
+    if (env.captureAu.exists() && sameAu)
+        mainAu.sources.add(env.captureAu);
+    if (!mainAu.sources.isEmpty())
+        jobs.add(mainAu);
+    if (env.captureAu.exists() && !sameAu)
+        jobs.add({ captureAuDir, { env.captureAu }, { kCaptureAuName } });
+#endif
+    return jobs;
+}
+
+juce::Array<BundleJob> makeUninstallJobs(const juce::File& vst3Dir, const juce::File& captureDir)
+{
+    juce::Array<BundleJob> jobs;
+    BundleJob mainVst3 { vst3Dir, {}, kPluginBundleNames };
+    mainVst3.removeNames.addArray(kLegacyBundleNames);
+    jobs.add(mainVst3);
+    const bool sameVst3 = captureDir == juce::File() || captureDir == vst3Dir;
+    if (!sameVst3)
+        jobs.add({ captureDir, {}, { kCaptureVst3Name } });
+#if JUCE_MAC
+    const auto auDir = resolveAuDirForVst3Dir(vst3Dir);
+    jobs.add({ auDir, {}, kAuBundleNames });
+    if (!sameVst3 && resolveAuDirForVst3Dir(captureDir) != auDir)
+        jobs.add({ resolveAuDirForVst3Dir(captureDir), {}, { kCaptureAuName } });
+#endif
+    return jobs;
+}
+
+// Runs every job; on macOS one administrator prompt covers all folders that need it.
+bool runBundleJobs(const juce::Array<BundleJob>& jobs, juce::String& outError, const juce::String& firstExtraElevated,
+                   bool* outInUse)
+{
+#if JUCE_MAC
+    juce::ignoreUnused(firstExtraElevated);
+    bool allWritable = true;
+    for (const auto& j : jobs)
+        allWritable = allWritable && isDirectoryDirectlyWritable(j.dir);
+    if (allWritable)
+    {
+        for (const auto& j : jobs)
+            if (!syncBundles(j.dir, j.sources, j.removeNames, outError, {}, outInUse))
+                return false;
+        return true;
+    }
+    juce::String sh;
+    for (const auto& j : jobs)
+    {
+        sh << "mkdir -p " << shellSingleQuote(j.dir.getFullPathName()) << "\n";
+        for (const auto& n : j.removeNames)
+            sh << "rm -rf " << shellSingleQuote(j.dir.getChildFile(n).getFullPathName()) << "\n";
+        for (const auto& src : j.sources)
+        {
+            const auto dst = j.dir.getChildFile(src.getFileName()).getFullPathName();
+            sh << "/usr/bin/ditto " << shellSingleQuote(src.getFullPathName()) << " " << shellSingleQuote(dst) << "\n";
+            sh << "/bin/chmod -R a+rX " << shellSingleQuote(dst) << "\n";
+            sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dst) << " >/dev/null 2>&1 || true\n";
+        }
+    }
+    return runElevatedShellScript(sh, outError);
+#else
+    for (int i = 0; i < jobs.size(); ++i)
+        if (!syncBundles(jobs[i].dir, jobs[i].sources, jobs[i].removeNames, outError,
+                         i == 0 ? firstExtraElevated : juce::String(), outInUse))
+            return false;
+    return true;
+#endif
+}
+
+bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, const juce::File& captureVst3Dir,
+                    const juce::String& s1Plugin, const juce::String& s2Plugin, const juce::Array<PresetFolder>& folders,
+                    juce::String& outMessage, bool allowDefenderCfa = true, bool* outInUse = nullptr)
 {
     if (outInUse != nullptr)
         *outInUse = false;
+#if !JUCE_WINDOWS && !JUCE_MAC
+    juce::ignoreUnused(env, targetVst3Dir, captureVst3Dir, s1Plugin, s2Plugin, folders, allowDefenderCfa);
+    outMessage = "Install is only supported on Windows and macOS.";
+    return false;
+#else
     if (env.extractError.isNotEmpty())
     {
         outMessage = env.extractError;
@@ -1296,154 +1457,80 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
     // The plugin restarts the backend on demand, now from this build's server.py.
     stopBackendProcesses(env.projectRoot);
 
-    juce::StringArray removeNames(kPluginBundleNames);
-    removeNames.addArray(kLegacyBundleNames);
+    const auto jobs = makeInstallJobs(env, targetVst3Dir, captureVst3Dir);
 #if JUCE_WINDOWS
     const juce::String cfaCmd = allowDefenderCfa ? buildDefenderCfaBatchLine(env.projectRoot) : juce::String();
-    if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, cfaCmd, outInUse))
+#else
+    juce::ignoreUnused(allowDefenderCfa);
+    const juce::String cfaCmd;
+#endif
+    if (!runBundleJobs(jobs, err, cfaCmd, outInUse))
     {
         outMessage = err;
         return false;
     }
-    for (const auto& n : kPluginBundleNames)
-        if (!targetVst3Dir.getChildFile(n).exists())
-        {
-            outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
-            return false;
-        }
-    outMessage = "Installed to " + targetVst3Dir.getFullPathName() + u8(" \xc2\xb7 ") + installDesktopApp(env);
-    return true;
-#elif JUCE_MAC
-    juce::ignoreUnused(allowDefenderCfa);
-    const auto auDir = resolveAuDirForVst3Dir(targetVst3Dir);
-    const bool haveAu = env.synthAu.exists();
-    const bool vst3Writable = isDirectoryDirectlyWritable(targetVst3Dir);
-    const bool auWritable = !haveAu || isDirectoryDirectlyWritable(auDir);
+    juce::StringArray dirs;
+    for (const auto& j : jobs)
+    {
+        for (const auto& src : j.sources)
+            if (!j.dir.getChildFile(src.getFileName()).exists())
+            {
+                outMessage = "Verification failed: " + j.dir.getChildFile(src.getFileName()).getFullPathName()
+                             + " not found after install.";
+                return false;
+            }
+        if (!j.sources.isEmpty())
+            dirs.addIfNotAlreadyThere(j.dir.getFullPathName());
+    }
+    if (env.captureVst3.exists())
+        saveCaptureDir(captureVst3Dir == juce::File() ? targetVst3Dir : captureVst3Dir);
 
-    if (vst3Writable && auWritable)
-    {
-        if (!syncBundles(targetVst3Dir, { env.synthVst3 }, removeNames, err, {}, outInUse))
-        {
-            outMessage = err;
-            return false;
-        }
-        if (haveAu && !syncBundles(auDir, { env.synthAu }, { "Serum Finder.component" }, err, {}, outInUse))
-        {
-            outMessage = err;
-            return false;
-        }
-    }
-    else
-    {
-        juce::String sh;
-        sh << "mkdir -p " << shellSingleQuote(targetVst3Dir.getFullPathName()) << "\n";
-        for (const auto& n : removeNames)
-            sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
-        const auto dstVst3 = targetVst3Dir.getChildFile(env.synthVst3.getFileName()).getFullPathName();
-        sh << "/usr/bin/ditto " << shellSingleQuote(env.synthVst3.getFullPathName()) << " " << shellSingleQuote(dstVst3) << "\n";
-        sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstVst3) << "\n";
-        sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstVst3) << " >/dev/null 2>&1 || true\n";
-        if (haveAu)
-        {
-            sh << "mkdir -p " << shellSingleQuote(auDir.getFullPathName()) << "\n";
-            const auto dstAu = auDir.getChildFile(env.synthAu.getFileName()).getFullPathName();
-            sh << "rm -rf " << shellSingleQuote(dstAu) << "\n";
-            sh << "/usr/bin/ditto " << shellSingleQuote(env.synthAu.getFullPathName()) << " " << shellSingleQuote(dstAu) << "\n";
-            sh << "/bin/chmod -R a+rX " << shellSingleQuote(dstAu) << "\n";
-            sh << "/usr/bin/xattr -dr com.apple.quarantine " << shellSingleQuote(dstAu) << " >/dev/null 2>&1 || true\n";
-        }
-        if (!runElevatedShellScript(sh, err))
-        {
-            outMessage = err;
-            return false;
-        }
-    }
-
-    for (const auto& n : kPluginBundleNames)
-        if (!targetVst3Dir.getChildFile(n).exists())
-        {
-            outMessage = "Verification failed: " + targetVst3Dir.getChildFile(n).getFullPathName() + " not found after install.";
-            return false;
-        }
-    if (haveAu && !auDir.getChildFile("Serum Finder.component").exists())
-    {
-        outMessage = "Verification failed: " + auDir.getChildFile("Serum Finder.component").getFullPathName() + " not found after install.";
-        return false;
-    }
-    outMessage = (haveAu
-        ? ("Installed VST3 to " + targetVst3Dir.getFullPathName() + " and AU to " + auDir.getFullPathName())
-        : ("Installed to " + targetVst3Dir.getFullPathName()))
-        + u8(" \xc2\xb7 ") + installDesktopApp(env);
+    outMessage = "Installed to " + dirs.joinIntoString(", ")
+                 + (env.captureVst3.exists() ? juce::String() : u8(" \xc2\xb7 Serum Finder Capture not in this build"))
+                 + u8(" \xc2\xb7 ") + installDesktopApp(env);
     return true;
-#else
-    juce::ignoreUnused(allowDefenderCfa);
-    outMessage = "Install is only supported on Windows and macOS.";
-    return false;
 #endif
 }
 
-bool performUninstall(const juce::File& targetVst3Dir, juce::String& outMessage, bool* outInUse = nullptr)
+bool performUninstall(const juce::File& targetVst3Dir, const juce::File& captureVst3Dir, juce::String& outMessage,
+                      bool* outInUse = nullptr)
 {
     if (outInUse != nullptr)
         *outInUse = false;
-    juce::StringArray names(kPluginBundleNames);
-    names.addArray(kLegacyBundleNames);
-#if JUCE_MAC
-    const auto auDir = resolveAuDirForVst3Dir(targetVst3Dir);
-    const auto auBundle = auDir.getChildFile("Serum Finder.component");
-    const bool removeAu = auBundle.exists();
-    const bool vst3Writable = isDirectoryDirectlyWritable(targetVst3Dir);
-    const bool auWritable = !removeAu || isDirectoryDirectlyWritable(auDir);
-
-    if (vst3Writable && auWritable)
+    // Only folders that still hold something: no administrator prompt for an empty folder.
+    juce::Array<BundleJob> jobs;
+    for (const auto& j : makeUninstallJobs(targetVst3Dir, captureVst3Dir))
     {
-        if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
-            return false;
-        if (removeAu && !syncBundles(auDir, {}, { "Serum Finder.component" }, outMessage, {}, outInUse))
-            return false;
+        bool any = false;
+        for (const auto& n : j.removeNames)
+            any = any || j.dir.getChildFile(n).exists();
+        if (any)
+            jobs.add(j);
     }
-    else
-    {
-        juce::String sh;
-        for (const auto& n : names)
-            sh << "rm -rf " << shellSingleQuote(targetVst3Dir.getChildFile(n).getFullPathName()) << "\n";
-        if (removeAu)
-            sh << "rm -rf " << shellSingleQuote(auBundle.getFullPathName()) << "\n";
-        if (!runElevatedShellScript(sh, outMessage))
-            return false;
-    }
-    for (const auto& n : names)
-        if (targetVst3Dir.getChildFile(n).exists())
-        {
-            outMessage = "Failed to remove " + targetVst3Dir.getChildFile(n).getFullPathName() + ".";
-            return false;
-        }
-    if (auBundle.exists())
-    {
-        outMessage = "Failed to remove " + auBundle.getFullPathName() + ".";
+    if (!runBundleJobs(jobs, outMessage, {}, outInUse))
         return false;
-    }
-    outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName()
-                 + (removeAu ? (" and " + auDir.getFullPathName()) : juce::String()) + ".";
-    if (const auto appNote = uninstallDesktopApp(); appNote.isNotEmpty())
-        outMessage << "\n" << appNote;
-    return true;
+    juce::StringArray dirs;
+    for (const auto& j : jobs)
+    {
+        for (const auto& n : j.removeNames)
+            if (j.dir.getChildFile(n).exists())
+            {
+#if JUCE_WINDOWS
+                if (outInUse != nullptr)
+                    *outInUse = true;
+                outMessage = formatInUseMessage(j.dir);
 #else
-    if (!syncBundles(targetVst3Dir, {}, names, outMessage, {}, outInUse))
-        return false;
-    for (const auto& n : names)
-        if (targetVst3Dir.getChildFile(n).exists())
-        {
-            if (outInUse != nullptr)
-                *outInUse = true;
-            outMessage = formatInUseMessage(targetVst3Dir);
-            return false;
-        }
-    outMessage = "Serum Finder was removed from " + targetVst3Dir.getFullPathName() + ".";
+                outMessage = "Failed to remove " + j.dir.getChildFile(n).getFullPathName() + ".";
+#endif
+                return false;
+            }
+        dirs.addIfNotAlreadyThere(j.dir.getFullPathName());
+    }
+    outMessage = dirs.isEmpty() ? juce::String("Serum Finder plugins were not found in " + targetVst3Dir.getFullPathName() + ".")
+                                : ("Serum Finder was removed from " + dirs.joinIntoString(", ") + ".");
     if (const auto appNote = uninstallDesktopApp(); appNote.isNotEmpty())
         outMessage << "\n" << appNote;
     return true;
-#endif
 }
 
 // Runs `python index_library.py --json-progress` and reports parsed progress lines.
@@ -2463,6 +2550,11 @@ public:
         s1Row.setPath(env.s1Plugin);
         s2Row.setPath(env.s2Plugin);
         vst3Row.setPath(env.defaultVst3Dir);
+        // Capture effect: the folder used last time, else the instrument's VST3 folder.
+        {
+            const auto saved = loadSavedCaptureDir();
+            captureRow.setPath(saved.isNotEmpty() ? saved : env.defaultVst3Dir);
+        }
 #if JUCE_MAC
         s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum.vst or Serum.vst3)", "*.vst;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
         s2Row.onChange = [this] { choose(false, "Select Serum 2 (Serum2.vst3)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
@@ -2471,12 +2563,21 @@ public:
         s2Row.onChange = [this] { choose(true, "Select the Serum2.vst3 folder", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
 #endif
         vst3Row.onChange = [this] {
-            choose(true, "Select the VST3 plugin folder", {}, [this](juce::File f) {
+            choose(true, "Select the VST3 folder for Serum Finder (instrument)", {}, [this](juce::File f) {
+                // The capture effect follows the instrument unless it was put somewhere else.
+                if (captureRow.getPath() == vst3Row.getPath())
+                    captureRow.setPath(f.getFullPathName());
                 vst3Row.setPath(f.getFullPathName());
                 refreshInUseWarning();
             });
         };
-        for (auto* c : { &s1Row, &s2Row, &vst3Row })
+        captureRow.onChange = [this] {
+            choose(true, "Select the VST3 folder for Serum Finder Capture (mixer effect)", {}, [this](juce::File f) {
+                captureRow.setPath(f.getFullPathName());
+                refreshInUseWarning();
+            });
+        };
+        for (auto* c : { &s1Row, &s2Row, &vst3Row, &captureRow })
             addAndMakeVisible(c);
 
         folderList.setModel(this);
@@ -2500,7 +2601,7 @@ public:
         addAndMakeVisible(errorLabel);
 
         styleButton(forceCloseBtn, sf::kDanger);
-        forceCloseBtn.setTooltip("Force-close any DAW or background Serum Finder process locking Serum Finder.vst3");
+        forceCloseBtn.setTooltip("Force-close any DAW or background Serum Finder process locking the Serum Finder plugins");
         forceCloseBtn.onClick = [this] { handleForceClose(); };
         addChildComponent(forceCloseBtn);
 
@@ -2534,6 +2635,16 @@ public:
     juce::String s1Plugin() const { return s1Row.getPath(); }
     juce::String s2Plugin() const { return s2Row.getPath(); }
     juce::File vst3Dir() const { return juce::File(vst3Row.getPath()); }
+    juce::File captureDir() const
+    {
+        return captureRow.getPath().isNotEmpty() ? juce::File(captureRow.getPath()) : vst3Dir();
+    }
+    juce::Array<juce::File> installDirs() const
+    {
+        juce::Array<juce::File> dirs { vst3Dir() };
+        dirs.addIfNotAlreadyThere(captureDir());
+        return dirs;
+    }
     const juce::Array<PresetFolder>& folders() const { return env.folders; }
     int totalPresets() const { return total; }
     bool allowDefenderCfa() const
@@ -2590,9 +2701,9 @@ public:
         drawSectionTitle(g, p, pluginsTitle, "Serum plugins", "presets are rendered through these");
         drawSectionTitle(g, p, foldersTitle, "Preset folders", "every preset in them becomes searchable");
 #if JUCE_MAC
-        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folder (AU for Logic Pro is installed automatically)");
+        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folders (AU for Logic Pro goes to the matching Components folder)");
 #else
-        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folder (works in FL Studio, Ableton, Reaper, Cubase, Studio One & other DAWs)");
+        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folders: the instrument, and Capture (effect for a track or the master)");
 #endif
         if (env.folders.isEmpty())
         {
@@ -2638,6 +2749,7 @@ public:
         cfaToggle.setBounds(r.removeFromBottom(24));
         r.removeFromBottom(6);
 #endif
+        captureRow.setBounds(r.removeFromBottom(34));
         destTitle = r.removeFromBottom(34);
         vst3Row.setBounds(destTitle);
         destTitle = r.removeFromBottom(24);
@@ -2769,10 +2881,13 @@ private:
 
     void refreshInUseWarning()
     {
-        const auto procs = findLockingProcesses(vst3Dir());
-        if (!procs.isEmpty())
-            showError(formatInUseMessage(vst3Dir()), true);
-        else if (forceCloseBtn.isVisible())
+        for (const auto& dir : installDirs())
+            if (!findLockingProcesses(dir).isEmpty())
+            {
+                showError(formatInUseMessage(dir), true);
+                return;
+            }
+        if (forceCloseBtn.isVisible())
             clearError();
     }
 
@@ -2780,11 +2895,19 @@ private:
     {
         forceCloseBtn.setEnabled(false);
         juce::String summary;
-        const bool ok = forceCloseLockingProcesses(vst3Dir(), env.projectRoot, summary);
+        bool ok = true;
+        for (const auto& dir : installDirs())
+        {
+            juce::String part;
+            ok = forceCloseLockingProcesses(dir, env.projectRoot, part) && ok;
+            if (part.isNotEmpty() && !summary.contains(part))
+                summary << (summary.isEmpty() ? "" : " ") << part;
+        }
         showStatus(summary, ok);
     }
 
-    PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "VST3 folder", true };
+    PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "Instrument", true },
+        captureRow { "Capture (FX)", true };
     juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::ListBox folderList;
     juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
@@ -3072,6 +3195,7 @@ public:
             "Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
 #endif
             "Drop any sample into it and drag a matching preset straight into Serum.",
+            "Sound in your mix? Put \"Serum Finder Capture\" on it and press Record.",
 #if JUCE_MAC
             "No DAW open? Start the Serum Finder app from Applications or Launchpad."
 #else
@@ -3480,7 +3604,7 @@ private:
         setup.setBusy(true);
         juce::String msg;
         bool inUse = false;
-        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg, setup.allowDefenderCfa(), &inUse);
+        const bool ok = performInstall(setup.env, setup.vst3Dir(), setup.captureDir(), setup.s1Plugin(), setup.s2Plugin(), setup.folders(), msg, setup.allowDefenderCfa(), &inUse);
         setup.setBusy(false);
         if (!ok)
         {
@@ -3497,7 +3621,7 @@ private:
     {
         juce::String msg;
         bool inUse = false;
-        const bool ok = performUninstall(setup.vst3Dir(), msg, &inUse);
+        const bool ok = performUninstall(setup.vst3Dir(), setup.captureDir(), msg, &inUse);
         if (!ok && inUse)
         {
             setup.showError(msg, true);
@@ -3689,11 +3813,18 @@ public:
             auto env = detectEnvironment();
             mergeExistingConfig(env);
             juce::String vst3Dir = env.defaultVst3Dir;
+            juce::String captureDir;
             for (int i = 0; i < tokens.size() - 1; ++i)
+            {
                 if (tokens[i] == "--vst3-dir")
                     vst3Dir = tokens[i + 1].unquoted();
+                else if (tokens[i] == "--capture-dir")
+                    captureDir = tokens[i + 1].unquoted();
+            }
+            if (captureDir.isEmpty())
+                captureDir = vst3Dir;
             juce::String msg;
-            const bool ok = performInstall(env, juce::File(vst3Dir), env.s1Plugin, env.s2Plugin, env.folders, msg);
+            const bool ok = performInstall(env, juce::File(vst3Dir), juce::File(captureDir), env.s1Plugin, env.s2Plugin, env.folders, msg);
             std::printf("%s\n", msg.toRawUTF8());
             setApplicationReturnValue(ok ? 0 : 1);
             quit();

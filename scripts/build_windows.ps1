@@ -1,4 +1,4 @@
-# Rebuild Serum Finder.vst3 + SerumFinderSetup.exe locally on Windows and verify the embedded payload.
+# Rebuild Serum Finder.vst3, Serum Finder Capture.vst3 + SerumFinderSetup.exe locally on Windows and verify the embedded payload.
 # Outputs land in the project root (git-ignored) for local testing only; GitHub Actions builds the released installers.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
@@ -23,7 +23,7 @@ if (-not (Test-Path 'plugin/build/CMakeCache.txt')) {
     if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
 }
 
-& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinder_Standalone SerumFinderSetup --parallel
+& $cmake --build plugin/build --config Release --target SerumFinder_VST3 SerumFinderCapture_VST3 SerumFinder_Standalone SerumFinderSetup --parallel
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 
 $py = Join-Path $repo '.venv/Scripts/python.exe'
@@ -38,8 +38,9 @@ with zipfile.ZipFile("plugin/build/payload.zip") as zf:
 for req in ("payload_version.txt", "models/timbre_encoder_v2.onnx", "server.py"):
     assert req in names, f"payload.zip missing {req}"
 assert any(n.startswith("Serum Finder.vst3/Contents/x86_64-win/") for n in names), "no Windows VST3 binary in payload"
+assert any(n.startswith("Serum Finder Capture.vst3/Contents/x86_64-win/") for n in names), "no Windows Capture VST3 binary in payload"
 assert "Serum Finder.exe" in names, "no desktop app (Serum Finder.exe) in payload"
-mac = [n for n in names if n.startswith(("Serum Finder.component/", "Serum Finder.app/")) or "/Contents/MacOS/" in n or n.endswith(".icns")]
+mac = [n for n in names if n.split("/")[0].endswith((".component", ".app")) or "/Contents/MacOS/" in n or n.endswith(".icns")]
 assert not mac, f"macOS artifacts in Windows payload: {mac[:10]}"
 print(f"OK: SerumFinderSetup.exe {exe.stat().st_size / 1048576:.2f} MB, payload {len(names)} entries")
 '@

@@ -69,27 +69,59 @@ juce_add_plugin(SerumFinder
     ICON_SMALL "${SERUM_FINDER_ICON}"
 )
 
-juce_generate_juce_header(SerumFinder)
-target_sources(SerumFinder PRIVATE ${SERUM_FINDER_SOURCES})
-target_compile_options(SerumFinder PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-target_compile_definitions(SerumFinder PUBLIC
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0
-    JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
-    JUCE_STRICT_REFCOUNTEDPOINTER=1
+# 1b. Capture effect (mixer insert / master bus): passes audio through unchanged, keeps the last
+# 30 s in memory and searches with it. Same sources, switched by SF_CAPTURE_PLUGIN=1.
+# PLUGIN_CODE Srf3, not Srf2: Srf2 was the removed "Serum Finder FX" (18bb8c5), and DAWs that
+# still have it cached or saved in a project must not mistake one for the other.
+if(APPLE)
+    set(SF_CAPTURE_FORMATS AU VST3)
+else()
+    set(SF_CAPTURE_FORMATS VST3)
+endif()
+juce_add_plugin(SerumFinderCapture
+    COMPANY_NAME "SerumFinder"
+    BUNDLE_ID "com.serumfinder.capture"
+    IS_SYNTH FALSE
+    NEEDS_MIDI_INPUT FALSE
+    NEEDS_MIDI_OUTPUT FALSE
+    IS_MIDI_EFFECT FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+    COPY_PLUGIN_AFTER_BUILD FALSE
+    PLUGIN_MANUFACTURER_CODE Srfm
+    PLUGIN_CODE Srf3
+    AU_MAIN_TYPE kAudioUnitType_Effect   # aufx
+    VST3_CATEGORIES Fx Analyzer
+    FORMATS ${SF_CAPTURE_FORMATS}
+    PRODUCT_NAME "Serum Finder Capture"
+    ICON_BIG "${SERUM_FINDER_ICON}"
+    ICON_SMALL "${SERUM_FINDER_ICON}"
 )
-target_link_libraries(SerumFinder
-    PRIVATE
-        SerumFinderAssets
-        juce::juce_audio_utils
-        juce::juce_audio_formats
-        juce::juce_gui_extra
-    PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
-        juce::juce_recommended_warning_flags
-)
+
+foreach(sf_target SerumFinder SerumFinderCapture)
+    juce_generate_juce_header(${sf_target})
+    target_sources(${sf_target} PRIVATE ${SERUM_FINDER_SOURCES})
+    target_compile_options(${sf_target} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    target_compile_definitions(${sf_target} PUBLIC
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_VST3_CAN_REPLACE_VST2=0
+        JUCE_DISPLAY_SPLASH_SCREEN=0
+        JUCE_STRICT_REFCOUNTEDPOINTER=1
+    )
+    target_link_libraries(${sf_target}
+        PRIVATE
+            SerumFinderAssets
+            juce::juce_audio_utils
+            juce::juce_audio_formats
+            juce::juce_gui_extra
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_lto_flags
+            juce::juce_recommended_warning_flags
+    )
+endforeach()
+target_compile_definitions(SerumFinder PUBLIC SF_CAPTURE_PLUGIN=0)
+target_compile_definitions(SerumFinderCapture PUBLIC SF_CAPTURE_PLUGIN=1)
 
 # 2. Minimalist Native GUI Installer (SerumFinderSetup.exe on Windows, SerumFinderSetup.app on macOS)
 juce_add_gui_app(SerumFinderSetup
@@ -151,11 +183,13 @@ if(WIN32)
         COMMAND "${SF_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --vst3-dir "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+            --capture-vst3-dir "$<TARGET_FILE_DIR:SerumFinderCapture_VST3>/../.."
             --app-path "$<TARGET_FILE:SerumFinder_Standalone>"
             --out-zip "${SF_PAYLOAD_ZIP}"
             --out-rc "${SF_PAYLOAD_RC}"
         DEPENDS
             SerumFinder_VST3
+            SerumFinderCapture_VST3
             SerumFinder_Standalone
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
@@ -195,6 +229,12 @@ if(WIN32)
             "${CMAKE_CURRENT_SOURCE_DIR}/../Serum Finder.vst3"
         COMMENT "Copying Serum Finder.vst3 to project root"
     )
+    add_custom_command(TARGET SerumFinderCapture_VST3 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "$<TARGET_FILE_DIR:SerumFinderCapture_VST3>/../.."
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Serum Finder Capture.vst3"
+        COMMENT "Copying Serum Finder Capture.vst3 to project root"
+    )
 elseif(APPLE)
     set(SF_LOCAL_VENV_PYTHON "${CMAKE_CURRENT_SOURCE_DIR}/../.venv/bin/python3")
     if(EXISTS "${SF_LOCAL_VENV_PYTHON}")
@@ -211,11 +251,15 @@ elseif(APPLE)
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --vst3-dir "$<TARGET_BUNDLE_DIR:SerumFinder_VST3>"
             --au-dir "$<TARGET_BUNDLE_DIR:SerumFinder_AU>"
+            --capture-vst3-dir "$<TARGET_BUNDLE_DIR:SerumFinderCapture_VST3>"
+            --capture-au-dir "$<TARGET_BUNDLE_DIR:SerumFinderCapture_AU>"
             --app-path "$<TARGET_BUNDLE_DIR:SerumFinder_Standalone>"
             --out-zip "${SF_PAYLOAD_ZIP}"
         DEPENDS
             SerumFinder_VST3
             SerumFinder_AU
+            SerumFinderCapture_VST3
+            SerumFinderCapture_AU
             SerumFinder_Standalone
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"

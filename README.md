@@ -83,7 +83,9 @@ plugin, ONNX model, and Python backend inside a single executable and unpacks th
    with shortcuts on the Desktop and in the Start menu (on macOS the app goes to Applications), then renders and analyses every preset through your Serum: about 1 hour
    per 4,000 presets on 16 threads. You can pause and resume. Later runs index only new presets.
 3. **Done.** Open your DAW (FL Studio, Ableton Live, Reaper, Cubase, Studio One, or any 64-bit VST3
-   host), scan for new VST3 plugins, and load **Serum Finder** as a VST3 instrument.
+   host), scan for new VST3 plugins, and load **Serum Finder** as a VST3 instrument. To search with a
+   sound from your project, add the **Serum Finder Capture** effect to the track or the master bus.
+   Setup asks for its folder separately (*Capture (FX)*); by default it is the same VST3 folder.
 
 ## The plugin
 
@@ -93,6 +95,18 @@ on an Instrument track) alongside Serum or Serum 2.
 - **Search:** drop a sample (up to 20 s) or browse for one, then get the top matches (Top-K 1–20,
   7 by default). Filter by synth (Serum 1 / Serum 2) and hide arp presets. Audition previews through
   the channel, or drag a match (`:: Drag`) straight into Serum.
+- **Record from your mix (Serum Finder Capture):** a second plugin, an audio effect installed
+  together with the instrument (VST3 on Windows and macOS, plus AU on macOS). Put it on the master
+  bus or on any track, press **Record**, play your project, press **Stop**. It searches with what was
+  recorded (up to 60 s; silence at both ends is cut). Move the fragment on the waveform and the
+  search re-runs. The audio passes through unchanged, with no latency; preset previews you play from
+  it are not recorded. On macOS this is the way to search with sound from your projects.
+- **Record PC Audio (Windows desktop app):** **Record** starts at once and records what the computer
+  plays (the Windows default output). The small arrow next to it picks another output device; the
+  choice is remembered.
+- While recording, both show the waveform as it comes in (a flat line means nothing is arriving: wrong
+  device, or playback not started), and a yellow **Pause** / **Resume** button. Recordings are saved
+  as WAV files in the `SerumFinder/Recordings` folder (the newest 30 are kept).
 - **Libraries & Indexer:** add, create or remove preset folders and run the indexer from inside the
   DAW. While it runs, it shows about how long is left.
 - **Desktop app:** the same window as a standalone program (Desktop / Start menu shortcut on Windows,
@@ -120,8 +134,8 @@ Or do both steps and verify the embedded payload in one go:
 powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
 ```
 
-The build copies `SerumFinderSetup.exe` and `Serum Finder.vst3` into the project root for local
-testing; both are git-ignored (released installers come from GitHub Actions). Logo PNG/ICO
+The build copies `SerumFinderSetup.exe`, `Serum Finder.vst3` and `Serum Finder Capture.vst3` into
+the project root for local testing; all are git-ignored (released installers come from GitHub Actions). Logo PNG/ICO
 files are generated from the mark geometry by `plugin/Resources/make_icons.py` (needs Pillow).
 
 Contributors: enable the pre-push guard once per clone with `git config core.hooksPath .githooks`
