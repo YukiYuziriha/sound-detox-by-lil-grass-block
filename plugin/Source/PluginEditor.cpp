@@ -2175,7 +2175,10 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
             const int numBars = 192;
             const juce::int64 totalSamples = reader->lengthInSamples;
             const juce::int64 step = juce::jmax<juce::int64>(1, totalSamples / numBars);
-            const int chunkSize = static_cast<int>(juce::jmin<juce::int64>(step, 1024));
+            // Peak over the whole bar span (capped for very long files, so loading stays fast);
+            // reading only the start of each span missed most transients and drew a squashed wave.
+            const juce::int64 maxPerBar = 16384;
+            const int chunkSize = static_cast<int>(juce::jmin<juce::int64>(step, 4096));
             juce::AudioBuffer<float> tmpBuf(1, chunkSize);
             uiState->loadedWaveformPeaks.reserve(numBars);
             for (int b = 0; b < numBars; ++b)
@@ -2183,10 +2186,17 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
                 const juce::int64 startSample = static_cast<juce::int64>(b) * step;
                 if (startSample >= totalSamples)
                     break;
-                const int toRead = static_cast<int>(juce::jmin<juce::int64>(chunkSize, totalSamples - startSample));
-                reader->read(&tmpBuf, 0, toRead, startSample, true, false);
-                float pk = tmpBuf.getMagnitude(0, 0, toRead);
-                uiState->loadedWaveformPeaks.push_back(juce::jlimit(0.0f, 1.0f, pk));
+                const juce::int64 barLen = juce::jmin(juce::jmin(step, maxPerBar), totalSamples - startSample);
+                float pk = 0.0f;
+                for (juce::int64 off = 0; off < barLen; off += chunkSize)
+                {
+                    const int toRead = static_cast<int>(juce::jmin<juce::int64>(chunkSize, barLen - off));
+                    reader->read(&tmpBuf, 0, toRead, startSample + off, true, false);
+                    pk = juce::jmax(pk, tmpBuf.getMagnitude(0, 0, toRead));
+                }
+                // Same scale as the live recording view (square root of the peak), so a take does
+                // not shrink when recording stops and quiet material stays visible.
+                uiState->loadedWaveformPeaks.push_back(juce::jlimit(0.0f, 1.0f, std::sqrt(pk)));
             }
         }
         else
