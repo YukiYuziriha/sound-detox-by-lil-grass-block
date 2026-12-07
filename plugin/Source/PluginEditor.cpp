@@ -33,6 +33,7 @@ constexpr double kDefaultSelectionSec = 2.0;
 constexpr double kMinSelectionSec = 0.5;
 constexpr double kMaxSelectionSec = 20.0;
 constexpr double kLongAudioHintThresholdSec = 60.0;
+constexpr int kRecordBtnWidth = 150;  // "Record PC Audio" button, top-left corner of the drop zone
 
 bool isSupportedAudioFile(const juce::File& f)
 {
@@ -1092,6 +1093,16 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     clearInputBtn.setEnabled(false);
     addAndMakeVisible(clearInputBtn);
 
+    recordBtn.setTooltip("Record what your computer is playing (any app, browser, DAW), then search with it. "
+                         "Pick the output device the sound plays through.");
+    recordBtn.onClick = [this] {
+        if (recorder != nullptr && recorder->isRecording())
+            finishSystemRecording(true);
+        else
+            showRecordMenu();
+    };
+    addChildComponent(recordBtn);  // shown by switchTab() only where canRecordSystemAudio()
+
     volumeLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(volumeLabel);
 
@@ -1197,7 +1208,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     indexLogBox.setScrollbarsShown(true);
     addChildComponent(indexLogBox);
 
-    for (auto* b : { &browseAudioBtn, &clearInputBtn, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
+    for (auto* b : { &browseAudioBtn, &clearInputBtn, static_cast<juce::TextButton*>(&recordBtn), &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
         b->getProperties().set(sf::kRole, sf::kGhost);
     startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
     stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
@@ -1323,14 +1334,27 @@ void SerumFinderAudioProcessorEditor::onSelectionChanged(bool isFinal)
     if (uiState == nullptr)
         return;
 
-    if (isFinal && uiState->loadedSampleDurationSec > 0.0 && !uiState->isSearching)
+    if (isFinal && uiState->loadedSampleDurationSec > 0.0 && uiState->loadedSampleValid)
     {
+        // The backend analyzes only the selected fragment, so a moved fragment needs a new search.
         setQueryInfo("Selected "
                          + formatTimeRange(uiState->selectionStartSec, uiState->selectionEndSec, uiState->loadedSampleDurationSec)
-                         + " - click Search to match this fragment",
+                         + " - searching this fragment...",
                      SerumFinderAudioProcessor::UiState::InfoTone::Muted);
+        scheduleSelectionSearch();
+    }
+    else if (!isFinal)
+    {
+        selectionSearchDueMs = 0;  // still dragging: wait for the mouse to be released
     }
     repaint(getDropZoneTitleBounds());
+}
+
+void SerumFinderAudioProcessorEditor::scheduleSelectionSearch()
+{
+    // Short pause so a few quick clicks on the waveform end in one search, not one per click.
+    // A search that is still running finishes first; timerCallback starts this one after it.
+    selectionSearchDueMs = juce::jmax<juce::uint32>(1, juce::Time::getMillisecondCounter() + 300);
 }
 
 void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
@@ -1384,6 +1408,8 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
         if (sampleFile.existsAsFile())
         {
             auto titleRect = topInfo.removeFromTop(22.0f).toNearestInt();
+            if (canRecordSystemAudio())
+                titleRect.removeFromLeft(kRecordBtnWidth + 10);  // Record button sits in this corner
             g.setColour(sampleValid ? kAccentGreen : gPal.warning);
             g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
             juce::String durText = sampleDur > 0.0
@@ -1490,7 +1516,9 @@ void SerumFinderAudioProcessorEditor::resized()
     {
         auto dropBox = content.removeFromTop(getDropZoneHeight());
         auto inner = dropBox.reduced(14, 8);
-        inner.removeFromTop(22);  // title painted in paint()
+        auto titleRow = inner.removeFromTop(22);  // title painted in paint(), after the Record button
+        if (canRecordSystemAudio())
+            recordBtn.setBounds(titleRow.removeFromLeft(kRecordBtnWidth));
         auto waveRow = inner.removeFromTop(64);
         auto playCol = waveRow.removeFromLeft(38);
         playCol.removeFromTop(13);
@@ -1584,6 +1612,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
+    recordBtn.setVisible(isSearch && canRecordSystemAudio());
     inputPlayPauseBtn.setVisible(isSearch && uiState->loadedSampleFile.existsAsFile());
     if (waveformSelector != nullptr)
         waveformSelector->setVisible(isSearch && uiState->loadedSampleFile.existsAsFile()
@@ -1799,6 +1828,22 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 {
     tickCounter++;
 
+    if (selectionSearchDueMs != 0 && !uiState->isSearching
+        && juce::Time::getMillisecondCounter() >= selectionSearchDueMs)
+    {
+        selectionSearchDueMs = 0;
+        if (uiState->loadedSampleFile.existsAsFile() && uiState->loadedSampleValid)
+            runSearchForFile(uiState->loadedSampleFile);
+    }
+
+    if (recorder != nullptr)
+    {
+        if (recorder->hasStoppedByItself() && !recorder->isRecording())
+            finishSystemRecording(true);  // max length reached or the device went away
+        else if (recorder->isRecording() && (tickCounter % 6 == 0))
+            updateRecordingUi();
+    }
+
     if (uiState->currentlyPlayingPath.isNotEmpty())
     {
         const bool wasPlayingLoaded = (uiState->currentlyPlayingPath == uiState->loadedSampleFile.getFullPathName());
@@ -1986,6 +2031,7 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     uiState->currentlyPlayingPath.clear();
     uiState->searchGeneration++;
     uiState->isSearching = false;
+    selectionSearchDueMs = 0;
     uiState->loadedSampleFile = juce::File();
     uiState->loadedSampleDurationSec = 0.0;
     uiState->selectionStartSec = 0.0;
@@ -2084,6 +2130,9 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     if (!file.existsAsFile())
         return;
 
+    if (recorder != nullptr && recorder->isRecording())
+        finishSystemRecording(false);  // a dropped / browsed file replaces the recording in progress
+    selectionSearchDueMs = 0;
     audioProcessor.stopPreview(true);
     uiState->currentlyPlayingPath.clear();
     analyzeLoadedSampleFile(file, true);
@@ -2112,6 +2161,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
 {
     if (uiState->isSearching || !file.existsAsFile())
         return;
+    selectionSearchDueMs = 0;  // this search already uses the current fragment
 
     if (uiState->loadedSampleFile != file)
     {
@@ -2180,6 +2230,222 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                 safeThis->syncSearchControlsFromState();
         });
     });
+}
+
+namespace
+{
+constexpr double kMaxRecordSec = 60.0;
+constexpr int kKeepRecordings = 30;  // older "Recording *.wav" files in the Recordings folder are removed
+
+juce::String formatClock(double sec)
+{
+    const int s = juce::jmax(0, static_cast<int>(sec));
+    return juce::String(s / 60) + ":" + juce::String(s % 60).paddedLeft('0', 2);
+}
+} // namespace
+
+bool SerumFinderAudioProcessorEditor::canRecordSystemAudio() const
+{
+    // Desktop app only: inside a DAW the plugin is an instrument with no audio input, and the
+    // DAW's own routing (resampling, a bus) is the way to capture audio there.
+    return audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone
+           && sf::SystemAudioRecorder::isSupported();
+}
+
+void SerumFinderAudioProcessorEditor::showRecordMenu()
+{
+    const auto devices = sf::SystemAudioRecorder::listOutputDevices();
+    juce::String defaultName;
+    for (const auto& d : devices)
+        if (d.isDefault)
+            defaultName = juce::String(d.name.c_str());
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader("Record what plays through:");
+    menu.addItem(1, "System output (default device)"
+                        + (defaultName.isNotEmpty() ? (" - " + defaultName) : juce::String()));
+    if (!devices.empty())
+    {
+        menu.addSeparator();
+        for (size_t i = 0; i < devices.size(); ++i)
+            menu.addItem(static_cast<int>(i) + 2, juce::String(devices[i].name.c_str())
+                                                      + (devices[i].isDefault ? "  (default)" : ""));
+    }
+    else
+    {
+        menu.addItem(100000, "No output devices found", false);
+    }
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&recordBtn),
+                       [safeThis, devices, defaultName](int result) {
+                           if (safeThis == nullptr || result <= 0)
+                               return;
+                           if (result == 1)
+                           {
+                               safeThis->startSystemRecording({}, defaultName.isNotEmpty() ? defaultName
+                                                                                           : juce::String("system output"));
+                               return;
+                           }
+                           const auto idx = static_cast<size_t>(result - 2);
+                           if (idx < devices.size())
+                               safeThis->startSystemRecording(devices[idx].id, juce::String(devices[idx].name.c_str()));
+                       });
+}
+
+void SerumFinderAudioProcessorEditor::startSystemRecording(const std::wstring& deviceId, const juce::String& deviceName)
+{
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    if (recorder != nullptr && recorder->isRecording())
+        return;
+
+    // Our own preview would end up in the recording.
+    audioProcessor.stopPreview(true);
+    uiState->currentlyPlayingPath.clear();
+    updatePlaybackIcons();
+
+    recorder = std::make_unique<sf::SystemAudioRecorder>();
+    std::string err;
+    if (!recorder->start(deviceId, kMaxRecordSec, err))
+    {
+        recorder.reset();
+        setQueryInfo("Could not record from " + deviceName + ": " + juce::String(err), Tone::Warning);
+        return;
+    }
+
+    recordingDeviceName = deviceName;
+    recordBtn.getProperties().set(sf::kRole, sf::kDanger);
+    recordBtn.setRecording(true);
+    recordBtn.setTooltip("Stop recording and search with what was captured.");
+    updateRecordingUi();
+}
+
+void SerumFinderAudioProcessorEditor::updateRecordingUi()
+{
+    if (recorder == nullptr)
+        return;
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    const double secs = recorder->getRecordedSeconds();
+    const float peak = recorder->getAndResetPeak();
+    recordBtn.setButtonText("Stop  " + formatClock(secs));
+    recordBtn.repaint();
+
+    const juce::String level = peak < 0.001f
+                                   ? juce::String("no sound yet")
+                                   : ("level " + juce::String(juce::Decibels::gainToDecibels(peak), 0) + " dB");
+    setQueryInfo("REC " + formatClock(secs) + " / " + formatClock(kMaxRecordSec) + " from " + recordingDeviceName
+                     + " (" + level + "). Play your sound, then press Stop.",
+                 peak < 0.001f ? Tone::Warning : Tone::Danger);
+}
+
+void SerumFinderAudioProcessorEditor::finishSystemRecording(bool keepAudio)
+{
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    if (recorder == nullptr)
+        return;
+
+    recorder->stop();
+    const juce::String asyncError(recorder->getAsyncError());
+    const auto samples = recorder->takeSamples();
+    const int rate = recorder->getSampleRate();
+    const int numCh = recorder->getNumChannels();
+    recorder.reset();
+
+    recordBtn.setButtonText("Record PC Audio");
+    recordBtn.getProperties().set(sf::kRole, sf::kGhost);
+    recordBtn.setRecording(false);
+    recordBtn.setTooltip("Record what your computer is playing (any app, browser, DAW), then search with it. "
+                         "Pick the output device the sound plays through.");
+    recordBtn.repaint();
+
+    if (!keepAudio)
+        return;
+
+    const juce::int64 frames = (rate > 0 && numCh > 0) ? static_cast<juce::int64>(samples.size()) / numCh : 0;
+    if (frames == 0)
+    {
+        setQueryInfo(asyncError.isNotEmpty() ? asyncError : juce::String("Nothing was recorded."), Tone::Warning);
+        return;
+    }
+
+    // Trim the silence before and after the sound, so the default 2 s fragment starts on it.
+    constexpr float kSilence = 0.001f;  // about -60 dBFS
+    juce::int64 first = -1;
+    juce::int64 last = -1;
+    for (juce::int64 f = 0; f < frames; ++f)
+    {
+        for (int c = 0; c < numCh; ++c)
+        {
+            if (std::abs(samples[static_cast<size_t>(f * numCh + c)]) > kSilence)
+            {
+                if (first < 0)
+                    first = f;
+                last = f;
+                break;
+            }
+        }
+    }
+    if (first < 0)
+    {
+        setQueryInfo("The recording is silent: nothing played through " + recordingDeviceName
+                         + ". Pick the device you hear the sound on (apps using ASIO or exclusive mode bypass Windows and cannot be recorded).",
+                     Tone::Warning);
+        return;
+    }
+    const juce::int64 startFrame = juce::jmax<juce::int64>(0, first - static_cast<juce::int64>(0.02 * rate));
+    const juce::int64 endFrame = juce::jmin<juce::int64>(frames, last + 1 + static_cast<juce::int64>(0.15 * rate));
+    const int numFrames = static_cast<int>(endFrame - startFrame);
+
+    juce::AudioBuffer<float> buffer(numCh, numFrames);
+    for (int c = 0; c < numCh; ++c)
+    {
+        auto* dst = buffer.getWritePointer(c);
+        for (int f = 0; f < numFrames; ++f)
+            dst[f] = samples[static_cast<size_t>((startFrame + f) * numCh + c)];
+    }
+
+    auto dir = BackendClient::getAppDataDir().getChildFile("Recordings");
+    dir.createDirectory();
+    auto file = dir.getChildFile("Recording " + juce::Time::getCurrentTime().formatted("%Y-%m-%d %H-%M-%S") + ".wav")
+                    .getNonexistentSibling();
+
+    bool written = false;
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::FileOutputStream> out(file.createOutputStream());
+        if (out != nullptr && out->openedOk())
+        {
+            std::unique_ptr<juce::AudioFormatWriter> writer(
+                wav.createWriterFor(out.get(), static_cast<double>(rate), static_cast<unsigned int>(numCh), 24, {}, 0));
+            if (writer != nullptr)
+            {
+                out.release();  // owned by the writer now
+                written = writer->writeFromAudioSampleBuffer(buffer, 0, numFrames);
+            }
+        }
+    }
+    if (!written)
+    {
+        file.deleteFile();
+        setQueryInfo("Could not save the recording to " + dir.getFullPathName(), Tone::Danger);
+        return;
+    }
+
+    // Keep the folder small: only the newest recordings stay.
+    auto old = dir.findChildFiles(juce::File::findFiles, false, "Recording *.wav");
+    if (old.size() > kKeepRecordings)
+    {
+        std::sort(old.begin(), old.end(), [](const juce::File& a, const juce::File& b) {
+            return a.getLastModificationTime() > b.getLastModificationTime();
+        });
+        for (int i = kKeepRecordings; i < old.size(); ++i)
+            if (old[i] != file)
+                old[i].deleteFile();
+    }
+
+    loadSampleFile(file, true);
+    if (asyncError.isNotEmpty() && !uiState->isSearching)
+        setQueryInfo(asyncError, Tone::Warning);
 }
 
 void SerumFinderAudioProcessorEditor::populateLocalDefaults()

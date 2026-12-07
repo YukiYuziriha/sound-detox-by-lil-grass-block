@@ -68,9 +68,9 @@ public:
                    juce::Justification::centredLeft);
 
         r.removeFromTop(18.0f);
-        // label column = the longest label; shorter labels are centred on it, then a small gap
+        // label column = the longest label, labels left-aligned, then a fixed gap before the names
         const auto labelFont = juce::Font(juce::FontOptions(13.0f));
-        const juce::StringArray labels { "Idea", "Built by", "AI training & upkeep" };
+        const juce::StringArray labels { "Idea", "Built by", "ML & upkeep" };
         float labelW = 0.0f;
         for (const auto& l : labels)
             labelW = juce::jmax(labelW, juce::GlyphArrangement::getStringWidth(labelFont, l));
@@ -79,8 +79,8 @@ public:
             auto row = r.removeFromTop(kRowH);
             g.setColour(p.muted);
             g.setFont(labelFont);
-            g.drawText(label, row.removeFromLeft(labelW).toNearestInt(), juce::Justification::centred);
-            row.removeFromLeft(14.0f);
+            g.drawText(label, row.removeFromLeft(labelW).toNearestInt(), juce::Justification::centredLeft);
+            row.removeFromLeft(24.0f);
             const auto font = juce::Font(juce::FontOptions(13.5f, juce::Font::bold));
             g.setFont(font);
             g.setColour(linkOut != nullptr ? p.accent : p.text);

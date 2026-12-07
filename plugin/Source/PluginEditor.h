@@ -6,6 +6,7 @@
 #include "BackendClient.h"
 #include "PluginProcessor.h"
 #include "SFTheme.h"
+#include "SystemAudioRecorder.h"
 
 namespace sf
 {
@@ -69,6 +70,64 @@ public:
 
 private:
     bool playing { false };
+};
+
+// "Record PC Audio" with a red record dot before the text; a red stop square while recording.
+// The icon is drawn, not an emoji: emoji glyphs are not in every font JUCE may pick.
+class RecordButton : public juce::TextButton
+{
+public:
+    RecordButton() : juce::TextButton("Record PC Audio") {}
+
+    void setRecording(bool shouldShowRecording)
+    {
+        if (recording != shouldShowRecording)
+        {
+            recording = shouldShowRecording;
+            repaint();
+        }
+    }
+
+    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        auto& lf = getLookAndFeel();
+        lf.drawButtonBackground(g, *this, findColour(juce::TextButton::buttonColourId),
+                                shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
+
+        auto* sfLf = dynamic_cast<sf::LookAndFeel*>(&lf);
+        const sf::Palette pal = sfLf != nullptr ? sfLf->palette() : sf::makeDarkPalette();
+        // Sits in the 22 px title row, where the theme's height-based button font is too small.
+        const juce::Font font(juce::FontOptions(juce::jmin(13.0f, static_cast<float>(getHeight()) * 0.56f)));
+        const float textW = juce::GlyphArrangement::getStringWidth(font, getButtonText());
+        const float icon = juce::jmin(10.0f, static_cast<float>(getHeight()) * 0.42f);
+        const float gap = 6.0f;
+        const float x = juce::jmax(6.0f, (static_cast<float>(getWidth()) - (icon + gap + textW)) * 0.5f);
+        const float cy = static_cast<float>(getHeight()) * 0.5f;
+
+        juce::Colour red = pal.danger;
+        juce::Colour textCol = recording ? pal.danger : pal.text;
+        if (!isEnabled())
+        {
+            red = red.withMultipliedAlpha(0.5f);
+            textCol = textCol.withMultipliedAlpha(0.5f);
+        }
+        g.setColour(red);
+        if (recording)
+            g.fillRoundedRectangle(x, cy - icon * 0.5f, icon, icon, 2.0f);
+        else
+            g.fillEllipse(x, cy - icon * 0.5f, icon, icon);
+
+        const float textX = x + icon + gap;
+        g.setFont(font);
+        g.setColour(textCol);
+        g.drawText(getButtonText(),
+                   juce::Rectangle<float>(textX, 0.0f, juce::jmax(0.0f, static_cast<float>(getWidth()) - textX - 4.0f),
+                                          static_cast<float>(getHeight())),
+                   juce::Justification::centredLeft, true);
+    }
+
+private:
+    bool recording { false };
 };
 
 class SerumFinderAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -149,6 +208,13 @@ private:
     void seekAndPlayLoadedSample(double seekSec);
     void updatePlaybackIcons();
     void runSearchForFile(const juce::File& file);
+    void scheduleSelectionSearch();
+    // Desktop app on Windows: record what the computer plays (WASAPI loopback).
+    bool canRecordSystemAudio() const;
+    void showRecordMenu();
+    void startSystemRecording(const std::wstring& deviceId, const juce::String& deviceName);
+    void finishSystemRecording(bool keepAudio);
+    void updateRecordingUi();
     void populateLocalDefaults();
     void addOrUpdateLibrary(const juce::String& name, const juce::String& synth, const juce::String& path, bool enabled);
     void addExistingFolderInteractive();
@@ -217,6 +283,11 @@ private:
     juce::Label longAudioHintLabel;
     juce::TextButton browseAudioBtn { "Browse / Replace..." };
     juce::TextButton clearInputBtn { "Clear" };
+    RecordButton recordBtn;  // top-left corner of the drop zone (Windows desktop app only)
+    std::unique_ptr<sf::SystemAudioRecorder> recorder;
+    juce::String recordingDeviceName;
+    // Moving the fragment re-runs the search after a short pause (0 = nothing pending).
+    juce::uint32 selectionSearchDueMs { 0 };
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
     juce::ComboBox synthFilterBox;
