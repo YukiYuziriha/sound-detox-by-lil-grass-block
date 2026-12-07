@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,33 @@ from unittest.mock import Mock, patch
 import numpy as np
 import soundfile as sf
 
+from scripts.capture_serum2_init import extract_init_frame
 from src import legacy_converter, render_worker, renderer
+
+
+class LocalInitCaptureTests(unittest.TestCase):
+    @staticmethod
+    def snapshot(component: str, fmt: int = 2) -> tuple[bytes, bytes]:
+        frame = bytes.fromhex("28b52ffd") + b"synthetic"
+        header = json.dumps({"component": component}).encode()
+        record = b"XferJson\0" + struct.pack("<Q", len(header)) + header + struct.pack("<II", 40, fmt) + frame
+        alphabet = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+        value = int.from_bytes(record, "little")
+        encoded = "".join(alphabet[(value >> bit) & 63] for bit in range(0, len(record) * 8, 6))
+        xml = f"<VST3PluginState><IComponent>{len(record)}.{encoded}</IComponent></VST3PluginState>".encode()
+        return b"VC2!" + struct.pack("<I", len(xml)) + xml, frame
+
+    def test_extracts_processor_frame_from_snapshot(self):
+        state, frame = self.snapshot("processor")
+        self.assertEqual(extract_init_frame(state), frame)
+
+    def test_rejects_controller_unknown_format_and_truncation(self):
+        wrong_component, _ = self.snapshot("controller")
+        wrong_format, _ = self.snapshot("processor", fmt=1)
+        state, _ = self.snapshot("processor")
+        for invalid in (wrong_component, wrong_format, state[:-1]):
+            with self.subTest(state=invalid), self.assertRaises(ValueError):
+                extract_init_frame(invalid)
 
 
 class ConverterTests(unittest.TestCase):
