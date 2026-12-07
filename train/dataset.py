@@ -430,6 +430,7 @@ class PresetBatchSampler(Sampler[list[tuple[int, int]]]):
         ibenji_bass_oversample: float = 1.0,
         mix_view_types: bool = True,
         register_window: int | None = None,
+        asymmetric_aug: bool = False,
         seed: int = 42,
     ) -> None:
         self.index = index
@@ -440,6 +441,7 @@ class PresetBatchSampler(Sampler[list[tuple[int, int]]]):
         self.ibenji_bass_oversample = max(1.0, float(ibenji_bass_oversample))
         self.mix_view_types = bool(mix_view_types)
         self.register_window = register_window
+        self.asymmetric_aug = bool(asymmetric_aug)
         self.seed = seed
         self._epoch = 0
         self.hard_neg_map: dict[int, list[int]] = {}
@@ -505,6 +507,40 @@ class PresetBatchSampler(Sampler[list[tuple[int, int]]]):
             return rng.sample(cand_pool, k)
         return rng.choices(cand_pool, k=k)
 
+    def _pick_views_with_roles(self, preset_rec: dict[str, Any], rng: random.Random) -> list[tuple[int, str]]:
+        """Pick 4 views with explicit asymmetric roles: anchor, light, calibrated_single, calibrated_loop."""
+        all_views = list(preset_rec["view_indices"])
+        single_list = list(preset_rec.get("single_indices", []))
+        tweak_list = list(preset_rec.get("tweak_indices", []))
+        poly_list = list(preset_rec.get("chord_indices", [])) + list(preset_rec.get("phrase_indices", []))
+        rep = list(preset_rec.get("repeat_pair", []))
+        notes = preset_rec.get("view_notes", {})
+
+        if len(rep) >= 2 and rng.random() < self.repeat_pair_prob:
+            v0, role0 = rep[0], "anchor"
+            v1, role1 = rep[1], "light"
+        else:
+            v0 = rng.choice(single_list or all_views)
+            role0 = "anchor"
+            n0 = int(notes.get(v0, 60))
+            diff_singles = [v for v in single_list if v != v0 and int(notes.get(v, 60)) != n0]
+            other_singles = [v for v in single_list if v != v0]
+            v1 = rng.choice(diff_singles or other_singles or all_views)
+            role1 = "light"
+
+        pool2 = [v for v in (single_list + tweak_list) if v not in (v0, v1)]
+        if not pool2:
+            pool2 = [v for v in all_views if v not in (v0, v1)] or all_views
+        v2 = rng.choice(pool2)
+
+        if poly_list:
+            v3 = rng.choice(poly_list)
+        else:
+            pool3 = [v for v in all_views if v not in (v0, v1, v2)] or all_views
+            v3 = rng.choice(pool3)
+
+        return [(v0, role0), (v1, role1), (v2, "calibrated_single"), (v3, "calibrated_loop")]
+
     def __iter__(self) -> Iterator[list[tuple[int, int]]]:
         rng = random.Random(self.seed + self._epoch * 9973)
         order = list(range(len(self.index)))
@@ -553,11 +589,15 @@ class PresetBatchSampler(Sampler[list[tuple[int, int]]]):
                             seen_groups.add(ngid)
                             added += 1
 
-            batch_items: list[tuple[int, int]] = []
+            batch_items: list[tuple[int, int] | tuple[int, int, str]] = []
             for p_idx in batch_presets:
                 prec = self.index.presets[p_idx]
-                for v_idx in self._pick_views(prec, rng):
-                    batch_items.append((p_idx, v_idx))
+                if self.asymmetric_aug and self.views_per_preset == 4:
+                    for v_idx, role in self._pick_views_with_roles(prec, rng):
+                        batch_items.append((p_idx, v_idx, role))
+                else:
+                    for v_idx in self._pick_views(prec, rng):
+                        batch_items.append((p_idx, v_idx))
             yield batch_items
 
 
@@ -611,8 +651,12 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
             return bm_a, (bs_a if self.stereo_ms else None)
         return None
 
-    def __getitem__(self, item: tuple[int, int]) -> tuple[torch.Tensor, int, int, int, torch.Tensor, torch.Tensor]:
-        p_idx, v_idx = item
+    def __getitem__(self, item: tuple[int, int] | tuple[int, int, str]) -> tuple[torch.Tensor, int, int, int, torch.Tensor, torch.Tensor]:
+        if len(item) == 3:
+            p_idx, v_idx, role = item
+        else:
+            p_idx, v_idx = item
+            role = None
         prec = self.index.presets[p_idx]
         vrow = self.index.views[v_idx]
         raw_mid, raw_side = self.index.get_stereo_clip(v_idx)
@@ -623,10 +667,10 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
             raw_mid, raw_side_cropped = random_onset_crop_stereo(raw_mid, raw_side, rng, CLIP_SAMPLES)
             raw_side = raw_side_cropped if self.stereo_ms else None
 
-        # Only single-note views make sense as harmonic chord siblings
+        # Only single-note views make sense as harmonic chord siblings (and never on anchor role)
         sib_idxs = [si for si in prec.get("single_indices", prec["view_indices"]) if si != v_idx]
         cur_note = int(vrow.get("note", 60))
-        if self.harmonic_chords and sib_idxs and vtype == "single":
+        if self.harmonic_chords and sib_idxs and vtype == "single" and role != "anchor":
             in_octave = []
             other_distinct = []
             same_note = []
@@ -641,7 +685,7 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
                     same_note.append(si)
             ordered = (in_octave + other_distinct + same_note)[:4]
         else:
-            ordered = sib_idxs[:4] if (sib_idxs and vtype == "single") else []
+            ordered = sib_idxs[:4] if (sib_idxs and vtype == "single" and role != "anchor") else []
 
         sib_mids: list[np.ndarray] | None = None
         sib_sides: list[np.ndarray | None] | None = None
@@ -651,7 +695,8 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
             sib_sides = [p[1] for p in pairs] if self.stereo_ms else None
 
         bg_dist = None
-        if self.bg_distractor_prob > 0.0 and rng.random() < self.bg_distractor_prob:
+        allow_bg = (role in ("calibrated_single", "calibrated_loop")) if role is not None else True
+        if allow_bg and self.bg_distractor_prob > 0.0 and rng.random() < self.bg_distractor_prob:
             bg_dist = self._pick_bg_distractor(int(prec["group_id"]), cur_note, rng)
 
         bpm_raw = vrow.get("bpm")
@@ -667,6 +712,7 @@ class ContrastivePresetDataset(Dataset[tuple[torch.Tensor, int, int, int, torch.
             bpm=bpm,
             bg_distractor=bg_dist,
             stereo_ms=self.stereo_ms,
+            strength_override=role,
         )
 
         if self.aux_table is not None and self.aux_dim > 0 and prec.get("source") == "real":

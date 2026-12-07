@@ -25,6 +25,7 @@ from src.search import is_arp_preset
 from src.timbre import TIMBRE_SR, TimbreEmbedder, align_and_pad_clip
 from train.envelope_desc import extract_envelope_descriptor
 from train.eval_complex import _aggregate_anchor_scores, _build_slots, _compute_ranks, _metrics_dict, _resolve_index_dir
+from train.eval_v3_full_pool import UniversalOnnxEmbedder, _build_prior_vec, load_pool_clap_vectors
 from train.eval_v3_query_experiments import compute_anchor_hub_stats, extract_onset_gated_windows
 from train.midi_utils import render_events
 from train.query_notes import BasicPitchONNX, analyze_query_notes
@@ -230,6 +231,13 @@ def score_reranked_candidates(
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--onnx", type=Path, default=DEFAULT_ONNX)
+    ap.add_argument("--n-bins", type=int, default=96)
+    ap.add_argument("--pool-dir", type=Path, default=None, help="Load cached v2 full pool (~13.9k) from eval_v3_full_pool --cache-pool-dir.")
+    ap.add_argument("--csls-beta", type=float, default=0.35)
+    ap.add_argument("--pitch-prior-w", type=float, default=0.0)
+    ap.add_argument("--mono-aware-prior", action="store_true")
+    ap.add_argument("--w-fp", type=float, default=0.25)
+    ap.add_argument("--clap-scale", type=float, default=1.0)
     ap.add_argument("--bp-onnx", type=Path, default=None)
     ap.add_argument("--eval-root", type=Path, default=DEFAULT_EVAL_ROOT)
     ap.add_argument("--n-poly", type=int, default=15)
@@ -241,64 +249,90 @@ def main() -> int:
     args = ap.parse_args()
 
     eval_root = args.eval_root.resolve()
-    embedder = TimbreEmbedder(model_path=args.onnx, threads=args.threads)
-    embedder.load()
+    embedder = UniversalOnnxEmbedder(args.onnx, n_bins=args.n_bins, threads=args.threads)
     bp = BasicPitchONNX(args.bp_onnx, threads=args.threads)
 
-    # Assemble 7,440 combined pool
-    gal_dir = eval_root / "v3_heldout_gallery"
-    gmeta = json.loads((gal_dir / "gallery_meta.json").read_text(encoding="utf-8"))
-    g_presets = gmeta["presets"]
-    g_a2p = np.asarray(gmeta["anchor_to_preset"], dtype=np.int64)
-    g_fp = np.load(str(gal_dir / "gallery_fp.npy")).astype(np.float32).reshape(-1, F.FEATURE_DIM)
-    g_clap = np.load(str(gal_dir / "gallery_clap.npy")).astype(np.float32)
-    with np.load(str(gal_dir / "gallery_clips.npz"), allow_pickle=False) as d:
-        flat = np.asarray(d["audio_flat"], dtype=np.float16)
-        offs = np.asarray(d["offsets"], dtype=np.int64)
-    g_clips = [flat[int(offs[i]) : int(offs[i + 1])].astype(np.float32) for i in range(len(offs) - 1)]
-    g_timbre = embedder.embed_waveforms(g_clips, batch_size=64).astype(np.float32)
+    if args.pool_dir is not None:
+        pool_dir = args.pool_dir.resolve()
+        meta = json.loads((pool_dir / "pool_meta.json").read_text(encoding="utf-8"))
+        comb_presets = meta["presets"]
+        comb_timbre = np.load(str(pool_dir / "pool_timbre.npy")).astype(np.float32)
+        comb_fp = np.load(str(pool_dir / "pool_fp.npy")).astype(np.float32)
+        comb_a2p = np.asarray(meta["anchor_to_preset"], dtype=np.int64)
+        comb_anc_notes = np.asarray(meta["anchor_notes"], dtype=np.float32)
+        comb_slots, comb_max_anc = _build_slots(comb_a2p, len(comb_presets))
+        comb_valid_idx = np.arange(len(comb_presets), dtype=np.int64)
+        comb_gids = np.asarray([int(p.get("group_id", i)) for i, p in enumerate(comb_presets)], dtype=np.int64)
+        comb_clap, has_clap = load_pool_clap_vectors(comb_presets, eval_root)
+        comb_path_to_pos = {
+            os.path.normcase(str(Path(p["preset_path"]).resolve())): i
+            for i, p in enumerate(comb_presets)
+        }
+        hub_stats = compute_anchor_hub_stats(
+            comb_timbre,
+            comb_a2p,
+            comb_gids,
+            ks=(50,),
+            cache_path=pool_dir / "hub_stats_v2.npz",
+        )
+        h50_mean, _ = hub_stats[50]
+    else:
+        # Assemble 7,440 combined pool
+        gal_dir = eval_root / "v3_heldout_gallery"
+        gmeta = json.loads((gal_dir / "gallery_meta.json").read_text(encoding="utf-8"))
+        g_presets = gmeta["presets"]
+        g_a2p = np.asarray(gmeta["anchor_to_preset"], dtype=np.int64)
+        g_fp = np.load(str(gal_dir / "gallery_fp.npy")).astype(np.float32).reshape(-1, F.FEATURE_DIM)
+        g_clap = np.load(str(gal_dir / "gallery_clap.npy")).astype(np.float32)
+        with np.load(str(gal_dir / "gallery_clips.npz"), allow_pickle=False) as d:
+            flat = np.asarray(d["audio_flat"], dtype=np.float16)
+            offs = np.asarray(d["offsets"], dtype=np.int64)
+        g_clips = [flat[int(offs[i]) : int(offs[i + 1])].astype(np.float32) for i in range(len(offs) - 1)]
+        g_timbre = embedder.embed_waveforms(g_clips, batch_size=64).astype(np.float32)
 
-    idx_dir = _resolve_index_dir()
-    raw_meta = json.loads((idx_dir / "metadata.json").read_text(encoding="utf-8"))
-    live_presets = raw_meta["presets"]
-    live_fp = np.load(str(idx_dir / "fingerprints.npy")).astype(np.float32).reshape(-1, F.FEATURE_DIM)
-    live_clap = np.load(str(idx_dir / "clap.npy")).astype(np.float32)
-    live_a2p = np.asarray(raw_meta["anchor_to_preset"], dtype=np.int64)
-    live_timbre = np.load(str(idx_dir / "timbre.npy")).astype(np.float32).reshape(-1, int(g_timbre.shape[1]))
+        idx_dir = _resolve_index_dir()
+        raw_meta = json.loads((idx_dir / "metadata.json").read_text(encoding="utf-8"))
+        live_presets = raw_meta["presets"]
+        live_fp = np.load(str(idx_dir / "fingerprints.npy")).astype(np.float32).reshape(-1, F.FEATURE_DIM)
+        live_clap = np.load(str(idx_dir / "clap.npy")).astype(np.float32)
+        live_a2p = np.asarray(raw_meta["anchor_to_preset"], dtype=np.int64)
+        live_timbre = np.load(str(idx_dir / "timbre.npy")).astype(np.float32).reshape(-1, int(g_timbre.shape[1]))
 
-    live_norms = {os.path.normcase(str(Path(p["preset_path"]).resolve())) for p in live_presets}
-    add_g_indices = [i for i, p in enumerate(g_presets) if os.path.normcase(str(Path(p["preset_path"]).resolve())) not in live_norms]
-    add_map = {old_i: len(live_presets) + new_off for new_off, old_i in enumerate(add_g_indices)}
-    add_set = set(add_g_indices)
-    add_anc_mask = np.asarray([int(a) in add_set for a in g_a2p.tolist()], dtype=bool)
-    add_a2p = np.asarray([add_map[int(a)] for a in g_a2p[add_anc_mask].tolist()], dtype=np.int64)
-    max_live_gid = max((int(p.get("group_id", i)) for i, p in enumerate(live_presets)), default=0)
+        live_norms = {os.path.normcase(str(Path(p["preset_path"]).resolve())) for p in live_presets}
+        add_g_indices = [i for i, p in enumerate(g_presets) if os.path.normcase(str(Path(p["preset_path"]).resolve())) not in live_norms]
+        add_map = {old_i: len(live_presets) + new_off for new_off, old_i in enumerate(add_g_indices)}
+        add_set = set(add_g_indices)
+        add_anc_mask = np.asarray([int(a) in add_set for a in g_a2p.tolist()], dtype=bool)
+        add_a2p = np.asarray([add_map[int(a)] for a in g_a2p[add_anc_mask].tolist()], dtype=np.int64)
+        max_live_gid = max((int(p.get("group_id", i)) for i, p in enumerate(live_presets)), default=0)
 
-    comb_presets = live_presets + [g_presets[i] for i in add_g_indices]
-    comb_timbre = np.vstack([live_timbre, g_timbre[add_anc_mask]]) if add_g_indices else live_timbre
-    comb_fp = np.vstack([live_fp, g_fp[add_anc_mask]]) if add_g_indices else live_fp
-    comb_clap = np.vstack([live_clap, g_clap[add_g_indices]]) if add_g_indices else live_clap
-    comb_a2p = np.concatenate([live_a2p, add_a2p]) if add_g_indices else live_a2p
-    comb_slots, comb_max_anc = _build_slots(comb_a2p, len(comb_presets))
+        comb_presets = live_presets + [g_presets[i] for i in add_g_indices]
+        comb_timbre = np.vstack([live_timbre, g_timbre[add_anc_mask]]) if add_g_indices else live_timbre
+        comb_fp = np.vstack([live_fp, g_fp[add_anc_mask]]) if add_g_indices else live_fp
+        comb_clap = np.vstack([live_clap, g_clap[add_g_indices]]) if add_g_indices else live_clap
+        comb_a2p = np.concatenate([live_a2p, add_a2p]) if add_g_indices else live_a2p
+        comb_anc_notes = np.asarray([F.ANCHOR_NOTES[int(i % len(F.ANCHOR_NOTES))] for i in range(comb_a2p.size)], dtype=np.float32)
+        comb_slots, comb_max_anc = _build_slots(comb_a2p, len(comb_presets))
 
-    comb_valid_idx = np.asarray([i for i, p in enumerate(comb_presets) if not is_arp_preset(p)], dtype=np.int64)
-    comb_gids = np.asarray(
-        [int(p.get("group_id", i)) for i, p in enumerate(live_presets)]
-        + [max_live_gid + 100000 + int(g_presets[i].get("group_id", i)) for i in add_g_indices],
-        dtype=np.int64,
-    )
-    comb_path_to_pos = {
-        os.path.normcase(str(Path(comb_presets[int(orig_i)]["preset_path"]).resolve())): pos
-        for pos, orig_i in enumerate(comb_valid_idx.tolist())
-    }
-    hub_stats = compute_anchor_hub_stats(
-        comb_timbre,
-        comb_a2p,
-        comb_gids,
-        ks=(50,),
-        cache_path=PROJECT_ROOT / "data" / "train" / "logs" / "v2_hub_stats_cache.npz",
-    )
-    h50_mean, _ = hub_stats[50]
+        comb_valid_idx = np.asarray([i for i, p in enumerate(comb_presets) if not is_arp_preset(p)], dtype=np.int64)
+        has_clap = np.ones(len(comb_presets), dtype=bool)
+        comb_gids = np.asarray(
+            [int(p.get("group_id", i)) for i, p in enumerate(live_presets)]
+            + [max_live_gid + 100000 + int(g_presets[i].get("group_id", i)) for i in add_g_indices],
+            dtype=np.int64,
+        )
+        comb_path_to_pos = {
+            os.path.normcase(str(Path(comb_presets[int(orig_i)]["preset_path"]).resolve())): pos
+            for pos, orig_i in enumerate(comb_valid_idx.tolist())
+        }
+        hub_stats = compute_anchor_hub_stats(
+            comb_timbre,
+            comb_a2p,
+            comb_gids,
+            ks=(50,),
+            cache_path=PROJECT_ROOT / "data" / "train" / "logs" / "v2_hub_stats_cache.npz",
+        )
+        h50_mean, _ = hub_stats[50]
 
     # Sample stratified test queries from polyphony-heldout and loops-heldout
     rng = np.random.default_rng(args.seed)
@@ -330,13 +364,28 @@ def main() -> int:
     q_times_sec: list[float] = []
     for sname, sdir, it, target_pos in chosen_queries:
         y_q = F.load_mono(sdir / it["file"], sr=TIMBRE_SR)
-        # Fast search (winning onset-gated + CSLS b=0.5 blend)
+        t_bp0 = time.monotonic()
+        analysis = analyze_query_notes(y_q, sr=TIMBRE_SR, bp=bp, use_pyin_fallback=True)
+        bp_sec = time.monotonic() - t_bp0
+        prior_vec = _build_prior_vec(
+            comb_anc_notes,
+            analysis.get("primary_midi"),
+            float(analysis.get("confidence", 0.0)),
+            bool(analysis.get("is_polyphonic", False)),
+            float(args.pitch_prior_w),
+            mono_aware=args.mono_aware_prior,
+        )
+
+        # Fast search (winning onset-gated + CSLS + optional pitch prior)
         wins = extract_onset_gated_windows(y_q, sr=TIMBRE_SR, max_windows=6)
         q_embs = embedder.embed_waveforms(wins, batch_size=len(wins)).astype(np.float32)
         t_anc = q_embs @ comb_timbre.T
         w_scores = []
         for wi in range(q_embs.shape[0]):
-            ps, _ = _aggregate_anchor_scores(t_anc[wi] - 0.50 * h50_mean, comb_a2p, comb_slots, len(comb_presets), comb_max_anc, tau=0.05)
+            a_sc = t_anc[wi] - float(args.csls_beta) * h50_mean
+            if prior_vec is not None:
+                a_sc = a_sc + prior_vec
+            ps, _ = _aggregate_anchor_scores(a_sc, comb_a2p, comb_slots, len(comb_presets), comb_max_anc, tau=0.05)
             w_scores.append(ps[comb_valid_idx])
         w_stack = np.stack(w_scores, axis=0)
         mx = np.max(w_stack, axis=0, keepdims=True)
@@ -350,7 +399,10 @@ def main() -> int:
         alpha = float(np.clip((float(np.median(bs[top_fp])) - 1.5) / 2.0, 0.0, 1.0))
         cw = 0.08 + alpha * (0.30 - 0.08)
         c_sc = (comb_clap @ clap_caches[sname][it["file"]])[comb_valid_idx]
-        fast_scores = ((m_sc + 0.25 * fp_sc[comb_valid_idx] + cw * c_sc) / (1.25 + cw)).astype(np.float32)
+        valid_clap = has_clap[comb_valid_idx]
+        c_eff = np.where(valid_clap, c_sc, 0.0)
+        denom = np.where(valid_clap, 1.0 + float(args.w_fp) + float(args.clap_scale) * cw, 1.0 + float(args.w_fp))
+        fast_scores = ((m_sc + float(args.w_fp) * fp_sc[comb_valid_idx] + float(args.clap_scale) * cw * c_eff) / denom).astype(np.float32)
 
         target_gid = int(comb_gids[int(comb_valid_idx[target_pos])])
         fast_order = np.argsort(-fast_scores)
@@ -369,14 +421,13 @@ def main() -> int:
         in_topk = any(int(comb_gids[int(comb_valid_idx[p])]) == target_gid for p in topk_pos)
 
         t_q0 = time.monotonic()
-        analysis = analyze_query_notes(y_q, sr=TIMBRE_SR, bp=bp, use_pyin_fallback=True)
         evs, tot_dur = events_to_render_args(analysis, y_q.size / float(TIMBRE_SR))
         cand_renders = [
             render_pool.render_candidate(comb_presets[int(comb_valid_idx[p])], evs, tot_dur)
             for p in topk_pos
         ]
         s_emb, s_spec, s_env = score_reranked_candidates(y_q, cand_renders, embedder)
-        elapsed = time.monotonic() - t_q0
+        elapsed = bp_sec + (time.monotonic() - t_q0)
         q_times_sec.append(elapsed)
 
         # Compute re-ranked rank inside top-K

@@ -615,14 +615,18 @@ class WaveformAugmentor:
         return (m_sat * scale).astype(np.float32), (s_sat * scale).astype(np.float32)
 
     def _apply_filter_pair(
-        self, mid: np.ndarray, side: np.ndarray | None, rng: np.random.Generator
+        self,
+        mid: np.ndarray,
+        side: np.ndarray | None,
+        rng: np.random.Generator,
+        hpf_range: tuple[float, float] = (80.0, 250.0),
     ) -> tuple[np.ndarray, np.ndarray | None]:
         nyq = 0.5 * SR
         order = 4 if rng.random() < 0.5 else 2
         mode = int(rng.integers(0, 3))  # 0=HPF, 1=LPF, 2=both
         m_out, s_out = mid, side
         if mode in (0, 2):
-            hp_hz = float(rng.uniform(80.0, 250.0))
+            hp_hz = float(rng.uniform(hpf_range[0], hpf_range[1]))
             sos = butter(order, min(0.95, hp_hz / nyq), btype="highpass", output="sos")
             m_out = sosfilt(sos, m_out).astype(np.float32)
             if s_out is not None:
@@ -759,14 +763,57 @@ class WaveformAugmentor:
         bpm: float | None = None,
         bg_distractor: tuple[np.ndarray, np.ndarray | None] | None = None,
         stereo_ms: bool | None = None,
+        strength_override: str | None = None,
     ) -> np.ndarray:
         """Transform a raw clip pair -> [CLIP_SAMPLES] float32 (mono) or [2, CLIP_SAMPLES] float32 (stereo M/S)."""
         use_stereo = self.stereo_ms if stereo_ms is None else bool(stereo_ms)
-        if self.strength == "none":
+        eff_strength = strength_override if strength_override is not None else self.strength
+        if eff_strength == "none":
             if use_stereo:
                 m_out, s_out = align_and_pad_stereo(raw_mid, raw_side, CLIP_SAMPLES)
                 return np.stack([m_out, s_out], axis=0).astype(np.float32)
             return align_and_pad_clip(raw_mid, CLIP_SAMPLES)
+
+        if eff_strength == "anchor":
+            if use_stereo:
+                y_mid, y_side = align_and_pad_stereo(raw_mid, raw_side, CLIP_SAMPLES)
+            else:
+                y_mid = align_and_pad_clip(raw_mid, CLIP_SAMPLES)
+                y_side = None
+            if rng.random() < 0.30:
+                shift = int(rng.uniform(-0.005, 0.005) * SR)
+                if shift > 0:
+                    y_mid = np.pad(y_mid[:-shift], (shift, 0))
+                    if y_side is not None:
+                        y_side = np.pad(y_side[:-shift], (shift, 0))
+                elif shift < 0:
+                    y_mid = np.pad(y_mid[-shift:], (0, -shift))
+                    if y_side is not None:
+                        y_side = np.pad(y_side[-shift:], (0, -shift))
+            if rng.random() < 0.50:
+                gain = float(10.0 ** (rng.uniform(-6.0, 6.0) / 20.0))
+                y_mid = y_mid * gain
+                if y_side is not None:
+                    y_side = y_side * gain
+            if rng.random() < 0.10:
+                sig_rms = max(float(np.sqrt(np.mean(y_mid ** 2))), 1e-5)
+                noise = rng.normal(0.0, 1.0, size=CLIP_SAMPLES).astype(np.float32)
+                n_rms = max(float(np.std(noise)), 1e-5)
+                snr_db = float(rng.uniform(35.0, 45.0))
+                y_mid = y_mid + (sig_rms / n_rms) / (10.0 ** (snr_db / 20.0)) * noise
+            y_mid = np.nan_to_num(y_mid, nan=0.0, posinf=0.0, neginf=0.0)
+            if y_side is None:
+                peak = float(np.max(np.abs(y_mid)))
+                if peak > 1e-6:
+                    y_mid = np.clip(y_mid / peak * 0.89125, -1.0, 1.0)
+                return y_mid.astype(np.float32)
+            y_side = np.nan_to_num(y_side, nan=0.0, posinf=0.0, neginf=0.0)
+            peak_all = max(float(np.max(np.abs(y_mid))), float(np.max(np.abs(y_side))))
+            if peak_all > 1e-6:
+                scale = 0.89125 / peak_all
+                y_mid = np.clip(y_mid * scale, -1.0, 1.0)
+                y_side = np.clip(y_side * scale, -1.0, 1.0)
+            return np.stack([y_mid, y_side], axis=0).astype(np.float32)
 
         y_mid = np.nan_to_num(np.asarray(raw_mid, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         if use_stereo:
@@ -781,10 +828,19 @@ class WaveformAugmentor:
         else:
             y_side = None
 
-        light = self.strength == "light"
-        p_chord = self.chord_prob if self.chord_prob is not None else (0.05 if light else 0.15)
-        if view_type in ("chord", "phrase"):
+        light = eff_strength == "light"
+        cal = eff_strength in ("calibrated_single", "calibrated_loop")
+        if eff_strength == "calibrated_single":
+            p_chord, p_drums = 0.18, 0.18
+        elif eff_strength == "calibrated_loop":
+            p_chord, p_drums = 0.05, 0.30
+        else:
+            p_chord = self.chord_prob if self.chord_prob is not None else (0.05 if light else 0.15)
+            p_drums = 0.12 if light else 0.30
+        if view_type in ("chord", "phrase") and not cal:
             p_chord *= 0.25  # Already polyphonic/phrase-rendered inside Serum
+        elif eff_strength == "calibrated_single" and view_type in ("chord", "phrase"):
+            p_chord *= 0.25
 
         # Optional chord layering using other views of the SAME preset
         if chord_siblings and rng.random() < p_chord:
@@ -813,7 +869,8 @@ class WaveformAugmentor:
                             y_side[delay : delay + ms] += sib_gain * sib_s[:ms]
 
         # Random truncation (short notes or cut tails)
-        if rng.random() < (0.12 if light else 0.25):
+        p_trunc = 0.22 if cal else (0.12 if light else 0.25)
+        if rng.random() < p_trunc:
             cut_len = int(rng.uniform(0.18, 0.85) * SR)
             if cut_len < y_mid.size:
                 y_mid = y_mid[:cut_len].copy()
@@ -839,7 +896,8 @@ class WaveformAugmentor:
                 y_side = y_side[:CLIP_SAMPLES].copy()
 
         # Onset jitter (-15..+25 ms)
-        if rng.random() < (0.40 if light else 0.60):
+        p_jitter = 0.50 if cal else (0.40 if light else 0.60)
+        if rng.random() < p_jitter:
             shift = int(rng.uniform(-0.015, 0.025) * SR)
             if shift > 0:
                 y_mid = np.pad(y_mid[:-shift], (shift, 0))
@@ -851,23 +909,29 @@ class WaveformAugmentor:
                     y_side = np.pad(y_side[-shift:], (0, -shift))
 
         # Micro-detune +-15..35 cents
-        if rng.random() < (0.05 if light else 0.15):
+        p_detune = 0.10 if cal else (0.05 if light else 0.15)
+        if rng.random() < p_detune:
             y_mid, y_side = self._apply_detune_pair(y_mid, y_side, rng)
 
         # Spectral EQ tilt / bell
-        if rng.random() < (0.30 if light else 0.50):
+        p_eq = 0.45 if cal else (0.30 if light else 0.50)
+        if rng.random() < p_eq:
             y_mid, y_side = self._apply_eq_tilt_pair(y_mid, y_side, rng)
 
         # Steep HPF/LPF (12-24 dB/oct)
-        if rng.random() < (0.12 if light else 0.25):
-            y_mid, y_side = self._apply_filter_pair(y_mid, y_side, rng)
+        p_filter = 0.14 if cal else (0.12 if light else 0.25)
+        if rng.random() < p_filter:
+            hpf_rng = (60.0, 180.0) if cal else (80.0, 250.0)
+            y_mid, y_side = self._apply_filter_pair(y_mid, y_side, rng, hpf_range=hpf_rng)
 
         # Soft-clip / tanh / asymmetric saturation
-        if rng.random() < (0.10 if light else 0.25):
+        p_sat = 0.15 if cal else (0.10 if light else 0.25)
+        if rng.random() < p_sat:
             y_mid, y_side = self._apply_saturation_pair(y_mid, y_side, rng)
 
         # Slap / tempo delay
-        if rng.random() < (0.10 if light else 0.20):
+        p_delay = 0.15 if cal else (0.10 if light else 0.20)
+        if rng.random() < p_delay:
             dly = int(rng.uniform(0.06, 0.35) * SR)
             fb = float(rng.uniform(0.15, 0.40))
             wet = float(rng.uniform(0.08, 0.30))
@@ -885,9 +949,11 @@ class WaveformAugmentor:
                     y_side = y_side + d_s
 
         # Synthetic reverb tail
-        if rng.random() < (0.20 if light else 0.35):
+        p_reverb = 0.30 if cal else (0.20 if light else 0.35)
+        if rng.random() < p_reverb:
             ir = self.reverb_irs[int(rng.integers(0, len(self.reverb_irs)))]
-            wet = float(rng.uniform(0.05, 0.25 if light else 0.38))
+            wet_hi = 0.25 if light else (0.35 if cal else 0.38)
+            wet = float(rng.uniform(0.05, wet_hi))
             conv_m = fftconvolve(y_mid, ir, mode="full")[:CLIP_SAMPLES].astype(np.float32)
             y_mid = (1.0 - 0.3 * wet) * y_mid + wet * conv_m
             if y_side is not None:
@@ -895,11 +961,13 @@ class WaveformAugmentor:
                 y_side = (1.0 - 0.3 * wet) * y_side + wet * conv_s
 
         # OTT-style 3-band upward+downward compression
-        if rng.random() < (0.08 if light else 0.20):
+        p_ott = 0.14 if cal else (0.08 if light else 0.20)
+        if rng.random() < p_ott:
             y_mid, y_side = self._apply_ott_pair(y_mid, y_side, rng)
 
         # 1/4-note sidechain pumping
-        if rng.random() < (0.08 if light else 0.18):
+        p_sc = 0.14 if cal else (0.08 if light else 0.18)
+        if rng.random() < p_sc:
             y_mid, y_side = self._apply_sidechain_pair(y_mid, y_side, rng, bpm)
 
         # Gain variation
@@ -912,10 +980,10 @@ class WaveformAugmentor:
         sig_rms = max(float(np.sqrt(np.mean(y_mid ** 2))), 1e-5)
 
         # Real stereo drum-loop interference
-        if rng.random() < (0.12 if light else 0.30):
+        if rng.random() < p_drums:
             d_mid, d_side = self._pick_drum_segment(CLIP_SAMPLES, rng, bpm if view_type == "phrase" else None)
             d_rms = max(float(np.sqrt(np.mean(d_mid ** 2))), 1e-5)
-            snr_lo = max(4.0, self.drum_snr_range[0]) if light else self.drum_snr_range[0]
+            snr_lo = max(4.0, self.drum_snr_range[0]) if light else (max(-3.0, self.drum_snr_range[0]) if cal else self.drum_snr_range[0])
             snr_hi = self.drum_snr_range[1]
             snr_db = float(rng.uniform(snr_lo, max(snr_lo + 0.5, snr_hi)))
             scale = (sig_rms / d_rms) / (10.0 ** (snr_db / 20.0))
@@ -938,7 +1006,8 @@ class WaveformAugmentor:
                 y_side = y_side + bg_scale * bg_s
 
         # Background white/pink noise
-        if rng.random() < (0.20 if light else 0.35):
+        p_noise = 0.25 if cal else (0.20 if light else 0.35)
+        if rng.random() < p_noise:
             noise = rng.normal(0.0, 1.0, size=CLIP_SAMPLES).astype(np.float32) if rng.random() < 0.5 else _pink_noise(rng, CLIP_SAMPLES)
             n_rms = max(float(np.std(noise)), 1e-5)
             snr_db = float(rng.uniform(18.0, 40.0))
@@ -956,7 +1025,8 @@ class WaveformAugmentor:
                     y_side = (-y_side).astype(np.float32)
 
         # Real MP3 encoding roundtrip
-        if rng.random() < (0.08 if light else 0.12):
+        p_mp3 = 0.12 if cal else (0.08 if light else 0.12)
+        if rng.random() < p_mp3:
             y_mid, y_side = self._apply_mp3_roundtrip_pair(y_mid, y_side)
 
         y_mid = np.nan_to_num(y_mid, nan=0.0, posinf=0.0, neginf=0.0)

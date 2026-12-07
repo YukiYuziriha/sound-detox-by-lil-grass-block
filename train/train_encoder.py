@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import itertools
 import json
 import math
 import os
 import queue
 import random
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -614,6 +616,110 @@ def _atomic_torch_save(obj: Any, target: Path) -> None:
     tmp.replace(target)
 
 
+def _git_head_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(PROJECT_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def audit_batch_composition(
+    train_index: ShardAudioIndex,
+    sampler: PresetBatchSampler,
+    aug_strength: str,
+    n_batches: int = 200,
+) -> dict[str, Any]:
+    """Sample batches before training starts and measure positive-pair & anchor hygiene shares (G3)."""
+    saved_epoch = sampler._epoch
+    sampler.set_epoch(1)
+    n_sample = min(int(n_batches), len(sampler))
+    batches = list(itertools.islice(iter(sampler), n_sample))
+    sampler.set_epoch(saved_epoch)
+
+    total_presets = 0
+    presets_with_clean_anchor = 0
+    total_clips = 0
+    heavy_aug_clips = 0
+    anchor_slots = 0
+    anchor_non_single_fallbacks = 0
+
+    total_pos_pairs = 0
+    cross_pitch_single_pairs = 0
+    same_pitch_single_pairs = 0
+    single_poly_pairs = 0
+    poly_poly_pairs = 0
+
+    for batch in batches:
+        by_p: dict[int, list[tuple[int, str | None]]] = {}
+        for item in batch:
+            if len(item) == 3:
+                p_idx, v_idx, role = item
+            else:
+                p_idx, v_idx = item
+                role = None
+            by_p.setdefault(int(p_idx), []).append((int(v_idx), role))
+
+        for p_idx, pv_list in by_p.items():
+            total_presets += 1
+            if any(role == "anchor" for _, role in pv_list):
+                presets_with_clean_anchor += 1
+            for v_idx, role in pv_list:
+                total_clips += 1
+                vtype = str(train_index.views[v_idx].get("view_type", "single"))
+                if role == "anchor":
+                    anchor_slots += 1
+                    if vtype != "single":
+                        anchor_non_single_fallbacks += 1
+                if role is not None:
+                    if role in ("calibrated_single", "calibrated_loop"):
+                        heavy_aug_clips += 1
+                elif aug_strength == "full":
+                    heavy_aug_clips += 1
+
+            for i in range(len(pv_list)):
+                v_a, _ = pv_list[i]
+                row_a = train_index.views[v_a]
+                vt_a = str(row_a.get("view_type", "single"))
+                is_s_a = vt_a in ("single", "tweak")
+                note_a = int(row_a.get("note", 60))
+                for j in range(i + 1, len(pv_list)):
+                    v_b, _ = pv_list[j]
+                    row_b = train_index.views[v_b]
+                    vt_b = str(row_b.get("view_type", "single"))
+                    is_s_b = vt_b in ("single", "tweak")
+                    note_b = int(row_b.get("note", 60))
+                    total_pos_pairs += 1
+                    if is_s_a and is_s_b:
+                        if note_a != note_b:
+                            cross_pitch_single_pairs += 1
+                        else:
+                            same_pitch_single_pairs += 1
+                    elif is_s_a or is_s_b:
+                        single_poly_pairs += 1
+                    else:
+                        poly_poly_pairs += 1
+
+    return {
+        "n_batches_sampled": len(batches),
+        "n_preset_occurrences": total_presets,
+        "n_clips": total_clips,
+        "n_pos_pairs": total_pos_pairs,
+        "cross_pitch_single_pair_share": round(cross_pitch_single_pairs / max(1, total_pos_pairs), 4),
+        "same_pitch_single_pair_share": round(same_pitch_single_pairs / max(1, total_pos_pairs), 4),
+        "single_poly_pair_share": round(single_poly_pairs / max(1, total_pos_pairs), 4),
+        "poly_poly_pair_share": round(poly_poly_pairs / max(1, total_pos_pairs), 4),
+        "clean_anchor_preset_share": round(presets_with_clean_anchor / max(1, total_presets), 4),
+        "heavy_aug_clip_share": round(heavy_aug_clips / max(1, total_clips), 4),
+        "anchor_non_single_fallback_share": round(anchor_non_single_fallbacks / max(1, anchor_slots), 4) if anchor_slots > 0 else 0.0,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dataset-dir", type=Path, default=PROJECT_ROOT / "data" / "train" / "dataset")
@@ -628,9 +734,9 @@ def main() -> int:
     ap.add_argument("--emb-dim", type=int, default=192)
     ap.add_argument("--pool", choices=("attn_stat", "gem", "zone_attn_stat"), default="attn_stat")
     ap.add_argument("--dropout", type=float, default=0.1)
-    ap.add_argument("--batch-presets", type=int, default=64)
-    ap.add_argument("--views-per-preset", type=int, default=2)
-    ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--batch-presets", type=int, default=24)
+    ap.add_argument("--views-per-preset", type=int, default=4)
+    ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-2)
     ap.add_argument("--tau", type=float, default=0.07)
@@ -643,6 +749,11 @@ def main() -> int:
     ap.add_argument("--mut-groups", type=str, default="", help="Comma-separated shard_mut groups e.g. 'rare_cat,ibenji_bass'.")
     ap.add_argument("--ibenji-bass-oversample", type=float, default=1.0)
     ap.add_argument("--no-mix-view-types", action="store_true")
+    ap.add_argument("--asymmetric-aug", action="store_true", dest="asymmetric_aug", help="Structured K=4 roles: anchor, light, calibrated_single, calibrated_loop (default: True).")
+    ap.add_argument("--no-asymmetric-aug", action="store_false", dest="asymmetric_aug", help="Disable asymmetric anchor/query roles.")
+    ap.set_defaults(asymmetric_aug=True)
+    ap.add_argument("--allow-batch-mix", action="store_true", help="Allow starting even if G3 batch composition audit fails thresholds.")
+    ap.add_argument("--tail-lr", type=float, default=None, help="Override LR for resumed epochs past original schedule_epochs.")
     ap.add_argument("--aug-strength", choices=("full", "light", "none"), default="full")
     ap.add_argument("--chord-aug-mode", choices=("v1", "harmonic"), default="v1")
     ap.add_argument("--bg-distractor-prob", type=float, default=0.0)
@@ -660,7 +771,7 @@ def main() -> int:
     ap.add_argument("--aux-weight", type=float, default=0.10)
     ap.add_argument("--no-preload-ram", action="store_true")
     ap.add_argument("--num-workers", type=int, default=2)
-    ap.add_argument("--patience", type=int, default=10)
+    ap.add_argument("--patience", type=int, default=15)
     ap.add_argument("--track-v3-eval-every", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
@@ -801,6 +912,7 @@ def main() -> int:
         ibenji_bass_oversample=args.ibenji_bass_oversample,
         mix_view_types=not args.no_mix_view_types,
         register_window=args.register_window,
+        asymmetric_aug=args.asymmetric_aug,
         seed=args.seed,
     )
     fp_hn = compute_fp_hard_negatives(
@@ -816,11 +928,59 @@ def main() -> int:
     optimizer = torch.optim.AdamW(encoder.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
 
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    history_path = args.out_dir / "history.jsonl"
+    best_ckpt_path = args.out_dir / "best.pt"
+    last_ckpt_path = args.out_dir / "last.pt"
+
+    batch_audit = audit_batch_composition(train_index, sampler, aug_strength=args.aug_strength, n_batches=200)
+    print(
+        f"[BatchAudit] n_batches={batch_audit['n_batches_sampled']} "
+        f"cross_pitch_single={batch_audit['cross_pitch_single_pair_share']:.1%} "
+        f"same_pitch_single={batch_audit['same_pitch_single_pair_share']:.1%} "
+        f"single_poly={batch_audit['single_poly_pair_share']:.1%} "
+        f"clean_anchor={batch_audit['clean_anchor_preset_share']:.1%} "
+        f"heavy_aug={batch_audit['heavy_aug_clip_share']:.1%} "
+        f"anchor_fallback={batch_audit['anchor_non_single_fallback_share']:.2%}",
+        flush=True,
+    )
+    audit_failures: list[str] = []
+    if batch_audit["cross_pitch_single_pair_share"] < 0.25:
+        audit_failures.append(f"cross_pitch_single_pair_share={batch_audit['cross_pitch_single_pair_share']:.1%} < 25%")
+    if batch_audit["clean_anchor_preset_share"] < 0.95:
+        audit_failures.append(f"clean_anchor_preset_share={batch_audit['clean_anchor_preset_share']:.1%} < 95%")
+    if batch_audit["heavy_aug_clip_share"] > 0.60:
+        audit_failures.append(f"heavy_aug_clip_share={batch_audit['heavy_aug_clip_share']:.1%} > 60%")
+    if batch_audit["anchor_non_single_fallback_share"] > 0.02:
+        audit_failures.append(f"anchor_non_single_fallback_share={batch_audit['anchor_non_single_fallback_share']:.2%} > 2%")
+    if audit_failures and not args.allow_batch_mix:
+        raise RuntimeError("G3 batch composition audit failed: " + "; ".join(audit_failures) + " (pass --allow-batch-mix to override)")
+    if audit_failures:
+        print(f"WARNING (--allow-batch-mix): {'; '.join(audit_failures)}", flush=True)
+
+    resumed_ck: dict[str, Any] | None = None
+    if args.resume and last_ckpt_path.is_file():
+        resumed_ck = torch.load(str(last_ckpt_path), map_location=device, weights_only=False)
+        sched_epochs = int(
+            resumed_ck.get("schedule_epochs")
+            or resumed_ck.get("config", {}).get("schedule_epochs")
+            or resumed_ck["epoch"]
+        )
+        sched_warmup = int(
+            resumed_ck.get("schedule_warmup")
+            or resumed_ck.get("config", {}).get("schedule_warmup")
+            or min(2, max(1, sched_epochs // 10))
+        )
+    else:
+        sched_epochs = int(args.epochs)
+        sched_warmup = min(2, max(1, sched_epochs // 10))
+
     def _lr_lambda(ep: int) -> float:
-        warmup = min(2, max(1, args.epochs // 10))
-        if ep < warmup:
-            return float(ep + 1) / float(warmup)
-        progress = float(ep - warmup) / float(max(1, args.epochs - warmup))
+        if args.tail_lr is not None and ep >= sched_epochs:
+            return float(args.tail_lr) / max(float(args.lr), 1e-12)
+        if ep < sched_warmup:
+            return float(ep + 1) / float(sched_warmup)
+        progress = min(1.0, float(ep - sched_warmup) / float(max(1, sched_epochs - sched_warmup)))
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
@@ -847,32 +1007,51 @@ def main() -> int:
         "dropout": args.dropout,
         "aux_dim": aux_dim,
         "n_params": n_params,
+        "views_per_preset": args.views_per_preset,
+        "batch_presets": args.batch_presets,
+        "aug_strength": args.aug_strength,
+        "mix_view_types": not args.no_mix_view_types,
         "chord_aug_mode": args.chord_aug_mode,
+        "asymmetric_aug": bool(args.asymmetric_aug),
+        "repeat_pair_prob": float(sampler.repeat_pair_prob),
+        "bg_distractor_prob": float(args.bg_distractor_prob),
         "reg_aware_supcon": args.reg_aware_supcon,
         "xbm_size": args.xbm_size,
         "ema_decay": args.ema_decay,
         "online_hn_start": args.online_hn_start,
         "online_hn_interval": args.online_hn_interval,
+        "schedule_epochs": sched_epochs,
+        "schedule_warmup": sched_warmup,
     }
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    history_path = args.out_dir / "history.jsonl"
-    best_ckpt_path = args.out_dir / "best.pt"
-    last_ckpt_path = args.out_dir / "last.pt"
+    train_args_payload = {
+        "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+        "dataset_dir": str(args.dataset_dir),
+        "git_commit": _git_head_commit(),
+        "schedule_epochs": sched_epochs,
+        "schedule_warmup": sched_warmup,
+        "model_config": model_config,
+        "batch_audit": batch_audit,
+    }
+    (args.out_dir / "train_args.json").write_text(json.dumps(train_args_payload, indent=2), encoding="utf-8")
+
     best_score = (-1.0, -1.0)
     best_epoch = 0
     best_metrics: dict[str, Any] = {}
     epochs_without_improve = 0
     start_epoch = 1
 
-    if args.resume and last_ckpt_path.is_file():
-        ck = torch.load(str(last_ckpt_path), map_location=device, weights_only=False)
+    if resumed_ck is not None:
+        ck = resumed_ck
         encoder.load_state_dict(ck["model_state"])
         if ema is not None and ck.get("ema_state") is not None:
             ema.ema.load_state_dict(ck["ema_state"])
             ema.updates = int(ck.get("ema_updates", 0))
         optimizer.load_state_dict(ck["optimizer_state"])
         scheduler.load_state_dict(ck["scheduler_state"])
+        if args.tail_lr is not None and (int(ck["epoch"]) + 1) > sched_epochs:
+            for pg in optimizer.param_groups:
+                pg["lr"] = float(args.tail_lr)
         if ck.get("scaler_state") is not None:
             scaler.load_state_dict(ck["scaler_state"])
         best_score = tuple(ck["best_score"])
@@ -886,7 +1065,11 @@ def main() -> int:
             torch.set_rng_state(ck["rng"]["torch_cpu"].cpu().to(torch.uint8))
             if torch.cuda.is_available() and ck["rng"].get("torch_cuda") is not None:
                 torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in ck["rng"]["torch_cuda"]])
-        print(f"Resumed from {last_ckpt_path} at epoch {start_epoch} (best_epoch={best_epoch}, best_t1={best_score[0]:.1%})", flush=True)
+        print(
+            f"Resumed from {last_ckpt_path} at epoch {start_epoch} "
+            f"(best_epoch={best_epoch}, best_t1={best_score[0]:.1%}, sched_epochs={sched_epochs})",
+            flush=True,
+        )
 
     for epoch in range(start_epoch, args.epochs + 1):
         t_ep = time.monotonic()
@@ -922,7 +1105,12 @@ def main() -> int:
 
             with torch.no_grad():
                 spec = frontend(wavs)
-                spec = spec_aug(spec)
+                if args.asymmetric_aug and args.views_per_preset >= 2:
+                    aug_spec = spec_aug(spec)
+                    aug_spec[0::args.views_per_preset] = spec[0::args.views_per_preset]
+                    spec = aug_spec
+                else:
+                    spec = spec_aug(spec)
 
             with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
                 if encoder.aux_head is not None:
@@ -1016,6 +1204,8 @@ def main() -> int:
                 "best_epoch": best_epoch,
                 "best_metrics": best_metrics,
                 "epochs_without_improve": epochs_without_improve,
+                "schedule_epochs": sched_epochs,
+                "schedule_warmup": sched_warmup,
                 "config": model_config,
                 "rng": {
                     "python": random.getstate(),
