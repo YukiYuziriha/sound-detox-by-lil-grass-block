@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import collections
 import json
+import mmap
 import random
 import re
+import struct
 import threading
+import zipfile
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,6 +27,55 @@ from train.features_aug import (
 
 _REAL_SHARD_RE = re.compile(r"^shard_(\d+)\.json$")
 _MUT_SHARD_RE = re.compile(r"^shard_mut_(\d+)\.json$")
+
+
+def _mmap_uncompressed_npz(
+    npz_path: Path,
+    load_side: bool,
+) -> tuple[mmap.mmap | None, np.ndarray, np.ndarray | None, np.ndarray]:
+    """Zero-copy mmap reader for uncompressed (ZIP_STORED) .npz shard files."""
+    with zipfile.ZipFile(npz_path, "r") as zf:
+        infos = {zi.filename: zi for zi in zf.infolist()}
+        need = ["audio_flat.npy", "offsets.npy"]
+        has_side = load_side and "side_flat.npy" in infos
+        if has_side:
+            need.append("side_flat.npy")
+        if not all(m in infos and infos[m].compress_type == zipfile.ZIP_STORED for m in need):
+            with np.load(npz_path, allow_pickle=False) as d:
+                flat = np.asarray(d["audio_flat"], dtype=np.float16)
+                side_flat = np.asarray(d["side_flat"], dtype=np.float16) if (load_side and "side_flat" in d.files) else None
+                offs = np.asarray(d["offsets"], dtype=np.int64)
+            return None, flat, side_flat, offs
+
+    parsed: dict[str, tuple[tuple[int, ...], bool, np.dtype[Any], int]] = {}
+    with open(npz_path, "rb") as f:
+        for member in need:
+            zi = infos[member]
+            f.seek(zi.header_offset)
+            lh = f.read(30)
+            if len(lh) < 30 or lh[:4] != b"PK\x03\x04":
+                raise ValueError(f"Invalid ZIP local header for {member} in {npz_path}")
+            fn_len, ex_len = struct.unpack("<HH", lh[26:30])
+            f.seek(zi.header_offset + 30 + fn_len + ex_len)
+            version = np.lib.format.read_magic(f)
+            if version == (1, 0):
+                shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(f)
+            elif version == (2, 0):
+                shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(f)
+            else:
+                shape, fortran_order, dtype = np.lib.format._read_array_header(f, version)
+            parsed[member] = (tuple(shape), bool(fortran_order), dtype, f.tell())
+
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def _view(name: str) -> np.ndarray:
+        shape, fortran_order, dtype, off = parsed[name]
+        return np.ndarray(shape, dtype=dtype, buffer=mm, offset=off, order="F" if fortran_order else "C")
+
+    flat = _view("audio_flat.npy")
+    side_flat = _view("side_flat.npy") if has_side else None
+    offs = np.array(_view("offsets.npy"), dtype=np.int64, copy=True)
+    return mm, flat, side_flat, offs
 
 
 class ShardAudioIndex:
@@ -52,6 +104,8 @@ class ShardAudioIndex:
         self._shard_cache: collections.OrderedDict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray]] = (
             collections.OrderedDict()
         )
+        self._mmaps: list[mmap.mmap] = []
+        self._mmap_shards: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray]] = {}
         self._cache_lock = threading.RLock()
         self._max_cached_shards = max(4, int(max_cached_shards))
 
@@ -252,16 +306,24 @@ class ShardAudioIndex:
 
     def _get_lazy_shard(self, shard_idx: int) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
         with self._cache_lock:
+            mm_cached = self._mmap_shards.get(shard_idx)
+            if mm_cached is not None:
+                return mm_cached
             cached = self._shard_cache.get(shard_idx)
             if cached is not None:
                 self._shard_cache.move_to_end(shard_idx)
                 return cached
-        with np.load(self._shard_paths[shard_idx], allow_pickle=False) as d:
-            flat = np.asarray(d["audio_flat"], dtype=np.float16)
-            side_flat = np.asarray(d["side_flat"], dtype=np.float16) if (self.load_side and "side_flat" in d.files) else None
-            offs = np.asarray(d["offsets"], dtype=np.int64)
+        mm, flat, side_flat, offs = _mmap_uncompressed_npz(self._shard_paths[shard_idx], self.load_side)
         loaded = (flat, side_flat, offs)
         with self._cache_lock:
+            if mm is not None:
+                existing_mm = self._mmap_shards.get(shard_idx)
+                if existing_mm is not None:
+                    mm.close()
+                    return existing_mm
+                self._mmap_shards[shard_idx] = loaded
+                self._mmaps.append(mm)
+                return loaded
             existing = self._shard_cache.get(shard_idx)
             if existing is not None:
                 self._shard_cache.move_to_end(shard_idx)
@@ -270,6 +332,23 @@ class ShardAudioIndex:
             if len(self._shard_cache) > self._max_cached_shards:
                 self._shard_cache.popitem(last=False)
         return loaded
+
+    def close(self) -> None:
+        with self._cache_lock:
+            self._mmap_shards.clear()
+            self._shard_cache.clear()
+            for mm in self._mmaps:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            self._mmaps.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def get_clip(self, view_idx: int) -> np.ndarray:
         if self.preload_ram:

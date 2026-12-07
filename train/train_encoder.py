@@ -402,6 +402,11 @@ def evaluate_val_split(
 
         g_vecs_all = _embed_cached_val("g_aligned", all_g_pairs)
         q_vecs_all = _embed_cached_val("q_aligned", all_q_pairs)
+        if val_cache is not None and not val_cache.get("_raw_cleared"):
+            val_index._clips.clear()
+            val_index._sides.clear()
+            val_index.close()
+            val_cache["_raw_cleared"] = True
         g_pidxs_all = np.asarray([p for p, _ in all_g_pairs], dtype=np.int64)
         q_gids_all = np.asarray(q_gids, dtype=np.int64)
         g_dom_arr = np.asarray(g_doms)
