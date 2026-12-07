@@ -1,37 +1,57 @@
 # Sound Detox by Lil Grass Block
 
-Find samples and Serum presets that sound like what you’re hearing. Drop in an audio clip or record a sound, and Sound Detox searches your own library on your PC.
+Sound Detox is a Windows x64 CLAP effect, VST3 instrument, and standalone app for searching local samples and Serum presets using an audio reference. Search and rendering run locally.
 
-**[Download Sound Detox for Windows (64-bit)](https://github.com/YukiYuziriha/sound-detox-by-lil-grass-block/releases/latest/download/SoundDetoxSetup.exe)** · [Release notes](https://github.com/YukiYuziriha/sound-detox-by-lil-grass-block/releases/latest)
+## What Sound Detox adds to Serum Finder
 
-## What you can do
+Sound Detox keeps [Serum Finder’s](https://github.com/eternalyouthy/serum-finder) matching models and adds:
 
-- **Find samples and presets in one search.** See both together, or filter to just the kind you want.
-- **Record sound playing on your PC.** Use the standalone app to grab audio from a browser or another app. Quiet recordings get louder automatically when you stop, without changing your PC’s volume. You can pin Sound Detox on top while you work.
-- **Record straight from a synth in Bitwig.** Put the Sound Detox effect after your synth and capture what you’re playing without changing what comes out of the track.
-- **Preview sounds and rate the matches.** Mark results as good or bad to get better suggestions for the sound you’re looking for.
+- **Combined sample and preset search.** Samples and Serum presets share one ranked list. Filter either type without reindexing.
+- **Serum asset exclusions.** Wavetables, impulses, and other recognized Serum assets are excluded from sample results by default.
+- **Local feedback and file actions.** Rate good or bad matches to adjust ranking for that reference, or explicitly move a result's original file to the Recycle Bin.
+- **CLAP track recording.** Record a reference directly after a synth without changing the track signal or capturing preview audio.
+- **Standalone system audio recording.** Record from a Windows playback device. Quiet takes are automatically boosted without compression. The standalone window can stay on top.
+- **Optional local legacy `.fxp` conversion.** Render supported legacy presets with Serum 2 without installing Serum 1. Public installers don't bundle the converter.
+- **A shared interface** for the plugin, standalone app, and installer, inspired by [Heaven](https://github.com/YukiYuziriha/heaven-by-lil-grass-block).
 
-## Get started
+## Download and install
 
-1. Close your music software if it’s open, then run the installer. Pick what you want to install: **Standalone** to use it on its own, **CLAP** to record from a track, or **VST3** to search with audio files inside your music software. Each has its own checkbox and install location.
-2. Click **Add folder** in setup or settings and choose your sample folders or preset packs. Let Sound Detox scan them. You only need an installed, activated copy of **Serum 2** if you want to search Serum presets. First-time setup may need internet access for downloads.
-3. Drop an audio clip into Sound Detox or [record one](#record-a-reference-on-windows), then click **Search**. Preview the results and drag out the sample you want.
+**Windows x64 only.** [Download `SoundDetoxSetup.exe`](https://github.com/YukiYuziriha/sound-detox-by-lil-grass-block/releases/latest/download/SoundDetoxSetup.exe) or view the [release notes](https://github.com/YukiYuziriha/sound-detox-by-lil-grass-block/releases/latest).
 
-Already using Sound Detox? Leave your library settings as they are during setup to keep your folders and avoid scanning everything again.
+1. Close your DAW and any running copy of Sound Detox, then run `SoundDetoxSetup.exe` and follow setup.
+2. If you install a plugin, rescan plugins in your DAW. Load **Sound Detox** as a CLAP audio effect for live recording, or as a VST3 instrument for file references. If the CLAP doesn't appear, check that your host scans the CLAP destination you chose.
+3. If you install **Standalone**, open **Sound Detox** from the Start menu.
+
+**VST3**, **CLAP**, and **Standalone** each have a checkbox and an editable destination. All three are selected by default. Unchecking a format leaves any existing copy untouched. Default destinations:
+
+| Format | Default destination folder |
+| --- | --- |
+| VST3 | `C:\Program Files\Common Files\VST3` |
+| CLAP | `%LOCALAPPDATA%\Programs\Common\CLAP` |
+| Standalone | `%LOCALAPPDATA%\Programs\Sound Detox` |
+
+When VST3 is selected, setup is designed to replace old Serum Finder bundles in the selected VST3 folder. On an upgrade, leaving the library settings unchanged preserves the existing library folders and index.
+
+## Index a library and search
+
+1. In setup or Sound Detox settings, use **Add folder**. Sound Detox scans subfolders and registers samples, Serum presets, or both based on the files it finds. For preset indexing, select your installed, activated **Serum 2 VST3**. Samples do not require Serum. Serum 1 is not used.
+2. Start indexing and follow the scan and indexing progress. Overlapping roots merge within each source type. Removing a root removes its indexed entries unless another root covers them; it does not delete your files.
+3. Drop an audio reference to search, or [record one on Windows](#record-a-reference-on-windows) and click **Search**. Sample results audition and drag out the original audio. Preset results audition a cached render and can be dragged to Serum. Live Bitwig drag handoff still needs a smoke test.
+
+Use **Rate** or right-click a result to mark it **Bad match**, **Good match**, or clear the rating. Ratings adjust ranking for that reference and selected region without changing the displayed similarity score.
+
+To remove a file from disk, right-click its result and choose **Move sample/preset to Recycle Bin**. Check the full path in the confirmation: this moves the original file, which may be used in other projects, not a cached preview or the other copies in a duplicate group. Sound Detox does not fall back to permanent deletion.
+
+When Sound Detox recognizes a Serum library by its folder structure, sample search skips Serum's asset directories (such as `Tables`, `Impulses`, and `Multisamples`) and clearly labeled wavetable, single-cycle, and noise-oscillator directories in preset packs. Pack loops and one-shots remain eligible. The next indexing scan removes newly excluded entries without deleting any source files. To include audio from an otherwise excluded asset folder, add that folder directly.
+
+Initial setup may need an internet connection to download dependencies and a matching model. Search runs locally.
 
 ## Record a reference on Windows
 
-- **From your PC:** Open **Sound Detox** from the Start menu. Leave the sound source on **System default** unless the app you want to record plays through a different device. Click **Record**, play the sound, then click **Stop**. Quiet takes are turned up automatically; recordings that are already loud enough are left alone.
-- **From a synth in Bitwig:** Add the **Sound Detox CLAP** effect after your synth. Click **Record**, play the synth, then click **Stop**. Sounds you preview in Sound Detox aren’t added to the recording.
+- **Bitwig:** Insert the **Sound Detox CLAP audio effect** after your synth. Click **Record** in the reference area, then **Stop**. The track passes through unchanged; auditions are added after the recording tap. The legacy VST3 instrument still uses file references.
+- **Standalone:** Open **Sound Detox** from Start. Choose a Windows playback device (or keep **System default**) and click **Record**. This records system playback, not microphone input. Quiet takes are boosted when you click **Stop**; normal-level recordings are unchanged. Previews are disabled during recording. ASIO and exclusive output may bypass system capture.
 
-After recording, select the part you want to match, listen back, or click **Search**.
-
-## Setup and troubleshooting
-
-- If you installed a plugin and it doesn’t show up, rescan plugins in your music software and check that it scans the folder you chose in setup.
-- If a PC recording is silent, check that you picked the device the sound is playing through. ASIO or exclusive audio may bypass Windows system audio recording.
-- Recorded takes are saved as WAVs in `%APPDATA%\SerumFinder\Reference Takes`. They aren’t added to your search library.
-- **Move sample/preset to Recycle Bin** moves the original file, not just the search result. Check the path before confirming. Removing a library folder from Sound Detox does not delete its files.
+The waveform grows in the reference area while recording. When you stop, select a region, audition it, or click **Search** for samples and presets. Takes are WAVs in `%APPDATA%\SerumFinder\Reference Takes`; they are not added to your search library.
 
 ## Enable legacy `.fxp` rendering
 
@@ -49,11 +69,9 @@ On Windows with Serum 2.1.5, five real FXPs from three packs rendered without op
 
 ## How matching works
 
-Sound Detox builds on [Serum Finder at `9d0233f087005e533ce257967b263a5545d7f341`](https://github.com/eternalyouthy/serum-finder/tree/9d0233f087005e533ce257967b263a5545d7f341). The index uses Serum Finder's pretrained timbre ONNX encoder, pitch-shift-aware CQT fingerprints, and supporting CLAP embeddings. Presets retain multiple MIDI pitch anchors; samples are analyzed from their original audio. Candidates from both sources are scored before truncating to the requested result count. The two checkboxes filter the active search without rebuilding the library, and identical copies of the reference are excluded. The tests verify that either source can rank first on controlled inputs; they do not establish ranking quality on a representative production library.
+Sound Detox is based on [Serum Finder at `9d0233f`](https://github.com/eternalyouthy/serum-finder/tree/9d0233f087005e533ce257967b263a5545d7f341). The index uses its pretrained timbre ONNX encoder, pitch-shift-aware CQT fingerprints, and supporting CLAP embeddings. The CLAP model is separate from the plugin format. Presets retain multiple MIDI pitch anchors; samples are analyzed from their original audio. Candidates from both sources are scored before truncating to the requested result count. The two checkboxes filter the active search without rebuilding the library, and identical copies of the reference are excluded. The tests verify that either source can rank first on controlled inputs; they do not establish ranking quality on a representative production library.
 
-Ratings are stored locally for the selected reference and region. They adjust ranking without retraining the model or changing the displayed similarity score. Recognized Serum asset folders, such as wavetables and impulses, are skipped in sample searches unless you add them directly.
-
-If you need to run offline, install Python dependencies and cache the `laion/clap-htsat-unfused` checkpoint first, then set `HF_HUB_OFFLINE=1`. The timbre encoder is bundled and matching runs locally. The CLAP model is separate from the CLAP plugin format.
+For offline use, install the Python dependencies and cache `laion/clap-htsat-unfused` while online, then set `HF_HUB_OFFLINE=1`. The timbre encoder is bundled.
 
 ## Build from source
 
@@ -73,7 +91,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-Ha
 
 Sound Detox is based on [Serum Finder](https://github.com/eternalyouthy/serum-finder) and distributed under the [GNU AGPL v3](LICENSE).
 
-The plugin, standalone app, and installer use a design inspired by [Heaven](https://github.com/YukiYuziriha/heaven-by-lil-grass-block). The bundled `.ZedMono` regular and bold faces are [Lilex](https://github.com/mishamyrt/Lilex), acquired from [Zed revision `344bcda06a42124147911e689684d48a8853ef6b`](https://github.com/zed-industries/zed/tree/344bcda06a42124147911e689684d48a8853ef6b). Lilex is © 2019 The Lilex Project Authors and distributed under the [SIL Open Font License 1.1](plugin/Resources/fonts/Lilex-OFL.txt). The Unbounded typeface is © The Unbounded Project Authors, under the [SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt).
+The bundled `.ZedMono` regular and bold faces are [Lilex](https://github.com/mishamyrt/Lilex), acquired from [Zed revision `344bcda06a42124147911e689684d48a8853ef6b`](https://github.com/zed-industries/zed/tree/344bcda06a42124147911e689684d48a8853ef6b). Lilex is © 2019 The Lilex Project Authors and distributed under the [SIL Open Font License 1.1](plugin/Resources/fonts/Lilex-OFL.txt). The Unbounded typeface is © The Unbounded Project Authors, under the [SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt).
 
 The separate `flp-extract-fxp` project declares an MIT license for its code; the converter build with embedded Serum 2-derived data is local-only and must not be redistributed.
 
