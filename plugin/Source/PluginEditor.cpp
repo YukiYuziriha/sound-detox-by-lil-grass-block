@@ -133,10 +133,7 @@ public:
         // Outline the register the search matched, but only when there is a real choice.
         playHighBtn.setRecommended(hasLow && !match.recommendedLow);
         playLowBtn.setRecommended(hasLow && match.recommendedLow);
-        const juce::String closest = "\nClosest to your sound (double-click the row plays it)";
-        playHighBtn.setTooltip("Play the high register (C4)" + juce::String(hasLow && !match.recommendedLow ? closest : ""));
-        playLowBtn.setTooltip(hasLow ? "Play the low register (C2)" + juce::String(match.recommendedLow ? closest : "")
-                                     : "No low-register preview for this preset. Re-index the library to create it.");
+        // No tooltips on the play buttons: the arrows say enough and the popups got in the way.
         juce::String tip = match.presetName + "\n" + match.presetPath;
         if (match.alsoInText.isNotEmpty())
             tip += "\nAlso in: " + match.alsoInText;
