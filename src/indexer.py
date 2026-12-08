@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -66,6 +67,10 @@ def _safe_filename(name: str) -> str:
 def _preview_path_for(cache_dir: Path, preset_path: Path) -> Path:
     digest = hashlib.sha1(str(preset_path).encode("utf-8")).hexdigest()[:12]
     return cache_dir / f"{digest}_{_safe_filename(preset_path.stem)}.mp3"
+
+
+# Names written by _preview_path_for / _preview_low_path_for (and the .wav previews of older versions)
+_CACHED_PREVIEW_RE = re.compile(r"^[0-9a-f]{12}_.*\.(mp3|wav)$", re.IGNORECASE)
 
 
 def _preview_low_path_for(cache_dir: Path, preset_path: Path) -> Path:
@@ -288,9 +293,15 @@ class PresetIndexer:
     def _ensure_feature_version(
         self, progress_cb: Callable[[dict[str, Any]], None] | None = None
     ) -> bool:
-        """Upgrade older DB schemas to FEATURE_VERSION; refuse to downgrade newer DBs."""
+        """Rebuild an index made by an older FEATURE_VERSION from scratch; refuse to downgrade newer DBs.
+
+        An older index is not migrated row by row: the preset rows, the exported index files and
+        the rendered previews / anchors are all deleted, and the next scan adds every preset of
+        every enabled library again as new. Nothing from the old model can survive the update.
+        """
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
+            cnt = int(conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0])
             if row is not None:
                 db_ver = int(row["value"])
                 if db_ver == FEATURE_VERSION:
@@ -302,33 +313,70 @@ class PresetIndexer:
                     )
             else:
                 db_ver = 0
-                cnt = int(conn.execute("SELECT COUNT(*) FROM presets").fetchone()[0])
-                if cnt == 0:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)",
-                        (str(FEATURE_VERSION),),
-                    )
-                    conn.commit()
-                    return False
+        index_files_present = (self.config.index_dir / "metadata.json").is_file()
+        if cnt == 0 and not index_files_present:
+            self._set_meta("feature_version", str(FEATURE_VERSION))
+            return False
 
+        # Files first, the DB stamp last: if this is interrupted, the next run sees the old
+        # version again and repeats the wipe.
+        removed_files = self._wipe_render_cache() + self._wipe_index_files()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM presets")
+            conn.execute("DELETE FROM meta")
             conn.execute(
-                "UPDATE presets SET status = 'pending', embedding = NULL, fingerprints = NULL, "
-                "timbre_embs = NULL, preview_low_wav = '', anchor_wavs = '[]', anchor_notes = '[]', error = '' "
-                "WHERE status IN ('indexed', 'rendered', 'failed')"
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)",
+                "INSERT INTO meta (key, value) VALUES ('feature_version', ?)",
                 (str(FEATURE_VERSION),),
             )
             conn.commit()
+        try:
+            with self._connect() as conn:
+                conn.execute("VACUUM")  # give back the space of the old embeddings
+        except sqlite3.Error:
+            pass
         if progress_cb:
             progress_cb(
                 {
                     **self.get_counts(),
-                    "log": f"Upgraded index database feature_version {db_ver} -> {FEATURE_VERSION}; presets queued for re-indexing.",
+                    "log": (
+                        f"Index was built by an older version (feature_version {db_ver} -> {FEATURE_VERSION}): "
+                        f"removed the old index ({cnt} presets, {removed_files} cached files); "
+                        "all presets will be indexed from scratch."
+                    ),
                 }
             )
         return True
+
+    def _wipe_render_cache(self) -> int:
+        """Delete the previews and anchor clips this indexer rendered into cache_dir."""
+        removed = 0
+        cache = self.config.cache_dir
+        if self.anchor_dir.is_dir():
+            removed += sum(1 for p in self.anchor_dir.rglob("*") if p.is_file())
+            shutil.rmtree(self.anchor_dir, ignore_errors=True)
+        if cache.is_dir():
+            # Only our own preview names (12 hex digits of the path hash + "_"): cache_dir is
+            # configurable and may hold files that are not ours.
+            for p in cache.iterdir():
+                if p.is_file() and _CACHED_PREVIEW_RE.match(p.name):
+                    try:
+                        p.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
+
+    def _wipe_index_files(self) -> int:
+        removed = 0
+        for name in ("timbre.npy", "fingerprints.npy", "clap.npy", "hub_mean.npy", "metadata.json", "embeddings.npy"):
+            p = self.config.index_dir / name
+            try:
+                if p.is_file():
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+        return removed
 
     def get_counts(self, active_only: bool = True) -> dict[str, int]:
         counts = {"total": 0, "pending": 0, "rendered": 0, "indexed": 0, "failed": 0}

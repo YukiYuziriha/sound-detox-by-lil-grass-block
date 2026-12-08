@@ -504,23 +504,14 @@ void mergeExistingConfig(DetectedEnv& env)
     }
 }
 
-// FEATURE_VERSION from src/features.py: an index built by another version is thrown away
-// (and fully re-rendered) by the backend, so it must not count as "already indexed".
-int currentFeatureVersion(const juce::File& projectRoot)
-{
-    juce::StringArray lines;
-    projectRoot.getChildFile("src/features.py").readLines(lines);
-    for (const auto& l : lines)
-        if (l.startsWith("FEATURE_VERSION"))
-            return l.fromFirstOccurrenceOf("=", false, false).trim().getIntValue();
-    return -1;
-}
-
+// An index built by another FEATURE_VERSION is deleted (index, previews, anchors) and rebuilt
+// from scratch by the backend, so it must not count as "already indexed". The version is the one
+// this setup ships (SF_FEATURE_VERSION, read from src/features.py at build time), not the one in
+// the installed folder: that copy is still the old one until the install runs.
 int countIndexedPresets(const juce::File& projectRoot)
 {
     auto v = juce::JSON::parse(projectRoot.getChildFile("data/index/metadata.json"));
-    const int want = currentFeatureVersion(projectRoot);
-    if (want >= 0 && (int) v.getProperty("feature_version", 0) != want)
+    if ((int) v.getProperty("feature_version", 0) != SF_FEATURE_VERSION)
         return 0;
     if (auto* arr = v["presets"].getArray())
         return arr->size();

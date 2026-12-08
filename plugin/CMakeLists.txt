@@ -136,7 +136,16 @@ juce_add_gui_app(SerumFinderSetup
 juce_generate_juce_header(SerumFinderSetup)
 target_sources(SerumFinderSetup PRIVATE Installer/Main.cpp)
 target_compile_options(SerumFinderSetup PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+# FEATURE_VERSION of the backend this setup ships: the installed copy of src/features.py is the
+# OLD one until the install runs, so the setup page cannot read it from there.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../src/features.py")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../src/features.py" SF_FEATURE_VERSION_LINE REGEX "^FEATURE_VERSION *= *[0-9]+")
+string(REGEX REPLACE "^FEATURE_VERSION *= *([0-9]+).*" "\\1" SF_FEATURE_VERSION "${SF_FEATURE_VERSION_LINE}")
+if(NOT SF_FEATURE_VERSION MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "Could not read FEATURE_VERSION from src/features.py")
+endif()
 target_compile_definitions(SerumFinderSetup PUBLIC
+    SF_FEATURE_VERSION=${SF_FEATURE_VERSION}
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_DISPLAY_SPLASH_SCREEN=0

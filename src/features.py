@@ -26,7 +26,10 @@ import warnings
 import librosa
 import numpy as np
 
-FEATURE_VERSION = 6
+# 7 = same features as 6. Bumped once so every install made by 1.5.0 / 1.5.1, where the v5 -> v6
+# upgrade only re-queued old rows and users ended up with only part of their library, is deleted
+# and rebuilt from scratch on update (see PresetIndexer._ensure_feature_version).
+FEATURE_VERSION = 7
 
 FEATURE_SR = 22050
 HOP = 256

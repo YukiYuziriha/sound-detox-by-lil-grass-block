@@ -333,13 +333,48 @@ class TestBugFixes(unittest.TestCase):
                 idx2.run()
             self.assertEqual(idx2.get_counts()["indexed"], 1)
 
-            # Older DB feature_version = 4: explicit _ensure_feature_version() in run() upgrades cleanly
+            # Older DB feature_version = 4: _ensure_feature_version() in run() throws the old index
+            # away completely (rows, exported files, our previews and anchors), keeps foreign files,
+            # and the next scan adds every preset again.
             with idx2._connect() as conn:
                 conn.execute("UPDATE meta SET value = '4' WHERE key = 'feature_version'")
-            upgraded = idx2._ensure_feature_version()
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('hub_mean_sig', 'x')")
+            cfg.index_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("metadata.json", "timbre.npy", "hub_mean.npy"):
+                (cfg.index_dir / name).write_text("old", encoding="utf-8")
+            old_prev = cfg.cache_dir / "0123456789ab_Bass.mp3"
+            old_prev_low = cfg.cache_dir / "0123456789ab_Bass_low.mp3"
+            old_wav = cfg.cache_dir / "abcdef012345_Old.wav"
+            foreign = cfg.cache_dir / "notes.txt"
+            for p in (old_prev, old_prev_low, old_wav, foreign):
+                p.write_bytes(b"x")
+            idx2.anchor_dir.mkdir(parents=True, exist_ok=True)
+            (idx2.anchor_dir / "1.npz").write_bytes(b"x")
+            logs: list[str] = []
+            upgraded = idx2._ensure_feature_version(progress_cb=lambda d: logs.append(str(d.get("log", ""))))
             self.assertTrue(upgraded)
+            self.assertEqual(idx2.get_counts()["total"], 0)
+            self.assertEqual(idx2._get_meta("feature_version"), str(F.FEATURE_VERSION))
+            self.assertIsNone(idx2._get_meta("hub_mean_sig"))
+            for name in ("metadata.json", "timbre.npy", "hub_mean.npy"):
+                self.assertFalse((cfg.index_dir / name).exists(), name)
+            for p in (old_prev, old_prev_low, old_wav):
+                self.assertFalse(p.exists(), p.name)
+            self.assertTrue(foreign.exists())
+            self.assertFalse(idx2.anchor_dir.exists())
+            self.assertTrue(any("from scratch" in m for m in logs))
+            self.assertFalse(idx2._ensure_feature_version())  # second call is a no-op
+            idx2.scan_libraries()
             self.assertEqual(idx2.get_counts()["pending"], 1)
             self.assertEqual(idx2.get_counts()["indexed"], 0)
+
+            # A DB without rows but with an exported index from an old version is wiped too
+            with idx2._connect() as conn:
+                conn.execute("DELETE FROM presets")
+                conn.execute("UPDATE meta SET value = '4' WHERE key = 'feature_version'")
+            (cfg.index_dir / "metadata.json").write_text("old", encoding="utf-8")
+            self.assertTrue(idx2._ensure_feature_version())
+            self.assertFalse((cfg.index_dir / "metadata.json").exists())
 
     # --- Bug #3: model failure in _embed_rendered preserves .npz ---
     def test_embed_rendered_model_failure_preserves_npz(self) -> None:
