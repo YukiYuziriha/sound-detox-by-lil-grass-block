@@ -457,6 +457,9 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
             mo->setProperty("cosine", m.cosine);
             mo->setProperty("presetPath", m.presetPath);
             mo->setProperty("previewWavPath", m.previewWavPath);
+            mo->setProperty("previewMidPath", m.previewMidPath);
+            mo->setProperty("previewLowPath", m.previewLowPath);
+            mo->setProperty("recommendedLow", m.recommendedLow);
             mo->setProperty("alsoInText", m.alsoInText);
             mo->setProperty("duplicateCount", m.duplicateCount);
             matchArr.add(juce::var(mo));
@@ -556,6 +559,11 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
                 m.cosine = static_cast<double>(mo->getProperty("cosine"));
                 m.presetPath = mo->getProperty("presetPath").toString();
                 m.previewWavPath = mo->getProperty("previewWavPath").toString();
+                m.previewMidPath = mo->getProperty("previewMidPath").toString();
+                m.previewLowPath = mo->getProperty("previewLowPath").toString();
+                m.recommendedLow = static_cast<bool>(mo->getProperty("recommendedLow"));
+                if (m.previewMidPath.isEmpty() && m.previewLowPath.isEmpty())
+                    m.previewMidPath = m.previewWavPath;  // state saved by an older build
                 m.alsoInText = mo->getProperty("alsoInText").toString();
                 m.duplicateCount = static_cast<int>(mo->getProperty("duplicateCount"));
                 uiState->matches.add(m);

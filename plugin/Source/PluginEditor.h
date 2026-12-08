@@ -29,6 +29,26 @@ public:
 
     bool isPlaying() const { return playing; }
 
+    // Register buttons in a match row: +1 draws an up arrow (high register), -1 a down arrow
+    // (low register), 0 none. "Recommended" outlines the register closest to the query.
+    void setRegisterArrow(int direction)
+    {
+        if (arrow != direction)
+        {
+            arrow = direction;
+            repaint();
+        }
+    }
+
+    void setRecommended(bool shouldBeRecommended)
+    {
+        if (recommended != shouldBeRecommended)
+        {
+            recommended = shouldBeRecommended;
+            repaint();
+        }
+    }
+
     void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
     {
         auto b = getLocalBounds().toFloat().reduced(1.0f);
@@ -44,11 +64,33 @@ public:
 
         g.setColour(bg);
         g.fillRoundedRectangle(b, 5.0f);
+        if (recommended && !playing && isEnabled())
+        {
+            g.setColour(pal.accent);
+            g.drawRoundedRectangle(b.reduced(0.75f), 5.0f, 1.5f);
+        }
 
         g.setColour(!isEnabled() ? pal.faint : (playing ? pal.accentText : pal.text));
-        const float cx = b.getCentreX();
-        const float cy = b.getCentreY();
         const float r = juce::jmin(b.getWidth(), b.getHeight()) * 0.28f;
+        float cx = b.getCentreX();
+        const float cy = b.getCentreY();
+
+        if (arrow != 0)
+        {
+            // Arrow on the right, play / pause icon moved left to make room.
+            const float ax = cx + r * 0.95f;
+            cx -= r * 0.55f;
+            const float tipY = cy - static_cast<float>(arrow) * r * 0.95f;
+            const float tailY = cy + static_cast<float>(arrow) * r * 0.95f;
+            const float head = r * 0.55f;
+            juce::Path a;
+            a.startNewSubPath(ax, tailY);
+            a.lineTo(ax, tipY);
+            a.startNewSubPath(ax - head, tipY + static_cast<float>(arrow) * head);
+            a.lineTo(ax, tipY);
+            a.lineTo(ax + head, tipY + static_cast<float>(arrow) * head);
+            g.strokePath(a, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
 
         if (playing)
         {
@@ -70,6 +112,8 @@ public:
 
 private:
     bool playing { false };
+    bool recommended { false };
+    int arrow { 0 };
 };
 
 // "Record PC Audio" with a red record dot before the text; a red stop square while recording.
@@ -246,7 +290,8 @@ public:
     void listBoxItemDoubleClicked(int row, const juce::MouseEvent&) override;
 
     // Actions triggered by row components
-    void playMatchAtRow(int row);
+    void playMatchAtRow(int row);  // the register closest to the query (double-click)
+    void playMatchRegisterAtRow(int row, bool lowRegister);
     void revealMatchAtRow(int row);
     void dragMatchAtRow(int row);
     bool isPathCurrentlyPlaying(const juce::String& path) const;

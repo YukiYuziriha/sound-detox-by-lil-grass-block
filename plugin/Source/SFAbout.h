@@ -13,6 +13,8 @@ namespace sf
 {
 inline const char* const kRepoUrl = "https://github.com/eternalyouthy/serum-finder";
 inline const char* const kMaintainerUrl = "https://github.com/eternalyouthy";
+inline const char* const kCoffeeUrl = "https://buymeacoffee.com/serumfinder";
+inline const char* const kDonateRubUrl = "https://t.me/tribute/app?startapp=dVQJ";
 
 class AboutOverlay : public juce::Component
 {
@@ -30,6 +32,12 @@ public:
         telegramBtn.onClick = [] { juce::URL(kTelegramUrl).launchInDefaultBrowser(); };
         closeBtn.getProperties().set(kRole, kGhost);
         closeBtn.onClick = [this] { close(); };
+        coffeeBtn.getProperties().set(kRole, kDonate);
+        coffeeBtn.onClick = [] { juce::URL(kCoffeeUrl).launchInDefaultBrowser(); };
+        donateRubBtn.getProperties().set(kRole, kDonate);
+        donateRubBtn.onClick = [] { juce::URL(kDonateRubUrl).launchInDefaultBrowser(); };
+        addAndMakeVisible(coffeeBtn);
+        addAndMakeVisible(donateRubBtn);
         addAndMakeVisible(githubBtn);
         addAndMakeVisible(telegramBtn);
         addAndMakeVisible(closeBtn);
@@ -37,11 +45,21 @@ public:
 
     void resized() override
     {
-        // GitHub bottom-left, Telegram Channel centred, Close bottom-right
-        auto buttons = cardBounds().reduced((int) kPad).removeFromBottom((int) kButtonsH);
+        // Bottom row: GitHub left, Telegram Channel centred, Close right.
+        // Row above it: the two donate buttons, centred, same height as the bottom row.
+        auto area = cardBounds().reduced((int) kPad);
+        auto buttons = area.removeFromBottom((int) kButtonsH);
+        area.removeFromBottom((int) kGapBetweenRows);
+        auto donateRow = area.removeFromBottom((int) kButtonsH);
         githubBtn.setBounds(buttons.removeFromLeft(96));
         closeBtn.setBounds(buttons.removeFromRight(90));
         telegramBtn.setBounds(cardBounds().withSizeKeepingCentre(160, (int) kButtonsH).withY(buttons.getY()));
+
+        // Full width of the bottom row: starts at GitHub's left edge, ends at Close's right edge.
+        const int donateGap = 12;
+        const int donateW = (donateRow.getWidth() - donateGap) / 2;
+        coffeeBtn.setBounds(donateRow.removeFromLeft(donateW));
+        donateRubBtn.setBounds(donateRow.removeFromRight(donateW));
     }
 
     void paint(juce::Graphics& g) override
@@ -102,7 +120,7 @@ public:
         g.fillRect(r.removeFromTop(1.0f));
         r.removeFromTop(12.0f);
 
-        r.removeFromBottom(kGapAboveButtons + kButtonsH);
+        r.removeFromBottom(buttonsBlockH());
         bodyLayout(r.getWidth(), p.muted).draw(g, r);
     }
 
@@ -145,7 +163,11 @@ public:
 private:
     // Card height follows the text, so the buttons sit right under it at any width.
     static constexpr float kPad = 24.0f, kHeaderH = 44.0f, kRowH = 22.0f, kButtonsH = 34.0f, kGapAboveButtons = 18.0f;
+    static constexpr float kGapBetweenRows = 10.0f;
     static constexpr float kBodyFont = 13.0f;
+
+    // gap under the text + donate row + gap + GitHub / Telegram / Close row
+    static float buttonsBlockH() { return kGapAboveButtons + kButtonsH + kGapBetweenRows + kButtonsH; }
 
     static juce::String bodyText()
     {
@@ -178,7 +200,7 @@ private:
     {
         const int w = juce::jmin(440, getWidth() - 32);
         const float textH = bodyLayout((float) w - 2.0f * kPad, juce::Colours::black).getHeight();
-        const int h = (int) std::ceil(2.0f * kPad + contentAboveText() + textH + kGapAboveButtons + kButtonsH);
+        const int h = (int) std::ceil(2.0f * kPad + contentAboveText() + textH + buttonsBlockH());
         return getLocalBounds().withSizeKeepingCentre(w, juce::jmin(h, getHeight() - 32));
     }
 
@@ -190,6 +212,8 @@ private:
 
     std::function<Palette()> paletteOf;
     std::function<void()> onClose;
+    juce::TextButton coffeeBtn { "Buy me a coffee" };
+    juce::TextButton donateRubBtn { "Donate (RUB/CIS)" };
     juce::TextButton githubBtn { "GitHub" };
     juce::TextButton telegramBtn { "Telegram Channel" };
     juce::TextButton closeBtn { "Close" };

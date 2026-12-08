@@ -109,8 +109,22 @@ inline void saveDarkPreference(bool dark)
 // Button roles, set with button.getProperties().set(sf::kRole, ...)
 static const juce::Identifier kRole { "sfRole" };
 static const juce::String kPrimary { "primary" }, kGhost { "ghost" }, kDanger { "danger" }, kLink { "link" };
+static const juce::String kDonate { "donate" };  // gold, for the support / donate buttons only
 
 inline juce::String roleOf(const juce::Component& c) { return c.getProperties()[kRole].toString(); }
+
+// Coin gold for donate buttons and the header coin. Same in both themes, a touch deeper on light.
+struct Gold
+{
+    juce::Colour top, bottom, rim, ink;
+};
+
+inline Gold goldFor(bool dark)
+{
+    if (dark)
+        return { juce::Colour(0xffffd76a), juce::Colour(0xfff2b233), juce::Colour(0xffb57a12), juce::Colour(0xff3a2600) };
+    return { juce::Colour(0xfffbd05a), juce::Colour(0xffe7a521), juce::Colour(0xffa86c0c), juce::Colour(0xff3a2600) };
+}
 
 class LookAndFeel : public juce::LookAndFeel_V4
 {
@@ -177,7 +191,7 @@ public:
 
     juce::Font getTextButtonFont(juce::TextButton& b, int buttonHeight) override
     {
-        const bool strong = roleOf(b) == kPrimary;
+        const bool strong = roleOf(b) == kPrimary || roleOf(b) == kDonate;
         return juce::Font(juce::FontOptions(juce::jmin(15.0f, buttonHeight * 0.45f), strong ? juce::Font::bold : juce::Font::plain));
     }
 
@@ -189,6 +203,24 @@ public:
         const float radius = juce::jmin(8.0f, r.getHeight() * 0.3f);
         if (role == kLink)
             return;
+
+        if (role == kDonate)
+        {
+            // Vertical gold gradient with a darker rim, so the donate buttons read as "coin".
+            const auto gold = goldFor(pal.dark);
+            auto top = gold.top, bottom = gold.bottom;
+            if (!b.isEnabled())
+                top = top.withMultipliedAlpha(0.45f), bottom = bottom.withMultipliedAlpha(0.45f);
+            else if (down)
+                top = top.darker(0.15f), bottom = bottom.darker(0.15f);
+            else if (highlighted)
+                top = top.brighter(0.12f), bottom = bottom.brighter(0.12f);
+            g.setGradientFill(juce::ColourGradient(top, r.getX(), r.getY(), bottom, r.getX(), r.getBottom(), false));
+            g.fillRoundedRectangle(r, radius);
+            g.setColour(gold.rim.withAlpha(0.9f));
+            g.drawRoundedRectangle(r.reduced(0.5f), radius, 1.0f);
+            return;
+        }
 
         juce::Colour fill;
         juce::Colour outline = juce::Colours::transparentBlack;
@@ -233,6 +265,8 @@ public:
             c = pal.accentText;
         else if (role == kDanger)
             c = pal.danger;
+        else if (role == kDonate)
+            c = goldFor(pal.dark).ink;
         else if (role == kLink)
             c = highlighted ? pal.text : pal.muted;
         else if (role.isEmpty() && b.isColourSpecified(juce::TextButton::textColourOffId))
@@ -383,13 +417,13 @@ private:
 // News and updates. The header logo in the plugin and in the setup opens it.
 inline const char* const kTelegramUrl = "https://t.me/serumfinder";
 
-// Round "i" button next to the theme toggle; opens the About panel.
+// Round coin button next to the theme toggle; opens the About panel (credits + donate buttons).
 class InfoButton : public juce::Button
 {
 public:
-    InfoButton() : juce::Button("About") { setTooltip("About Serum Finder"); }
+    InfoButton() : juce::Button("About") { setTooltip("About Serum Finder / support the project"); }
 
-    void paintButton(juce::Graphics& g, bool highlighted, bool) override
+    void paintButton(juce::Graphics& g, bool highlighted, bool down) override
     {
         auto* lf = dynamic_cast<LookAndFeel*>(&getLookAndFeel());
         const Palette p = lf != nullptr ? lf->palette() : makeDarkPalette();
@@ -399,12 +433,24 @@ public:
         g.setColour(p.border);
         g.drawEllipse(r.reduced(0.5f), 1.0f);
 
-        // "i": a dot over a short stem
-        const auto c = r.getCentre();
-        const float s = r.getWidth() * 0.2f;
-        g.setColour(p.text);
-        g.fillEllipse(c.x - s * 0.32f, c.y - s * 1.45f, s * 0.64f, s * 0.64f);
-        g.fillRoundedRectangle(c.x - s * 0.27f, c.y - s * 0.55f, s * 0.54f, s * 1.9f, s * 0.2f);
+        // Coin: gold disc with a darker rim, an inner ring and a "$".
+        const auto gold = goldFor(p.dark);
+        auto coin = r.reduced(r.getWidth() * 0.2f);
+        auto top = gold.top, bottom = gold.bottom;
+        if (down)
+            top = top.darker(0.15f), bottom = bottom.darker(0.15f);
+        else if (highlighted)
+            top = top.brighter(0.12f), bottom = bottom.brighter(0.12f);
+        g.setGradientFill(juce::ColourGradient(top, coin.getX(), coin.getY(), bottom, coin.getX(), coin.getBottom(), false));
+        g.fillEllipse(coin);
+        g.setColour(gold.rim);
+        g.drawEllipse(coin.reduced(0.5f), 1.0f);
+        g.setColour(gold.rim.withAlpha(0.55f));
+        g.drawEllipse(coin.reduced(coin.getWidth() * 0.16f), 0.8f);
+
+        g.setColour(gold.ink);
+        g.setFont(juce::Font(juce::FontOptions(coin.getHeight() * 0.62f, juce::Font::bold)));
+        g.drawText("$", coin.translated(0.0f, 0.5f), juce::Justification::centred, false);
     }
 };
 

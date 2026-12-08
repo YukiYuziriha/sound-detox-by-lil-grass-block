@@ -107,11 +107,15 @@ public:
     explicit ResultRowComponent(SerumFinderAudioProcessorEditor& ownerRef)
         : owner(ownerRef), dragHandle(ownerRef, rowIndex)
     {
-        addAndMakeVisible(playPauseBtn);
+        addAndMakeVisible(playHighBtn);
+        addAndMakeVisible(playLowBtn);
         addAndMakeVisible(folderBtn);
         addAndMakeVisible(dragHandle);
 
-        playPauseBtn.onClick = [this] { owner.playMatchAtRow(rowIndex); };
+        playHighBtn.setRegisterArrow(+1);
+        playLowBtn.setRegisterArrow(-1);
+        playHighBtn.onClick = [this] { owner.playMatchRegisterAtRow(rowIndex, false); };
+        playLowBtn.onClick = [this] { owner.playMatchRegisterAtRow(rowIndex, true); };
         folderBtn.onClick = [this] { owner.revealMatchAtRow(rowIndex); };
     }
 
@@ -120,7 +124,19 @@ public:
         rowIndex = row;
         currentMatch = match;
         isSelected = selected;
-        playPauseBtn.setPlaying(owner.isPathCurrentlyPlaying(match.previewWavPath));
+        const bool hasHigh = match.previewMidPath.isNotEmpty();
+        const bool hasLow = match.previewLowPath.isNotEmpty() && juce::File(match.previewLowPath).existsAsFile();
+        playHighBtn.setEnabled(hasHigh);
+        playLowBtn.setEnabled(hasLow);
+        playHighBtn.setPlaying(owner.isPathCurrentlyPlaying(match.previewMidPath));
+        playLowBtn.setPlaying(hasLow && owner.isPathCurrentlyPlaying(match.previewLowPath));
+        // Outline the register the search matched, but only when there is a real choice.
+        playHighBtn.setRecommended(hasLow && !match.recommendedLow);
+        playLowBtn.setRecommended(hasLow && match.recommendedLow);
+        const juce::String closest = "\nClosest to your sound (double-click the row plays it)";
+        playHighBtn.setTooltip("Play the high register (C4)" + juce::String(hasLow && !match.recommendedLow ? closest : ""));
+        playLowBtn.setTooltip(hasLow ? "Play the low register (C2)" + juce::String(match.recommendedLow ? closest : "")
+                                     : "No low-register preview for this preset. Re-index the library to create it.");
         juce::String tip = match.presetName + "\n" + match.presetPath;
         if (match.alsoInText.isNotEmpty())
             tip += "\nAlso in: " + match.alsoInText;
@@ -159,7 +175,7 @@ public:
         g.drawText(isS2 ? "S2" : "S1", badgeArea, juce::Justification::centred);
 
         auto scoreArea = bounds.removeFromRight(68).reduced(4, 6);
-        auto btnReserve = bounds.removeFromRight(180);
+        auto btnReserve = bounds.removeFromRight(224);  // play high / low, Folder, Drag (see resized)
         juce::ignoreUnused(btnReserve);
 
         const float pctFrac = juce::jlimit(0.0f, 1.0f, static_cast<float>(currentMatch.scorePct / 100.0));
@@ -205,7 +221,8 @@ public:
         area.removeFromRight(72); // space for score text + bar
         dragHandle.setBounds(area.removeFromRight(60).reduced(2, 0));
         folderBtn.setBounds(area.removeFromRight(56).reduced(2, 0));
-        playPauseBtn.setBounds(area.removeFromRight(42).reduced(2, 0));
+        playLowBtn.setBounds(area.removeFromRight(46).reduced(2, 0));
+        playHighBtn.setBounds(area.removeFromRight(46).reduced(2, 0));
     }
 
     void mouseDrag(const juce::MouseEvent& e) override
@@ -220,7 +237,8 @@ private:
     bool isSelected { false };
     SearchMatch currentMatch;
 
-    PlayPauseButton playPauseBtn;
+    PlayPauseButton playHighBtn;
+    PlayPauseButton playLowBtn;
     juce::TextButton folderBtn { "Folder" };
     DragHandleComponent dragHandle;
 };
@@ -1841,7 +1859,23 @@ void SerumFinderAudioProcessorEditor::playMatchAtRow(int row)
     if (row < 0 || row >= uiState->matches.size())
         return;
     const auto& m = uiState->matches.getReference(row);
-    togglePlayFile(juce::File(m.previewWavPath), m.presetName + " (" + juce::String(m.scorePct, 1) + "%)");
+    const bool low = m.recommendedLow && m.previewLowPath.isNotEmpty() && juce::File(m.previewLowPath).existsAsFile();
+    if (low || m.previewMidPath.isNotEmpty())
+        playMatchRegisterAtRow(row, low);
+    else
+        togglePlayFile(juce::File(m.previewWavPath), m.presetName + " (" + juce::String(m.scorePct, 1) + "%)");
+}
+
+void SerumFinderAudioProcessorEditor::playMatchRegisterAtRow(int row, bool lowRegister)
+{
+    if (row < 0 || row >= uiState->matches.size())
+        return;
+    const auto& m = uiState->matches.getReference(row);
+    const juce::String& path = lowRegister ? m.previewLowPath : m.previewMidPath;
+    if (path.isEmpty())
+        return;
+    togglePlayFile(juce::File(path),
+                   m.presetName + (lowRegister ? " - low C2" : " - high C4") + " (" + juce::String(m.scorePct, 1) + "%)");
 }
 
 void SerumFinderAudioProcessorEditor::revealMatchAtRow(int row)

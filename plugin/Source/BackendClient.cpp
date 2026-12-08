@@ -832,6 +832,11 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                 m.cosine = static_cast<double>(obj->getProperty("cosine"));
                 m.presetPath = obj->getProperty("preset_path").toString();
                 m.previewWavPath = obj->getProperty("preview_wav_path").toString();
+                m.previewMidPath = obj->getProperty("preview_mid_path").toString();
+                m.previewLowPath = obj->getProperty("preview_low_path").toString();
+                m.recommendedLow = obj->getProperty("preview_register").toString() == "low";
+                if (m.previewMidPath.isEmpty() && !m.recommendedLow)
+                    m.previewMidPath = m.previewWavPath;  // older backend: only the chosen preview
                 m.alsoInText = obj->getProperty("also_in_text").toString();
                 if (auto* alsoArr = obj->getProperty("also_in").getArray())
                     m.duplicateCount = alsoArr->size();

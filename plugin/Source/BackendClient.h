@@ -22,7 +22,10 @@ struct SearchMatch
     double scorePct { 0.0 };
     double cosine { 0.0 };
     juce::String presetPath;
-    juce::String previewWavPath;
+    juce::String previewWavPath;  // the register closest to the query (double-click plays this one)
+    juce::String previewMidPath;  // C4 preview (high register button)
+    juce::String previewLowPath;  // C2 preview (low register button); empty for presets indexed without one
+    bool recommendedLow { false };  // the backend picked the low register for this query
     juce::String alsoInText;
     int duplicateCount { 0 };
 };
