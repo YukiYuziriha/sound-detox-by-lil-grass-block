@@ -253,7 +253,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Serum Finder Local Backend", version="1.5.0", lifespan=_lifespan)
+app = FastAPI(title="Serum Finder Local Backend", version="1.5.1", lifespan=_lifespan)
 
 
 @app.exception_handler(Exception)

@@ -73,14 +73,66 @@ def _preview_low_path_for(cache_dir: Path, preset_path: Path) -> Path:
     return cache_dir / f"{digest}_{_safe_filename(preset_path.stem)}_low.mp3"
 
 
+CSLS_K = 50
+# Rows of the [rows, N_anchors] float32 similarity block computed at once. 128 rows keep the
+# peak at ~0.15 GB for a 22k-preset library (224k anchors); 512 rows plus an argpartition index
+# copy needed ~2 GB on top of the loaded models and could end a finished run with MemoryError.
+_HUB_CHUNK_ROWS = 128
+_HUB_CHUNK_ROWS_LOW_MEM = 16
+# Mid-run exports (every _MID_RUN_EXPORT_INTERVAL_SEC) only compute CSLS stats while they are cheap
+# (cost grows with N_anchors^2: ~20k anchors take a few seconds, 150k take minutes).
+_HUB_MIDRUN_MAX_ANCHORS = 20_000
+_HUB_META_KEY = "hub_mean_sig"
+_HUB_LOW_MEMORY_NOTE = (
+    "Not enough free memory to compute the search statistics; search works without them "
+    "(slightly less accurate). Close other programs and run indexing again to add them."
+)
+
+
+def _hub_blas_threads() -> int:
+    """BLAS threads for the CSLS pass: a quarter of the cores (1..4), so the DAW and desktop stay responsive."""
+    return max(1, min(4, (os.cpu_count() or 2) // 4))
+
+
+@contextlib.contextmanager
+def _limit_blas_threads(n_threads: int) -> Iterator[None]:
+    """Temporarily cap numpy's BLAS pool (threadpoolctl comes with librosa -> scikit-learn)."""
+    try:
+        from threadpoolctl import threadpool_limits
+
+        limiter: Any = threadpool_limits(limits=max(1, int(n_threads)), user_api="blas")
+    except Exception:
+        limiter = contextlib.nullcontext()
+    with limiter:
+        yield
+
+
+def csls_hub_signature(timbre_mat: np.ndarray, anchor_group_ids: np.ndarray, k: int = CSLS_K) -> str:
+    """Hash of everything hub_mean depends on, so an unchanged index reuses the saved hub_mean.npy."""
+    t = np.ascontiguousarray(timbre_mat)
+    g = np.ascontiguousarray(anchor_group_ids, dtype=np.int64)
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"csls-v1|{t.shape}|{t.dtype.str}|{int(k)}|".encode("ascii"))
+    h.update(memoryview(t).cast("B"))
+    h.update(memoryview(g).cast("B"))
+    return h.hexdigest()
+
+
 def compute_csls_hub_mean(
     timbre_mat: np.ndarray,
     anchor_to_preset: np.ndarray,
     group_ids: np.ndarray,
-    k: int = 50,
-    chunk_size: int = 512,
+    k: int = CSLS_K,
+    chunk_size: int = _HUB_CHUNK_ROWS,
+    blas_threads: int | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> np.ndarray:
-    """Compute per-anchor mean cosine similarity to top-k impostor (other-group) anchors."""
+    """Compute per-anchor mean cosine similarity to top-k impostor (other-group) anchors.
+
+    Memory: one [chunk_size, N] float32 block (+ a bool mask of the same shape), partitioned in
+    place. CPU: BLAS capped to `blas_threads` (default _hub_blas_threads()). `progress(done, total)`
+    is called after every chunk.
+    """
     n_anc = int(timbre_mat.shape[0])
     if n_anc == 0:
         return np.zeros(0, dtype=np.float32)
@@ -89,18 +141,23 @@ def compute_csls_hub_mean(
     anc_gids = np.asarray(group_ids, dtype=np.int64)[a2p]
     hub_mean = np.zeros(n_anc, dtype=np.float32)
     k_take = min(max(1, int(k)), n_anc)
-    for s in range(0, n_anc, chunk_size):
-        e = min(n_anc, s + chunk_size)
-        sim = t_f32[s:e] @ t_f32.T
-        same_g = anc_gids[s:e, None] == anc_gids[None, :]
-        sim[same_g] = -2.0
-        idx = np.argpartition(-sim, kth=k_take - 1, axis=1)[:, :k_take]
-        vals = np.take_along_axis(sim, idx, axis=1)
-        for r_i in range(e - s):
-            valid_vals = vals[r_i][vals[r_i] > -1.5]
-            if valid_vals.size > 0:
-                hub_mean[s + r_i] = float(np.mean(valid_vals))
-    return hub_mean.astype(np.float32)
+    kth = n_anc - k_take
+    rows = max(1, int(chunk_size))
+    with _limit_blas_threads(blas_threads if blas_threads is not None else _hub_blas_threads()):
+        for s in range(0, n_anc, rows):
+            e = min(n_anc, s + rows)
+            sim = t_f32[s:e] @ t_f32.T
+            sim[anc_gids[s:e, None] == anc_gids[None, :]] = -2.0  # same preset group is not an impostor
+            sim.partition(kth, axis=1)  # in place: the k largest values end up in the last k columns
+            top = sim[:, kth:]
+            valid = top > -1.5
+            counts = valid.sum(axis=1)
+            sums = np.where(valid, top, 0.0).sum(axis=1, dtype=np.float64)
+            hub_mean[s:e] = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+            del sim, top, valid
+            if progress is not None:
+                progress(e, n_anc)
+    return hub_mean
 
 
 def _effective_synth(preset_path: Path) -> str:
@@ -1057,8 +1114,92 @@ class PresetIndexer:
                 out.append((synth_kind, left))
         return out
 
-    def export_index(self, compute_hub_stats: bool = True) -> int:
-        """Atomically export timbre.npy + fingerprints.npy + clap.npy + hub_mean.npy + metadata.json."""
+    def _get_meta(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row["value"])
+
+    def _set_meta(self, key: str, value: str | None) -> None:
+        with self._connect() as conn:
+            if value is None:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            else:
+                conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+            conn.commit()
+
+    def _hub_stats_for_export(
+        self,
+        timbre_mat: np.ndarray,
+        anchor_to_preset: list[int],
+        group_ids: list[int],
+        compute_full: bool,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> tuple[np.ndarray, str | None]:
+        """hub_mean for this export + its signature (None when the zeros fallback is written).
+
+        Reuses the saved hub_mean.npy when nothing it depends on changed. Computes it when
+        `compute_full` or the index is small; never lets a MemoryError end the export.
+        """
+        n_anc = int(timbre_mat.shape[0])
+        zeros = np.zeros(n_anc, dtype=np.float32)
+        if n_anc == 0:
+            return zeros, None
+        a2p = np.asarray(anchor_to_preset, dtype=np.int64)
+        gids = np.asarray(group_ids, dtype=np.int64)
+        sig = csls_hub_signature(timbre_mat, gids[a2p], CSLS_K)
+        hub_path = self.config.index_dir / "hub_mean.npy"
+        if self._get_meta(_HUB_META_KEY) == sig and hub_path.is_file():
+            try:
+                saved = np.load(str(hub_path)).astype(np.float32).ravel()
+                if saved.size == n_anc and np.isfinite(saved).all():
+                    return saved, sig
+            except (OSError, ValueError, EOFError):
+                pass
+        if not compute_full and n_anc > _HUB_MIDRUN_MAX_ANCHORS:
+            return zeros, None
+
+        report: Callable[[int, int], None] | None = None
+        if progress_cb is not None and n_anc > _HUB_MIDRUN_MAX_ANCHORS:
+            counts = self.get_counts()
+            last_pct = [-1]
+
+            def report(done: int, total: int) -> None:
+                pct = done * 100 // max(1, total)
+                if pct >= last_pct[0] + 5 or done >= total:
+                    last_pct[0] = pct
+                    progress_cb(
+                        {
+                            **counts,
+                            "current_preset": f"Saving the index: search statistics {pct}%",
+                            "log": f"Computing search statistics for {total:,} anchors: {pct}%",
+                        }
+                    )
+
+            report(0, n_anc)
+
+        for rows in (_HUB_CHUNK_ROWS, _HUB_CHUNK_ROWS_LOW_MEM):
+            try:
+                return compute_csls_hub_mean(timbre_mat, a2p, gids, k=CSLS_K, chunk_size=rows, progress=report), sig
+            except MemoryError:
+                gc.collect()
+        if progress_cb is not None:
+            try:
+                progress_cb({**self.get_counts(), "log": _HUB_LOW_MEMORY_NOTE})
+            except MemoryError:
+                pass
+        print(f"[indexer] {_HUB_LOW_MEMORY_NOTE}", file=sys.stderr, flush=True)
+        return zeros, None
+
+    def export_index(
+        self,
+        compute_hub_stats: bool = True,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    ) -> int:
+        """Atomically export timbre.npy + fingerprints.npy + clap.npy + hub_mean.npy + metadata.json.
+
+        compute_hub_stats=False (mid-run exports): the CSLS hub_mean is only computed while it is
+        cheap (<= _HUB_MIDRUN_MAX_ANCHORS) or reused when unchanged; otherwise zeros (CSLS off).
+        """
         with self._connect() as conn:
             row_ver = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
             if row_ver is not None and int(row_ver["value"]) != FEATURE_VERSION:
@@ -1176,15 +1317,13 @@ class PresetIndexer:
             np.concatenate(timbre_chunks, axis=0) if timbre_chunks else np.zeros((0, TIMBRE_DIM), dtype=np.float16)
         )
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
-        if compute_hub_stats and timbre_mat.shape[0] > 0:
-            hub_mean = compute_csls_hub_mean(
-                timbre_mat,
-                np.asarray(anchor_to_preset, dtype=np.int64),
-                np.asarray(group_ids, dtype=np.int64),
-                k=50,
-            )
-        else:
-            hub_mean = np.zeros(timbre_mat.shape[0], dtype=np.float32)
+        hub_mean, hub_sig = self._hub_stats_for_export(
+            timbre_mat, anchor_to_preset, list(group_ids), compute_hub_stats, progress_cb
+        )
+        # The signature names the hub_mean.npy on disk: drop it before the files change and set it
+        # only after they are in place, so a crash in between just means one more recompute.
+        if hub_sig is None or self._get_meta(_HUB_META_KEY) != hub_sig:
+            self._set_meta(_HUB_META_KEY, None)
         idx = self.config.index_dir
         tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
         tmp_paths: list[tuple[Path, Path]] = []
@@ -1202,7 +1341,7 @@ class PresetIndexer:
             meta_payload = {
                 "feature_version": FEATURE_VERSION,
                 "timbre_dim": TIMBRE_DIM,
-                "csls_k": 50,
+                "csls_k": CSLS_K,
                 "presets": presets_meta,
                 "anchor_to_preset": anchor_to_preset,
                 "anchor_slots": anchor_slots,
@@ -1219,6 +1358,8 @@ class PresetIndexer:
             for src_tmp, _dst in tmp_paths:
                 src_tmp.unlink(missing_ok=True)
             raise
+        if hub_sig is not None:
+            self._set_meta(_HUB_META_KEY, hub_sig)
         (idx / "embeddings.npy").unlink(missing_ok=True)  # pre-v2 index file
         return len(presets_meta)
 
@@ -1345,7 +1486,7 @@ class PresetIndexer:
                     now_mono = time.monotonic()
                     index_missing = not (self.config.index_dir / "metadata.json").is_file()
                     if dirty and (index_missing or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
-                        self.export_index(compute_hub_stats=(len(active_rows) <= 2000))
+                        self.export_index(compute_hub_stats=False)
                         dirty = False
                         last_export_t = time.monotonic()
 
@@ -1363,7 +1504,9 @@ class PresetIndexer:
         )
         counts = self.get_counts()
         if dirty or index_missing or not stopped:
-            exported = self.export_index(compute_hub_stats=True)
+            if progress_cb:
+                progress_cb({**counts, "current_preset": "Saving the index...", "log": "Saving the index..."})
+            exported = self.export_index(compute_hub_stats=True, progress_cb=progress_cb)
             counts = self.get_counts()
             if progress_cb:
                 progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} presets ready)."})
@@ -1372,7 +1515,26 @@ class PresetIndexer:
         return counts
 
 
+def _lower_own_priority() -> None:
+    """The CLI indexer (run by Setup) also embeds and exports in this process: yield to the DAW / desktop.
+
+    Render workers already run below normal (Popen creationflags on Windows, os.nice in the worker).
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        else:
+            os.nice(5)
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _lower_own_priority()
     parser = argparse.ArgumentParser(description="Batch index Serum 1 & Serum 2 presets.")
     parser.add_argument("--limit", type=int, default=None, help="Max pending presets to render in this run.")
     parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed presets.")
@@ -1396,7 +1558,9 @@ def main() -> int:
     cfg = load_config()
     indexer = PresetIndexer(config=cfg)
     if args.export_only:
-        exported = indexer.export_index()
+        exported = indexer.export_index(
+            progress_cb=lambda info: print(str(info.get("log", "")), flush=True) if info.get("log") else None
+        )
         meta = json.loads((cfg.index_dir / "metadata.json").read_text(encoding="utf-8"))
         dup_groups = len(meta.get("duplicate_groups", []))
         print(f"Exported {exported} presets ({dup_groups} duplicate groups).")
