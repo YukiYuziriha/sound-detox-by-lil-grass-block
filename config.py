@@ -99,6 +99,7 @@ class AppConfig:
     render_timeout_sec: int = 20
     batch_size_per_worker: int = 10
     render_workers: int = 0  # 0 = auto (half the CPU threads, max 8); always capped by free memory
+    disable_s2_clips: bool = True
     clap_model: str = "laion/clap-htsat-unfused"
     backend_host: str = "127.0.0.1"
     backend_port: int = 8765
@@ -146,6 +147,7 @@ class AppConfig:
             "render_timeout_sec": self.render_timeout_sec,
             "batch_size_per_worker": self.batch_size_per_worker,
             "render_workers": self.render_workers,
+            "disable_s2_clips": self.disable_s2_clips,
             "clap_model": self.clap_model,
             "backend_host": self.backend_host,
             "backend_port": self.backend_port,
@@ -438,6 +440,8 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
             cfg.batch_size_per_worker = int(raw["batch_size_per_worker"])
         if "render_workers" in raw:
             cfg.render_workers = int(raw["render_workers"])
+        if "disable_s2_clips" in raw:
+            cfg.disable_s2_clips = bool(raw["disable_s2_clips"])
         if raw.get("clap_model"):
             cfg.clap_model = str(raw["clap_model"])
         if raw.get("backend_host"):

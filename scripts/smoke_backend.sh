@@ -78,11 +78,19 @@ fi
 echo "==> Import check (same modules as the installer)"
 "$VENV_PY" -X utf8 -c "import numpy, librosa, soundfile, torch, transformers, onnxruntime, dawdreamer, pedalboard, fastapi, uvicorn, serum2_preset_loader, dotenv, multipart; print('ok')"
 
-echo "==> Loading models/timbre_encoder_v2.onnx"
+echo "==> Loading ONNX models & MP3 audio codec check"
 "$VENV_PY" -X utf8 -c "
-import onnxruntime as ort
-s = ort.InferenceSession('models/timbre_encoder_v2.onnx', providers=['CPUExecutionProvider'])
-print('    inputs:', [(i.name, i.shape) for i in s.get_inputs()])
+import io, numpy as np, onnxruntime as ort, soundfile as sf
+for p in ('models/timbre_encoder_v3.onnx', 'models/basic_pitch_nmp.onnx'):
+    s = ort.InferenceSession(p, providers=['CPUExecutionProvider'])
+    print('   ', p, 'inputs:', [(i.name, i.shape) for i in s.get_inputs()])
+t = (0.3 * np.sin(2 * np.pi * 220 * np.arange(4800) / 48000)).astype(np.float32)
+buf = io.BytesIO()
+sf.write(buf, np.stack([t, t], axis=1), 48000, format='MP3', subtype='MPEG_LAYER_III', bitrate_mode='CONSTANT', compression_level=0.25)
+buf.seek(0)
+y, sr = sf.read(buf)
+assert y.shape[0] > 0 and sr == 48000, (y.shape, sr)
+print('    mp3 ok:', len(buf.getvalue()), 'bytes')
 "
 
 echo "==> Starting server.py on 127.0.0.1:${PORT}"

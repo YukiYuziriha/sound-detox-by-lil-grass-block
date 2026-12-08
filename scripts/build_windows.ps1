@@ -35,7 +35,7 @@ exe = Path("SerumFinderSetup.exe")
 assert exe.is_file(), "SerumFinderSetup.exe missing"
 with zipfile.ZipFile("plugin/build/payload.zip") as zf:
     names = set(zf.namelist())
-for req in ("payload_version.txt", "models/timbre_encoder_v2.onnx", "server.py"):
+for req in ("payload_version.txt", "models/timbre_encoder_v3.onnx", "models/basic_pitch_nmp.onnx", "server.py"):
     assert req in names, f"payload.zip missing {req}"
 assert any(n.startswith("Serum Finder.vst3/Contents/x86_64-win/") for n in names), "no Windows VST3 binary in payload"
 assert any(n.startswith("Serum Finder Capture.vst3/Contents/x86_64-win/") for n in names), "no Windows Capture VST3 binary in payload"

@@ -18,7 +18,7 @@ import numpy as np
 from config import AppConfig, load_config, norm_path_key
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError, get_audio_duration
 from src import features as F
-from src.timbre import TimbreEmbedder
+from src.timbre import TimbreEmbedder, extract_onset_gated_windows
 
 MAX_TOP_K = 100
 VALID_SYNTH_FILTERS = frozenset({"all", "serum1", "serum2"})
@@ -109,6 +109,8 @@ class _IndexSnapshot:
     group_members: dict[int, list[int]]
     mtime: float
     file_sig: tuple[tuple[int, int], ...]
+    hub_mean: np.ndarray | None = None
+    hub_mean_avg: float = 0.0
 
 
 def _snapshot_consistent(snap: _IndexSnapshot) -> bool:
@@ -129,14 +131,18 @@ def _snapshot_consistent(snap: _IndexSnapshot) -> bool:
 class PresetSearchEngine:
     """Loads timbre.npy + fingerprints.npy + clap.npy + metadata.json and finds Top-K presets."""
 
-    # Global fixed blend weights tuned across clean, low-bass, realistic, and user real samples.
+    # Global fixed blend weights tuned on 15.3k 100%-CLAP live v6 Stage 7 benchmarks.
     TIMBRE_WEIGHT = 1.0
-    FP_WEIGHT = 0.25
+    FP_WEIGHT = 0.10
     CLAP_WEIGHT = 0.30
     CLAP_WEIGHT_LOW = 0.08
     CLAP_RAMP_SLOT_LO = 1.5  # <= ~A1 -> CLAP_WEIGHT_LOW
     CLAP_RAMP_SLOT_HI = 3.5  # >= ~A2 -> CLAP_WEIGHT
     ANCHOR_SOFTMAX_TAU = 0.05
+    WINDOW_SOFTMAX_TAU = 0.05
+    MAX_QUERY_WINDOWS = 6
+    CSLS_BETA = 0.50
+    PREVIEW_SPLIT_MIDI = 48  # C3 midpoint between C2 (36) low and C4 (60) mid previews
 
     def __init__(
         self,
@@ -150,6 +156,7 @@ class PresetSearchEngine:
         self._lock = threading.Lock()
         self._snapshot: _IndexSnapshot | None = None
         self._index_busy: bool = False
+        self._deep_matcher: Any = None
 
     # Backwards-compatible read-only views for evaluation scripts
     @property
@@ -218,6 +225,10 @@ class PresetSearchEngine:
     def metadata_path(self) -> Path:
         return self.config.index_dir / "metadata.json"
 
+    @property
+    def hub_mean_path(self) -> Path:
+        return self.config.index_dir / "hub_mean.npy"
+
     def _clear(self) -> None:
         self._snapshot = None
         self._index_busy = False
@@ -279,6 +290,22 @@ class PresetSearchEngine:
         for idx, gid in enumerate(group_ids_list):
             members.setdefault(gid, []).append(idx)
 
+        hub_mean: np.ndarray | None = None
+        hub_mean_avg = 0.0
+        if self.hub_mean_path.is_file():
+            try:
+                cand_hm = np.load(str(self.hub_mean_path)).astype(np.float32).ravel()
+                if (
+                    cand_hm.size == timbre.shape[0]
+                    and np.isfinite(cand_hm).all()
+                    and cand_hm.size > 0
+                    and float(np.max(np.abs(cand_hm))) > 1e-6
+                ):
+                    hub_mean = cand_hm
+                    hub_mean_avg = float(np.mean(cand_hm))
+            except (OSError, ValueError, EOFError):
+                hub_mean = None
+
         snap = _IndexSnapshot(
             timbre=timbre,
             fingerprints=fingerprints,
@@ -292,6 +319,8 @@ class PresetSearchEngine:
             group_members=members,
             mtime=mtime,
             file_sig=file_sig,
+            hub_mean=hub_mean,
+            hub_mean_avg=hub_mean_avg,
         )
         if not _snapshot_consistent(snap):
             return "inconsistent", None
@@ -308,7 +337,8 @@ class PresetSearchEngine:
             try:
                 stats = [p.stat() for p in paths]
                 mtime = max(st.st_mtime for st in stats)
-                file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats)
+                hm_sig = (self.hub_mean_path.stat().st_mtime_ns, self.hub_mean_path.stat().st_size) if self.hub_mean_path.is_file() else (0, -1)
+                file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats) + (hm_sig,)
             except OSError:
                 return
 
@@ -329,7 +359,8 @@ class PresetSearchEngine:
                     try:
                         stats = [p.stat() for p in paths]
                         mtime = max(st.st_mtime for st in stats)
-                        file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats)
+                        hm_sig = (self.hub_mean_path.stat().st_mtime_ns, self.hub_mean_path.stat().st_size) if self.hub_mean_path.is_file() else (0, -1)
+                        file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats) + (hm_sig,)
                     except OSError:
                         break
 
@@ -463,15 +494,14 @@ class PresetSearchEngine:
 
         return 0.0, (float(limit) if (limit and file_dur > limit) else None)
 
-    def _score_all_for_snapshot(
+    def _decode_query_audio(
         self,
         query_audio: Path,
-        snap: _IndexSnapshot,
         offset_sec: float = 0.0,
         duration_sec: float | None = None,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Decode query audio once -> (y_feature_sr_22k, y_native, native_sr)."""
         try:
-            # Decode once at native sample rate and resample in memory for 22.05 kHz and 48 kHz
             y_raw, native_sr = librosa.load(
                 str(query_audio),
                 sr=None,
@@ -493,13 +523,59 @@ class PresetSearchEngine:
             y = librosa.resample(y_native, orig_sr=int(native_sr), target_sr=F.FEATURE_SR).astype(np.float32)
         if y.size == 0 or float(np.max(np.abs(y))) < 1e-5:
             raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
+        return y, y_native, int(native_sr)
 
-        q_timbre = self.timbre.embed_waveform(y)
-        t_scores, _ = self._aggregate_anchor_scores(snap.timbre @ q_timbre, snap)
+    def _score_with_slots(
+        self,
+        query_audio: Path,
+        snap: _IndexSnapshot,
+        y: np.ndarray,
+        y_native: np.ndarray,
+        native_sr: int,
+        offset_sec: float = 0.0,
+        duration_sec: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        wins = extract_onset_gated_windows(y, sr=F.FEATURE_SR, max_windows=self.MAX_QUERY_WINDOWS)
+        if hasattr(self.timbre, "embed_waveforms"):
+            q_embs = self.timbre.embed_waveforms(wins, batch_size=len(wins)).astype(np.float32)
+        else:
+            q_embs = np.stack([self.timbre.embed_waveform(w) for w in wins], axis=0).astype(np.float32)
 
-        q = F.query_fingerprints(y)  # [n_shifts, D]
-        anchor_scores = (snap.fingerprints @ q.T).max(axis=1)
-        fp_scores, best_slot = self._aggregate_anchor_scores(anchor_scores, snap)
+        raw_anc = q_embs @ snap.timbre.T  # [W, N_anc]
+        hub_term = (
+            (float(self.CSLS_BETA) * (snap.hub_mean - float(snap.hub_mean_avg))).astype(np.float32)
+            if (snap.hub_mean is not None and self.CSLS_BETA > 0.0)
+            else None
+        )
+
+        w_scores: list[np.ndarray] = []
+        w_slots: list[np.ndarray] = []
+        for wi in range(q_embs.shape[0]):
+            a_sc = raw_anc[wi] if hub_term is None else (raw_anc[wi] - hub_term)
+            ps_w, bs_w = self._aggregate_anchor_scores(a_sc, snap)
+            w_scores.append(ps_w)
+            w_slots.append(bs_w)
+
+        if len(w_scores) == 1:
+            t_scores = w_scores[0]
+            t_best_slot = w_slots[0]
+        else:
+            mat_wn = np.stack(w_scores, axis=0)
+            mx = np.max(mat_wn, axis=0, keepdims=True)
+            ex = np.exp((mat_wn - mx) / self.WINDOW_SOFTMAX_TAU)
+            t_scores = (np.sum(ex * mat_wn, axis=0) / np.maximum(np.sum(ex, axis=0), 1e-12)).astype(np.float32)
+            best_win = np.argmax(mat_wn, axis=0)
+            t_best_slot = np.stack(w_slots, axis=0)[best_win, np.arange(len(snap.presets))]
+
+        fp_scores: np.ndarray | None = None
+        slot_ref_scores = t_scores
+        clap_slot = t_best_slot
+        if float(self.FP_WEIGHT) > 0.0:
+            q = F.query_fingerprints(y)  # [n_shifts, D]
+            anchor_scores = (snap.fingerprints @ q.T).max(axis=1)
+            fp_scores, fp_best_slot = self._aggregate_anchor_scores(anchor_scores, snap)
+            slot_ref_scores = fp_scores
+            clap_slot = fp_best_slot
 
         if hasattr(self.embedder, "embed_waveform"):
             clap_q = self.embedder.embed_waveform(y_native, sr=int(native_sr), apply_dereverb=False)
@@ -511,9 +587,34 @@ class PresetSearchEngine:
                 duration_sec=duration_sec,
             )
         clap_scores = snap.clap @ clap_q
-        cw = self._effective_clap_weight(fp_scores, best_slot, snap.max_anchors, slot_known=snap.slot_known)
-        denom = self.TIMBRE_WEIGHT + self.FP_WEIGHT + cw
-        return (self.TIMBRE_WEIGHT * t_scores + self.FP_WEIGHT * fp_scores + cw * clap_scores) / denom
+        cw = self._effective_clap_weight(slot_ref_scores, clap_slot, snap.max_anchors, slot_known=snap.slot_known)
+        num = self.TIMBRE_WEIGHT * t_scores + cw * clap_scores
+        denom = self.TIMBRE_WEIGHT + cw
+        if fp_scores is not None and float(self.FP_WEIGHT) > 0.0:
+            num = num + self.FP_WEIGHT * fp_scores
+            denom = denom + self.FP_WEIGHT
+        return (num / denom).astype(np.float32), t_best_slot
+
+    def _score_all_for_snapshot(
+        self,
+        query_audio: Path,
+        snap: _IndexSnapshot,
+        offset_sec: float = 0.0,
+        duration_sec: float | None = None,
+    ) -> np.ndarray:
+        y, y_native, native_sr = self._decode_query_audio(
+            query_audio, offset_sec=offset_sec, duration_sec=duration_sec
+        )
+        scores, _ = self._score_with_slots(
+            query_audio,
+            snap,
+            y=y,
+            y_native=y_native,
+            native_sr=native_sr,
+            offset_sec=offset_sec,
+            duration_sec=duration_sec,
+        )
+        return scores
 
     def score_all(
         self,
@@ -580,6 +681,8 @@ class PresetSearchEngine:
         exclude_arps: bool = True,
         start_sec: float | None = None,
         end_sec: float | None = None,
+        deep_match: bool = False,
+        deep_match_k: int = 20,
     ) -> list[dict[str, Any]]:
         """Find Top-K Serum presets that best match a reference audio file."""
         k_req = int(top_k if top_k is not None else self.config.default_top_k)
@@ -610,8 +713,17 @@ class PresetSearchEngine:
         if valid.size == 0:
             return []
 
-        scores = self._score_all_for_snapshot(
-            query_audio, snap, offset_sec=offset_sec, duration_sec=duration_sec
+        y, y_native, native_sr = self._decode_query_audio(
+            query_audio, offset_sec=offset_sec, duration_sec=duration_sec
+        )
+        scores, best_slot = self._score_with_slots(
+            query_audio,
+            snap,
+            y=y,
+            y_native=y_native,
+            native_sr=native_sr,
+            offset_sec=offset_sec,
+            duration_sec=duration_sec,
         )
         valid_list = valid.tolist()
         valid_set = set(valid_list)
@@ -628,8 +740,32 @@ class PresetSearchEngine:
         rep_scores = np.asarray([pair[1] for pair in best_by_group.values()], dtype=np.float32)
 
         k = max(1, min(k_req, rep_indices.size))
-        top_local = np.argpartition(-rep_scores, k - 1)[:k]
+        n_rerank = max(k, min(int(deep_match_k), rep_indices.size)) if deep_match else k
+        top_local = np.argpartition(-rep_scores, n_rerank - 1)[:n_rerank]
         top_local = top_local[np.argsort(-rep_scores[top_local], kind="stable")]
+
+        if deep_match and n_rerank > 1:
+            try:
+                if self._deep_matcher is None:
+                    from src.deep_match import DeepMatcher
+
+                    self._deep_matcher = DeepMatcher()
+                cand_items = [snap.presets[int(rep_indices[loc_i])] for loc_i in top_local]
+                cand_scores = rep_scores[top_local]
+                rerank_order = self._deep_matcher.rerank_shortlist(
+                    y_22k=y,
+                    candidates=cand_items,
+                    fast_scores=cand_scores,
+                    timbre_embedder=self.timbre,
+                    cfg=self.config,
+                )
+                top_local = top_local[np.asarray(rerank_order, dtype=np.int64)]
+            except Exception as exc:
+                import sys
+
+                print(f"[search] Deep Match fallback to fast search: {exc}", file=sys.stderr)
+
+        top_local = top_local[:k]
 
         results: list[dict[str, Any]] = []
         for rank, loc_i in enumerate(top_local, start=1):
@@ -638,6 +774,17 @@ class PresetSearchEngine:
             val = float(rep_scores[loc_i])
             gid = int(snap.group_ids[orig_i])
             also_in, also_in_text = self._format_also_in(orig_i, gid, snap=snap, valid_set=valid_set)
+            mid_path = str(item.get("preview_wav", ""))
+            low_path = str(item.get("preview_low_wav", ""))
+            slot_i = int(best_slot[orig_i]) if best_slot.size > orig_i else -1
+            is_low_reg = (
+                bool(low_path)
+                and bool(snap.slot_known[orig_i])
+                and 0 <= slot_i < len(F.ANCHOR_NOTES)
+                and F.ANCHOR_NOTES[slot_i] < self.PREVIEW_SPLIT_MIDI
+                and os.path.isfile(low_path)
+            )
+            chosen_preview = low_path if is_low_reg else mid_path
             results.append(
                 {
                     "rank": rank,
@@ -648,7 +795,10 @@ class PresetSearchEngine:
                     "score_pct": round(max(0.0, min(100.0, val * 100.0)), 1),
                     "cosine": round(val, 4),
                     "preset_path": item["preset_path"],
-                    "preview_wav_path": item["preview_wav"],
+                    "preview_wav_path": chosen_preview,
+                    "preview_mid_path": mid_path,
+                    "preview_low_path": low_path,
+                    "preview_register": "low" if is_low_reg else "mid",
                     "group_id": gid,
                     "also_in": also_in,
                     "also_in_text": also_in_text,

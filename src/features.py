@@ -26,7 +26,7 @@ import warnings
 import librosa
 import numpy as np
 
-FEATURE_VERSION = 5
+FEATURE_VERSION = 6
 
 FEATURE_SR = 22050
 HOP = 256

@@ -65,7 +65,42 @@ def _safe_filename(name: str) -> str:
 
 def _preview_path_for(cache_dir: Path, preset_path: Path) -> Path:
     digest = hashlib.sha1(str(preset_path).encode("utf-8")).hexdigest()[:12]
-    return cache_dir / f"{digest}_{_safe_filename(preset_path.stem)}.wav"
+    return cache_dir / f"{digest}_{_safe_filename(preset_path.stem)}.mp3"
+
+
+def _preview_low_path_for(cache_dir: Path, preset_path: Path) -> Path:
+    digest = hashlib.sha1(str(preset_path).encode("utf-8")).hexdigest()[:12]
+    return cache_dir / f"{digest}_{_safe_filename(preset_path.stem)}_low.mp3"
+
+
+def compute_csls_hub_mean(
+    timbre_mat: np.ndarray,
+    anchor_to_preset: np.ndarray,
+    group_ids: np.ndarray,
+    k: int = 50,
+    chunk_size: int = 512,
+) -> np.ndarray:
+    """Compute per-anchor mean cosine similarity to top-k impostor (other-group) anchors."""
+    n_anc = int(timbre_mat.shape[0])
+    if n_anc == 0:
+        return np.zeros(0, dtype=np.float32)
+    t_f32 = np.ascontiguousarray(timbre_mat, dtype=np.float32)
+    a2p = np.asarray(anchor_to_preset, dtype=np.int64)
+    anc_gids = np.asarray(group_ids, dtype=np.int64)[a2p]
+    hub_mean = np.zeros(n_anc, dtype=np.float32)
+    k_take = min(max(1, int(k)), n_anc)
+    for s in range(0, n_anc, chunk_size):
+        e = min(n_anc, s + chunk_size)
+        sim = t_f32[s:e] @ t_f32.T
+        same_g = anc_gids[s:e, None] == anc_gids[None, :]
+        sim[same_g] = -2.0
+        idx = np.argpartition(-sim, kth=k_take - 1, axis=1)[:, :k_take]
+        vals = np.take_along_axis(sim, idx, axis=1)
+        for r_i in range(e - s):
+            valid_vals = vals[r_i][vals[r_i] > -1.5]
+            if valid_vals.size > 0:
+                hub_mean[s + r_i] = float(np.mean(valid_vals))
+    return hub_mean.astype(np.float32)
 
 
 def _effective_synth(preset_path: Path) -> str:
@@ -145,6 +180,7 @@ class PresetIndexer:
                     library_name TEXT NOT NULL,
                     extension TEXT NOT NULL,
                     preview_wav TEXT NOT NULL,
+                    preview_low_wav TEXT DEFAULT '',
                     anchor_wavs TEXT DEFAULT '[]',
                     anchor_notes TEXT DEFAULT '[]',
                     embedding_count INTEGER DEFAULT 1,
@@ -176,6 +212,8 @@ class PresetIndexer:
                 conn.execute("ALTER TABLE presets ADD COLUMN file_mtime REAL DEFAULT 0")
             if "file_size" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN file_size INTEGER DEFAULT -1")
+            if "preview_low_wav" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN preview_low_wav TEXT DEFAULT ''")
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             # Only stamp feature_version on a brand-new empty DB. Never destructively wipe
             # existing embeddings from __init__(); upgrades happen explicitly in run().
@@ -218,7 +256,7 @@ class PresetIndexer:
 
             conn.execute(
                 "UPDATE presets SET status = 'pending', embedding = NULL, fingerprints = NULL, "
-                "timbre_embs = NULL, anchor_wavs = '[]', anchor_notes = '[]', error = '' "
+                "timbre_embs = NULL, preview_low_wav = '', anchor_wavs = '[]', anchor_notes = '[]', error = '' "
                 "WHERE status IN ('indexed', 'rendered', 'failed')"
             )
             conn.execute(
@@ -283,7 +321,7 @@ class PresetIndexer:
             existing_rows = conn.execute(
                 """
                 SELECT id, preset_path, library_name, status, file_hash,
-                       file_mtime, file_size, preview_wav, anchor_wavs
+                       file_mtime, file_size, preview_wav, COALESCE(preview_low_wav, '') AS preview_low_wav, anchor_wavs
                 FROM presets
                 """
             ).fetchall()
@@ -319,13 +357,14 @@ class PresetIndexer:
                     prev = existing_by_key.get(norm_key)
                     if prev is None:
                         preview_wav = str(_preview_path_for(self.config.cache_dir, resolved_path))
+                        preview_low_wav = str(_preview_low_path_for(self.config.cache_dir, resolved_path))
                         synth = _effective_synth(resolved_path)
                         cur = conn.execute(
                             """
                             INSERT OR IGNORE INTO presets
-                            (preset_path, preset_name, synth, library_name, extension, preview_wav,
+                            (preset_path, preset_name, synth, library_name, extension, preview_wav, preview_low_wav,
                              anchor_wavs, anchor_notes, embedding_count, status, error, file_mtime, file_size, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
                             """,
                             (
                                 resolved,
@@ -334,6 +373,7 @@ class PresetIndexer:
                                 eff_lib_name,
                                 resolved_path.suffix,
                                 preview_wav,
+                                preview_low_wav,
                                 file_mtime,
                                 file_size,
                                 now,
@@ -387,7 +427,7 @@ class PresetIndexer:
                             """
                             UPDATE presets
                             SET status = 'pending', embedding = NULL, fingerprints = NULL, timbre_embs = NULL,
-                                anchor_wavs = '[]', anchor_notes = '[]', file_hash = '', content_hash = '',
+                                preview_low_wav = '', anchor_wavs = '[]', anchor_notes = '[]', file_hash = '', content_hash = '',
                                 error = '', file_mtime = ?, file_size = ?, updated_at = ?
                             WHERE id = ?
                             """,
@@ -417,11 +457,15 @@ class PresetIndexer:
                 for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
                     if str(ap).endswith(".npz"):
                         stale_files.append(Path(str(ap)))
-                preview_str = str(prev["preview_wav"] or "")
-                if preview_str:
-                    norm_prev = norm_path_key(preview_str)
-                    if norm_prev.startswith(cache_prefix):
-                        stale_files.append(Path(preview_str))
+                for p_col in ("preview_wav", "preview_low_wav"):
+                    preview_str = str(prev[p_col] or "")
+                    if preview_str:
+                        norm_prev = norm_path_key(preview_str)
+                        if norm_prev.startswith(cache_prefix):
+                            p_obj = Path(preview_str)
+                            stale_files.append(p_obj)
+                            if p_obj.suffix.lower() == ".mp3":
+                                stale_files.append(p_obj.with_suffix(".wav"))
 
             conn.commit()
 
@@ -453,6 +497,7 @@ class PresetIndexer:
         row_id: int,
         status: str,
         preview_wav: str | None = None,
+        preview_low_wav: str | None = None,
         anchor_wavs: list[str] | None = None,
         anchor_notes: list[int] | None = None,
         error: str = "",
@@ -461,10 +506,12 @@ class PresetIndexer:
             if preview_wav is not None:
                 if anchor_notes is not None:
                     conn.execute(
-                        "UPDATE presets SET status = ?, preview_wav = ?, anchor_wavs = ?, anchor_notes = ?, error = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE presets SET status = ?, preview_wav = ?, preview_low_wav = COALESCE(?, preview_low_wav), "
+                        "anchor_wavs = ?, anchor_notes = ?, error = ?, updated_at = ? WHERE id = ?",
                         (
                             status,
                             preview_wav,
+                            preview_low_wav,
                             json.dumps(anchor_wavs or []),
                             json.dumps([int(n) for n in anchor_notes]),
                             error,
@@ -474,8 +521,9 @@ class PresetIndexer:
                     )
                 else:
                     conn.execute(
-                        "UPDATE presets SET status = ?, preview_wav = ?, anchor_wavs = ?, error = ?, updated_at = ? WHERE id = ?",
-                        (status, preview_wav, json.dumps(anchor_wavs or []), error, time.time(), row_id),
+                        "UPDATE presets SET status = ?, preview_wav = ?, preview_low_wav = COALESCE(?, preview_low_wav), "
+                        "anchor_wavs = ?, error = ?, updated_at = ? WHERE id = ?",
+                        (status, preview_wav, preview_low_wav, json.dumps(anchor_wavs or []), error, time.time(), row_id),
                     )
             else:
                 conn.execute(
@@ -571,6 +619,8 @@ class PresetIndexer:
                 "note_velocity": self.config.note_velocity,
                 "note_duration": self.config.note_duration,
                 "tail_duration": self.config.tail_duration,
+                "disable_s2_clips": bool(self.config.disable_s2_clips),
+                "delete_stale_wav": bool(getattr(self, "_delete_stale_wav_in_run", True)),
                 "anchor_dir": str(self.anchor_dir),
                 "items": sub_items,
             }
@@ -734,6 +784,7 @@ class PresetIndexer:
                                 cur_item["id"],
                                 "rendered",
                                 preview_wav=msg.get("preview_wav"),
+                                preview_low_wav=str(msg.get("preview_low_wav") or ""),
                                 anchor_wavs=[msg["features_path"]] if msg.get("features_path") else [],
                                 anchor_notes=parsed_notes,
                             )
@@ -819,6 +870,7 @@ class PresetIndexer:
                 preview = Path(str(r["preview_wav"]))
                 fps: np.ndarray | None = None
                 clips: np.ndarray | None = None
+                clap_wf: np.ndarray | None = None
                 anchor_notes: list[int] = []
                 try:
                     db_notes = json.loads(str(r["anchor_notes"] or "[]"))
@@ -834,8 +886,12 @@ class PresetIndexer:
                             clips = np.asarray(d["clips"], dtype=np.float16).reshape(-1, TIMBRE_CLIP_SAMPLES)
                             if "anchor_notes" in d:
                                 anchor_notes = [int(n) for n in np.asarray(d["anchor_notes"]).ravel().tolist()]
+                            if "clap_waveform" in d:
+                                cand_wf = np.asarray(d["clap_waveform"], dtype=np.float32).ravel()
+                                if cand_wf.size > 0 and np.isfinite(cand_wf).all():
+                                    clap_wf = cand_wf
                     except Exception:
-                        fps, clips = None, None
+                        fps, clips, clap_wf = None, None, None
                 if (
                     fps is None
                     or clips is None
@@ -849,8 +905,8 @@ class PresetIndexer:
                     self._update_row(int(r["id"]), "pending", preview_wav=str(preview), anchor_wavs=[], anchor_notes=[])
                     continue
 
-                decoded_wf: np.ndarray | None = None
-                if use_predecoded:
+                decoded_wf: np.ndarray | None = clap_wf
+                if use_predecoded and decoded_wf is None:
                     try:
                         decoded_wf = load_and_preprocess_audio(preview, apply_dereverb=False)
                     except (InvalidAudioError, OSError) as audio_exc:
@@ -1001,8 +1057,8 @@ class PresetIndexer:
                 out.append((synth_kind, left))
         return out
 
-    def export_index(self) -> int:
-        """Atomically export timbre.npy + fingerprints.npy + clap.npy + metadata.json."""
+    def export_index(self, compute_hub_stats: bool = True) -> int:
+        """Atomically export timbre.npy + fingerprints.npy + clap.npy + hub_mean.npy + metadata.json."""
         with self._connect() as conn:
             row_ver = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
             if row_ver is not None and int(row_ver["value"]) != FEATURE_VERSION:
@@ -1012,6 +1068,7 @@ class PresetIndexer:
             rows = conn.execute(
                 """
                 SELECT id, preset_path, preset_name, synth, library_name, extension, preview_wav,
+                       COALESCE(preview_low_wav, '') AS preview_low_wav,
                        embedding, fingerprints, timbre_embs, file_hash, content_hash,
                        COALESCE(anchor_notes, '[]') AS anchor_notes
                 FROM presets
@@ -1092,6 +1149,7 @@ class PresetIndexer:
                     "library_name": lib_name,
                     "extension": str(r["extension"]),
                     "preview_wav": str(r["preview_wav"]),
+                    "preview_low_wav": str(r["preview_low_wav"] or ""),
                 }
             )
             hashes.append((file_hash, content_hash))
@@ -1118,11 +1176,25 @@ class PresetIndexer:
             np.concatenate(timbre_chunks, axis=0) if timbre_chunks else np.zeros((0, TIMBRE_DIM), dtype=np.float16)
         )
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
+        if compute_hub_stats and timbre_mat.shape[0] > 0:
+            hub_mean = compute_csls_hub_mean(
+                timbre_mat,
+                np.asarray(anchor_to_preset, dtype=np.int64),
+                np.asarray(group_ids, dtype=np.int64),
+                k=50,
+            )
+        else:
+            hub_mean = np.zeros(timbre_mat.shape[0], dtype=np.float32)
         idx = self.config.index_dir
         tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
         tmp_paths: list[tuple[Path, Path]] = []
         try:
-            for name, arr in (("timbre.npy", timbre_mat), ("fingerprints.npy", fp_mat), ("clap.npy", clap_mat)):
+            for name, arr in (
+                ("timbre.npy", timbre_mat),
+                ("fingerprints.npy", fp_mat),
+                ("clap.npy", clap_mat),
+                ("hub_mean.npy", hub_mean),
+            ):
                 tmp_file = idx / f"{name}{tmp_suffix}"
                 tmp_paths.append((tmp_file, idx / name))
                 with open(tmp_file, "wb") as f:
@@ -1130,6 +1202,7 @@ class PresetIndexer:
             meta_payload = {
                 "feature_version": FEATURE_VERSION,
                 "timbre_dim": TIMBRE_DIM,
+                "csls_k": 50,
                 "presets": presets_meta,
                 "anchor_to_preset": anchor_to_preset,
                 "anchor_slots": anchor_slots,
@@ -1153,6 +1226,7 @@ class PresetIndexer:
         self,
         limit: int | None = None,
         retry_failed: bool = False,
+        keep_existing_wav: bool = False,
         stop_event: threading.Event | None = None,
         progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, int]:
@@ -1194,11 +1268,13 @@ class PresetIndexer:
 
         by_synth: dict[str, list[dict[str, Any]]] = {"serum1": [], "serum2": []}
         for r in active_rows:
+            p_path = Path(str(r["preset_path"]))
             by_synth.setdefault(str(r["synth"]), []).append(
                 {
                     "id": int(r["id"]),
                     "preset_path": str(r["preset_path"]),
-                    "output_wav": str(r["preview_wav"]),
+                    "output_wav": str(_preview_path_for(self.config.cache_dir, p_path)),
+                    "output_low_wav": str(_preview_low_path_for(self.config.cache_dir, p_path)),
                 }
             )
 
@@ -1216,54 +1292,65 @@ class PresetIndexer:
         worker_cap = self.config.cpu_render_workers()
         last_workers = 0
         consecutive_oom = 0
-        while chunk_queue:
-            if stop_event is not None and stop_event.is_set():
-                break
-            workers = max(1, min(worker_cap, self.config.effective_render_workers()))
-            if progress_cb and workers != last_workers:
-                progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers{_free_memory_note()}..."})
-            last_workers = workers
-            round_chunks = [chunk_queue.popleft() for _ in range(min(workers, len(chunk_queue)))]
+        self._delete_stale_wav_in_run = not keep_existing_wav
+        try:
+            while chunk_queue:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                workers = max(1, min(worker_cap, self.config.effective_render_workers()))
+                if progress_cb and workers != last_workers:
+                    progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers{_free_memory_note()}..."})
+                last_workers = workers
+                round_chunks = [chunk_queue.popleft() for _ in range(min(workers, len(chunk_queue)))]
 
-            mem_error: MemoryError | None = None
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(self._run_render_batch, synth_kind, items, stop_event, progress_cb)
-                    for synth_kind, items in round_chunks
-                ]
-                for fut in futures:
-                    try:
-                        fut.result()
-                    except MemoryError as exc:
-                        mem_error = exc
-            if mem_error is not None:
-                consecutive_oom += 1
-                if workers <= 1 and consecutive_oom > _MAX_OOM_RETRIES:
-                    raise mem_error
-                worker_cap = max(1, workers // 2)
-                self._recover_from_oom(progress_cb, f"rendering with {workers} workers; retrying with {worker_cap}")
-                # Put back whatever this round did not get to, so nothing is skipped in this run
-                chunk_queue.extendleft(reversed(self._still_pending_chunks(round_chunks)))
-                continue
-
-            if stop_event is None or not stop_event.is_set():
-                try:
-                    embedded = self._embed_rendered_oom_safe(stop_event, progress_cb)
-                except MemoryError:
+                mem_error: MemoryError | None = None
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(
+                            self._run_render_batch,
+                            synth_kind,
+                            items,
+                            stop_event,
+                            progress_cb,
+                        )
+                        for synth_kind, items in round_chunks
+                    ]
+                    for fut in futures:
+                        try:
+                            fut.result()
+                        except MemoryError as exc:
+                            mem_error = exc
+                if mem_error is not None:
                     consecutive_oom += 1
-                    if consecutive_oom > _MAX_OOM_RETRIES:
-                        raise
+                    if workers <= 1 and consecutive_oom > _MAX_OOM_RETRIES:
+                        raise mem_error
                     worker_cap = max(1, workers // 2)
-                    continue  # rendered rows stay 'rendered' and are embedded after the next round
-                consecutive_oom = 0
-                if embedded > 0:
-                    dirty = True
-                now_mono = time.monotonic()
-                index_missing = not (self.config.index_dir / "metadata.json").is_file()
-                if dirty and (index_missing or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
-                    self.export_index()
-                    dirty = False
-                    last_export_t = time.monotonic()
+                    self._recover_from_oom(progress_cb, f"rendering with {workers} workers; retrying with {worker_cap}")
+                    # Put back whatever this round did not get to, so nothing is skipped in this run
+                    chunk_queue.extendleft(reversed(self._still_pending_chunks(round_chunks)))
+                    continue
+
+                if stop_event is None or not stop_event.is_set():
+                    try:
+                        embedded = self._embed_rendered_oom_safe(stop_event, progress_cb)
+                    except MemoryError:
+                        consecutive_oom += 1
+                        if consecutive_oom > _MAX_OOM_RETRIES:
+                            raise
+                        worker_cap = max(1, workers // 2)
+                        continue  # rendered rows stay 'rendered' and are embedded after the next round
+                    consecutive_oom = 0
+                    if embedded > 0:
+                        dirty = True
+                    now_mono = time.monotonic()
+                    index_missing = not (self.config.index_dir / "metadata.json").is_file()
+                    if dirty and (index_missing or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
+                        self.export_index(compute_hub_stats=(len(active_rows) <= 2000))
+                        dirty = False
+                        last_export_t = time.monotonic()
+
+        finally:
+            self._delete_stale_wav_in_run = True
 
         stopped = stop_event is not None and stop_event.is_set()
         if not stopped:
@@ -1272,11 +1359,11 @@ class PresetIndexer:
 
         index_missing = not all(
             (self.config.index_dir / fname).is_file()
-            for fname in ("timbre.npy", "fingerprints.npy", "clap.npy", "metadata.json")
+            for fname in ("timbre.npy", "fingerprints.npy", "clap.npy", "hub_mean.npy", "metadata.json")
         )
         counts = self.get_counts()
         if dirty or index_missing or not stopped:
-            exported = self.export_index()
+            exported = self.export_index(compute_hub_stats=True)
             counts = self.get_counts()
             if progress_cb:
                 progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} presets ready)."})
@@ -1293,6 +1380,11 @@ def main() -> int:
         "--export-only",
         action="store_true",
         help="Re-export index files (fingerprints/clap/metadata + duplicate groups) without rendering.",
+    )
+    parser.add_argument(
+        "--keep-existing-wav",
+        action="store_true",
+        help="Keep legacy .wav previews when writing new .mp3 previews (used for staging builds).",
     )
     parser.add_argument(
         "--json-progress",
@@ -1326,7 +1418,12 @@ def main() -> int:
                 print(line.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
 
     try:
-        counts = indexer.run(limit=args.limit, retry_failed=args.retry_failed, progress_cb=_print_progress)
+        counts = indexer.run(
+            limit=args.limit,
+            retry_failed=args.retry_failed,
+            keep_existing_wav=args.keep_existing_wav,
+            progress_cb=_print_progress,
+        )
     except MemoryError:
         gc.collect()
         print(_OUT_OF_MEMORY_HELP, file=sys.stderr, flush=True)

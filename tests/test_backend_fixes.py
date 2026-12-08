@@ -1036,7 +1036,9 @@ class TestBugFixes(unittest.TestCase):
                 self.assertIn("Serum Finder.vst3/Contents/MacOS/Serum Finder", names)
                 self.assertIn("Serum Finder.component/Contents/MacOS/Serum Finder", names)
                 self.assertIn("payload_version.txt", names)
-                self.assertIn("models/timbre_encoder_v2.onnx", names)
+                self.assertIn("models/timbre_encoder_v3.onnx", names)
+                self.assertIn("models/basic_pitch_nmp.onnx", names)
+                self.assertNotIn("models/timbre_encoder_v2.onnx", names)
                 self.assertNotIn("Serum Finder.vst3/Contents/.DS_Store", names)
                 zi = zf.getinfo("Serum Finder.vst3/Contents/MacOS/Serum Finder")
                 self.assertNotEqual((zi.external_attr >> 16) & 0o777, 0)
@@ -1117,20 +1119,154 @@ class TestBugFixes(unittest.TestCase):
             self.assertEqual(indexer.get_counts()["indexed"], 1)
 
     def test_timbre_embedder_loads_onnx_from_cyrillic_path(self) -> None:
-        from src.timbre import DEFAULT_ONNX_PATH, TimbreEmbedder
+        from src.deep_match import BasicPitchONNX, DEFAULT_BP_ONNX_PATH
+        from src.timbre import DEFAULT_ONNX_PATH, TIMBRE_N_BINS, TimbreEmbedder
 
         if not DEFAULT_ONNX_PATH.is_file():
-            self.skipTest("models/timbre_encoder_v2.onnx not present")
+            self.skipTest("models/timbre_encoder_v3.onnx not present")
 
         with tempfile.TemporaryDirectory() as td:
             cyr_dir = Path(td) / "Модель_Кириллица"
             cyr_dir.mkdir()
-            dst_model = cyr_dir / "timbre_encoder_v2.onnx"
+            dst_model = cyr_dir / "timbre_encoder_v3.onnx"
             dst_model.write_bytes(DEFAULT_ONNX_PATH.read_bytes())
 
             emb = TimbreEmbedder(model_path=dst_model)
             emb.load()
             self.assertTrue(emb.is_loaded)
+            spec = emb.extract_spectrograms([np.sin(np.arange(22050, dtype=np.float32) * 0.05)])
+            self.assertEqual(spec.shape, (1, 1, TIMBRE_N_BINS, 88))
+            self.assertEqual(TIMBRE_N_BINS, 104)
+
+            if DEFAULT_BP_ONNX_PATH.is_file():
+                dst_bp = cyr_dir / "basic_pitch_nmp.onnx"
+                dst_bp.write_bytes(DEFAULT_BP_ONNX_PATH.read_bytes())
+                bp = BasicPitchONNX(onnx_path=dst_bp, threads=2)
+                frames = bp.predict_frames(np.zeros(22050, dtype=np.float32))
+                self.assertIn("note", frames)
+
+    def test_mp3_preview_write_read_and_in_memory_clap_waveform(self) -> None:
+        from src.renderer import write_mp3
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cyr_mp3 = root / "Превью_Кириллица" / "Bass_C2.mp3"
+            t = np.linspace(0.0, 1.0, 48000, endpoint=False, dtype=np.float32)
+            stereo = np.stack([0.4 * np.sin(2.0 * np.pi * 110.0 * t), 0.4 * np.sin(2.0 * np.pi * 110.0 * t)], axis=0)
+            write_mp3(cyr_mp3, stereo, 48000)
+            self.assertTrue(cyr_mp3.is_file())
+            self.assertFalse(cyr_mp3.with_suffix(".wav").exists())
+            decoded, sr = sf.read(str(cyr_mp3))
+            self.assertEqual(sr, 48000)
+            self.assertGreater(decoded.shape[0], 40000)
+
+            # _embed_rendered uses in-memory clap_waveform without decoding preview MP3
+            lib_dir = root / "lib"
+            lib_dir.mkdir()
+            p1 = lib_dir / "SynthLead.fxp"
+            p1.write_bytes(b"CcnK" + b"\x00" * 60)
+            cfg = AppConfig(
+                preset_libraries=[PresetLibraryConfig(name="L1", synth="serum1", path=lib_dir, enabled=True)],
+                cache_dir=root / "cache",
+                index_dir=root / "index",
+            )
+            emb = _DummyEmbedder()
+            timbre = _DummyTimbre()
+            idx = PresetIndexer(config=cfg, embedder=emb, timbre=timbre)
+            idx.scan_libraries()
+            npz_path = idx.anchor_dir / "1.npz"
+            clap_wf = np.ones(48000, dtype=np.float32) * 0.25
+            np.savez(
+                str(npz_path),
+                fingerprints=np.ones((2, F.FEATURE_DIM), dtype=np.float16),
+                clips=np.ones((2, TIMBRE_CLIP_SAMPLES), dtype=np.float16) * 0.1,
+                anchor_notes=np.asarray([36, 60], dtype=np.int16),
+                clap_waveform=clap_wf,
+            )
+            idx._update_row(
+                1,
+                "rendered",
+                preview_wav=str(cyr_mp3),
+                preview_low_wav=str(cyr_mp3),
+                anchor_wavs=[str(npz_path)],
+                anchor_notes=[36, 60],
+            )
+            with mock.patch("src.indexer.load_and_preprocess_audio", side_effect=AssertionError("Must not decode MP3!")):
+                n_emb = idx._embed_rendered(stop_event=None, progress_cb=None)
+            self.assertEqual(n_emb, 1)
+
+    def test_csls_hub_mean_centered_ranking_and_dual_register_preview(self) -> None:
+        from src.indexer import compute_csls_hub_mean
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib_dir = root / "lib"
+            lib_dir.mkdir()
+            p1 = lib_dir / "SubBass.fxp"
+            p2 = lib_dir / "HighPluck.fxp"
+            p1.write_bytes(b"p1")
+            p2.write_bytes(b"p2")
+            cfg = AppConfig(
+                preset_libraries=[PresetLibraryConfig(name="L1", synth="serum1", path=lib_dir, enabled=True)],
+                cache_dir=root / "cache",
+                index_dir=root / "index",
+            )
+            idx = PresetIndexer(config=cfg, embedder=_DummyEmbedder(), timbre=_DummyTimbre())
+
+            # Seed preset 0 with distinct low/mid previews and known anchor slots
+            low_mp3 = cfg.cache_dir / "sub_low.mp3"
+            mid_mp3 = cfg.cache_dir / "sub.mp3"
+            low_mp3.parent.mkdir(parents=True, exist_ok=True)
+            low_mp3.write_bytes(b"low-mp3")
+            mid_mp3.write_bytes(b"mid-mp3")
+
+            row1 = _seed_indexed_preset(idx, p1, n_anchors=2, anchor_notes=[36, 60], seed=5)
+            row2 = _seed_indexed_preset(idx, p2, n_anchors=2, anchor_notes=[36, 60], seed=6)
+            with idx._connect() as conn:
+                conn.execute("UPDATE presets SET preview_wav = ?, preview_low_wav = ? WHERE id = ?", (str(mid_mp3), str(low_mp3), row1))
+                conn.execute("UPDATE presets SET preview_wav = ?, preview_low_wav = ? WHERE id = ?", (str(mid_mp3), "", row2))
+            self.assertEqual(idx.export_index(compute_hub_stats=True), 2)
+            self.assertTrue((cfg.index_dir / "hub_mean.npy").is_file())
+            hm = np.load(str(cfg.index_dir / "hub_mean.npy"))
+            self.assertEqual(hm.shape, (4,))
+            self.assertTrue(np.isfinite(hm).all())
+
+            # Pure unit check on compute_csls_hub_mean masking same-group anchors
+            t_mat = np.eye(4, dtype=np.float32)
+            hm_unit = compute_csls_hub_mean(
+                t_mat,
+                np.asarray([0, 0, 1, 1], dtype=np.int64),
+                np.asarray([0, 0, 1, 1], dtype=np.int64),
+                k=1,
+            )
+            self.assertTrue(np.allclose(hm_unit, 0.0))
+
+            # Dual-register preview selection when best anchor lands below PREVIEW_SPLIT_MIDI (48)
+            class _SlotTimbre:
+                def embed_waveforms(self, clips_22k: Any, batch_size: int = 64) -> np.ndarray:
+                    snap = engine._snapshot
+                    assert snap is not None
+                    # Target preset 0 anchor 0 (MIDI 36)
+                    return np.stack([snap.timbre[0]] * len(clips_22k), axis=0)
+
+            engine = PresetSearchEngine(config=cfg, embedder=_DummyEmbedder(), timbre=_SlotTimbre())
+            q_wav = _write_test_wav(root / "q_multi.wav", sr=22050, dur_sec=1.5, freq=110.0)
+            res = engine.search(q_wav, top_k=2)
+            self.assertEqual(len(res), 2)
+            self.assertEqual(res[0]["preset_path"], str(p1.resolve()))
+            self.assertEqual(res[0]["preview_wav_path"], str(low_mp3))
+            self.assertEqual(res[0]["preview_register"], "low")
+
+            # Fallback if hub_mean.npy is deleted
+            (cfg.index_dir / "hub_mean.npy").unlink()
+            res_no_hub = engine.search(q_wav, top_k=2)
+            self.assertEqual(res_no_hub[0]["preset_path"], str(p1.resolve()))
+
+            # deep_match=True flag triggers rerank path and respects /search-path parameter
+            with mock.patch("src.deep_match.DeepMatcher.rerank_shortlist", return_value=[1, 0]) as mock_dm:
+                res_dm = engine.search(q_wav, top_k=2, deep_match=True)
+                self.assertEqual(mock_dm.call_count, 1)
+                self.assertEqual(res_dm[0]["preset_path"], str(p2.resolve()))
 
 
 if __name__ == "__main__":

@@ -89,10 +89,11 @@ def main() -> int:
         else:
             raise FileNotFoundError(f"Missing standalone app: {app}")
 
-    onnx_path = repo / "models" / "timbre_encoder_v2.onnx"
-    if not onnx_path.is_file():
-        raise FileNotFoundError(f"Missing ONNX model: {onnx_path}")
-    entries.append(("models/timbre_encoder_v2.onnx", onnx_path.read_bytes(), 0o644))
+    for model_name in ("timbre_encoder_v3.onnx", "basic_pitch_nmp.onnx"):
+        onnx_path = repo / "models" / model_name
+        if not onnx_path.is_file():
+            raise FileNotFoundError(f"Missing ONNX model: {onnx_path}")
+        entries.append((f"models/{model_name}", onnx_path.read_bytes(), 0o644))
 
     for name in ("config.py", "server.py", "index_library.py", "requirements.txt"):
         p = repo / name

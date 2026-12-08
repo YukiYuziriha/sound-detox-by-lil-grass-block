@@ -19,51 +19,74 @@ News and updates: Telegram channel [t.me/serumfinder](https://t.me/serumfinder).
 ## How matching works
 
 1. **Indexing.** Every preset is rendered through your own Serum, with its FX as shipped, at 10 notes
-   (C1..F#5, every 6 semitones). The patch is reloaded before each note. Each render becomes both a
-   semitone-spaced CQT spectrogram fingerprint and a 256-dim embedding from a custom **1.7M-parameter**
-   (`1,743,123` params) 2D ResNet ONNX timbre encoder (`models/timbre_encoder_v2.onnx`, `6.67 MB`) trained
-   from scratch on 96-bin CQT spectrograms. A C4 preview is also embedded with pretrained CLAP
-   (`laion/clap-htsat-unfused`).
-2. **Search.** The dropped sample is scored across the custom 1.7M-param ONNX timbre encoder (`1.0`),
-   pitch-shift-tolerant CQT spectrogram fingerprint (`0.25`), and register-aware pretrained CLAP
-   similarity (`0.08..0.30`). A warm search takes ~0.49 s across ~7.6k presets (~0.3 s on 4k presets).
+   (C1..F#5, every 6 semitones; Serum 2 clip players disabled so embedded loops do not mask patch timbre).
+   The patch is reloaded before each note. Each render becomes both a semitone-spaced CQT spectrogram
+   fingerprint and a 256-dim embedding from a custom **2.5M-parameter** (`2,488,557` params) 2D ResNet ONNX
+   timbre encoder (`models/timbre_encoder_v3.onnx`, `9.51 MB`) trained from scratch on 104-bin CQT
+   spectrograms. Two 256 kbps MP3 audition previews (C2 low and C4 mid) are saved per patch, and a CLAP
+   embedding (`laion/clap-htsat-unfused`) is computed from the uncompressed in-memory render.
+2. **Search.** Dropped samples are analyzed across onset-gated 1 s windows with CSLS hubness normalization
+   (`k=50, beta=0.50`) and scored across the 2.5M-param ONNX timbre encoder (`1.0`), pitch-shift-tolerant CQT
+   fingerprint (`0.10`), and register-aware pretrained CLAP (`0.08..0.30`), returning the audition preview
+   closest in pitch to the match. An opt-in **Deep Match** mode (`models/basic_pitch_nmp.onnx`) transcribes
+   query notes and re-renders the shortlist through Serum for polyphonic/loop refinement. A warm search
+   takes ~0.52 s median across ~15.3k presets (~152k anchors).
 3. **Duplicates.** Identical presets (same file, same Serum 1 chunk or Serum 2 parameter tree, or
    near-identical fingerprints) are collapsed into one result, shown as "also in: ...".
 
-Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `5`); the indexer
+Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `6`); the indexer
 then re-renders the library automatically.
 
 ### Training data & coverage
 
-- **Dataset (`dataset_v2`):** The `1.7M`-parameter timbre encoder (`models/timbre_encoder_v2.onnx`) was
-  trained from scratch on **138,446 rendered audio samples** (10 anchor views per patch) from **13,883
-  Serum 1 & Serum 2 presets**: `6,946` unique real presets, `5,988` parameter-mutated presets (`3,000`
-  Serum 1 + `2,988` Serum 2), and `949` randomized Serum 1 presets (`114,467` train views across `11,460`
-  presets under a zero-leakage pack/vendor split, with harmonic chord, drum-mix, reverb, and cut-tail
-  augmentations).
+- **Dataset (`dataset_v3`):** The `2.5M`-parameter timbre encoder (`models/timbre_encoder_v3.onnx`) was
+  trained from scratch on **186,537 rendered audio views** across **13,928 unique real Serum 1 & Serum 2
+  presets** (`176,232` views: single notes, phrases/arps, 2–5 note chords, filtered micro-tweaks) plus
+  **862 targeted parameter mutants** (`10,305` views) under a zero-leakage pack/vendor split, with KSHMR
+  drum-loop interference, DAW EQ/compression/reverb/saturation, and structured `K=4` asymmetric view pairing.
 - **Genre coverage & limitations:** Training data mainly covers popular mainstream preset packs, EDM,
-  and some pop, because the dataset was limited to the author's and iBenji's preset libraries. It was
-  **not** trained on phonk synths/presets (for out-of-domain sounds, the CQT spectrogram fingerprints and
-  pretrained CLAP still contribute to matching).
+  and some pop, because the dataset was limited to the author's preset libraries. For out-of-domain sounds,
+  the CQT spectrogram fingerprints and pretrained CLAP still contribute to matching.
 
 ### Accuracy
 
-Benchmarks (`timbre_encoder_v2.onnx`, `10` anchors, `1.0 / 0.25 / 0.08..0.30` blend):
+#### Controlled Apple-to-Apple Pool (`v3` vs `v2`, `13,929` presets / `13,895` groups)
 
-| Searched against | #1 | Top 5 | Top 7 |
+| Benchmark Suite | `n` | `v2` ONNX (`96`-bin) | `v3` ONNX (`104`-bin + Gated MW + CSLS) | Gain |
+| --- | ---: | --- | --- | ---: |
+| `polyphony-heldout` (2–5 note chords) | 180 | `72.2%` / `85.6%` | **`85.0%` / `95.6%`** | **`+12.8 pp`** |
+| `loops-heldout` (melodies + drums + gating) | 179 | `38.5%` / `48.0%` | **`67.6%` / `86.0%`** | **`+29.1 pp`** |
+| `pitch-offset-sweep` (up to ±6 st) | 336 | `88.4%` / `93.5%` | **`93.2%` / `97.6%`** | **`+4.8 pp`** |
+| `envelope-variants` (short `0.15 s` / cut tails) | 150 | `80.7%` / `89.3%` | **`85.3%` / `92.7%`** | **`+4.7 pp`** |
+| `tweak-heldout` (mild/strong knob tweaks) | 168 | `85.1%` / `91.7%` | **`88.7%` / `95.2%`** | **`+3.6 pp`** |
+| `complex-heldout-200` (Serum 2 packs) | 199 | `83.9%` / `91.5%` | **`83.4%` / `92.0%`** | `-0.5 pp` (`T5 +0.5`) |
+| `queries-realistic-1234-120` | 90 | `64.4%` / `91.1%` | **`75.6%` / `95.6%`** | **`+11.1 pp`** |
+| `queries-1234-200` (clean full) | 156 | `91.7%` / `96.2%` | **`93.6%` / `98.1%`** | **`+1.9 pp`** |
+| `queries-5678-100` (clean full) | 75 | `85.3%` / `98.7%` | **`90.7%` / `97.3%`** | **`+5.3 pp`** |
+| `queries-bass-low-1234-200` | 141 | `88.7%` / `94.3%` | **`92.2%` / `98.6%`** | **`+3.5 pp`** |
+| `queries-bass-low-5678-100` | 60 | `95.0%` / `100.0%` | **`96.7%` / `100.0%`** | **`+1.7 pp`** |
+| `real_samples` (user real audio, full) | 45 | `93.3%` / `100.0%` | **`100.0%` / `100.0%`** | **`+6.7 pp`** |
+| `real_samples_035s` (user real audio, `0.35 s`) | 45 | `91.1%` / `97.8%` | **`91.1%` / `100.0%`** | `0.0 pp` (`T5 +2.2`) |
+| **Macro Average (13 suites)** | — | `81.4%` / `90.6%` | **`87.9%` / `96.1%`** | **`+6.5 pp`** |
+
+#### Live Production `FEATURE_VERSION = 6` Index (`15,324` presets, `1.0 / 0.10 / 0.08..0.30` blend)
+
+| Searched against (`14,668` non-arp pool) | #1 | Top 5 | Top 7 |
 | --- | --- | --- | --- |
-| Full library (`seed=1234`, `n=198`, pool `3,749`) | **97.0%** | **98.5%** | **99.0%** |
-| Live 200-preset subset (`FEATURE_VERSION=5`, `seed=1234`, pool `200`) | **98.0%** | **100.0%** | **100.0%** |
-| Bass presets played low (A0..D#2, `n=200`, pool `3,749`) | **96.0%** | **99.5%** | **99.5%** |
-| Real-world contexts (`melody / chord / drums / cut tail`, `n=119`, pool `3,749`) | **84.9%** | **96.6%** | **98.3%** |
-| Held-out complex Serum 2 packs (`combined_full`, `n=200`, pool `3,949`) | **94.0%** | **99.0%** | **99.5%** |
-| Live full library (`FEATURE_VERSION=5`, `n=200`, pool `7,248`) | **94.0%** | **97.0%** | **97.5%** |
-| Live bass-low (`FEATURE_VERSION=5`, `n=200`, pool `7,248`) | **96.0%** | **99.5%** | **99.5%** |
-| User real samples (`n=22`, pool `3,749` Blend) | **95.5%** | **100.0%** | **100.0%** |
-| User real samples (`n=45`, live `FEATURE_VERSION=5`, pool `7,260`) | **97.8%** | **97.8%** | **97.8%** |
-| User real samples, short `0.35 s` (`n=45`, live pool `7,260`) | **95.6%** | **97.8%** | **97.8%** |
+| Live 200-preset subset (`seed=1234`, `n=156`) | **98.7%** | **100.0%** | **100.0%** |
+| Full live library (`seed=1234`, `n=156`) | **94.2%** | **98.7%** | **98.7%** |
+| Full live bass low (`seed=1234`, `n=141`) | **95.0%** | **98.6%** | **98.6%** |
+| Real-world contexts (`melody / chord / drums`, `n=90`) | **88.9%** | **95.6%** | **95.6%** |
+| Held-out complex Serum 2 packs (`n=200`) | **87.5%** | **93.0%** | **93.0%** |
+| Polyphony / chords (`n=180`) | **82.8%** | **93.3%** | **93.9%** |
+| Loops w/ drums (`n=179`) | **65.9%** | **82.1%** | **85.5%** |
+| Pitch-offset sweep up to ±6 st (`n=336`) | **89.9%** | **97.6%** | **98.2%** |
+| Envelope variants (`n=150`) | **82.7%** | **90.7%** | **91.3%** |
+| Knob tweak variants (`n=168`) | **79.8%** | **92.9%** | **93.5%** |
+| User real samples (`n=45`, `heldout = 95.7%`) | **97.8%** | **100.0%** | **100.0%** |
+| User real samples, short `0.35 s` (`n=45`) | **93.3%** | **100.0%** | **100.0%** |
 
-All benchmarks use zero-leakage pack/vendor splits; single-query ONNX inference takes ~11.4 ms on CPU (8 threads).
+All benchmarks use zero-leakage pack/vendor splits; pure-CPU warm search across `15,324` presets (`152,418` anchors) takes `515.5 ms` median (`637.3 ms` p95).
 
 > **Note:** These figures were measured on the author's preset libraries when the matching preset is present in the index. On your own library, accuracy will differ—especially for sound styles or genres that were not in the training packs, or when searching for a sound whose exact preset is not installed locally (in that case Serum Finder returns the closest-sounding patches from your indexed presets).
 
@@ -81,7 +104,7 @@ plugin, ONNX model, and Python backend inside a single executable and unpacks th
 2. **Install & index.** Copies `Serum Finder.vst3` to the VST3 folder (one UAC prompt for
    `Program Files`) and the **Serum Finder** desktop app to `%LOCALAPPDATA%\Programs\Serum Finder`
    with shortcuts on the Desktop and in the Start menu (on macOS the app goes to Applications), then renders and analyses every preset through your Serum: about 1 hour
-   per 4,000 presets on 16 threads. You can pause and resume. Later runs index only new presets.
+   per 2,000 presets on 16 threads (8 parallel workers). You can pause and resume. Later runs index only new presets.
 3. **Done.** Open your DAW (FL Studio, Ableton Live, Reaper, Cubase, Studio One, or any 64-bit VST3
    host), scan for new VST3 plugins, and load **Serum Finder** as a VST3 instrument. To search with a
    sound from your project, add the **Serum Finder Capture** effect to the track or the master bus.
@@ -200,7 +223,9 @@ It listens on `127.0.0.1:8765`. `config.example.json` lists the settings.
 
 Serum Finder is licensed under the [GNU AGPL v3](LICENSE). The Unbounded typeface used in the logo
 is © The Unbounded Project Authors, licensed under the
-[SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt).
+[SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt). Optional Deep Match polyphonic note
+transcription uses Spotify's Basic Pitch (`models/basic_pitch_nmp.onnx`), licensed under the
+Apache License 2.0.
 
 Serum is a product of Xfer Records; Serum Finder is not affiliated with it and needs your own
 licensed copy.

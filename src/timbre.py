@@ -14,12 +14,12 @@ TIMBRE_HOP = 256
 TIMBRE_CLIP_SEC = 1.0
 TIMBRE_CLIP_SAMPLES = int(TIMBRE_SR * TIMBRE_CLIP_SEC)  # 22,050
 TIMBRE_N_FRAMES = 88
-TIMBRE_N_BINS = 96
-TIMBRE_MIDI_LO = 21  # A0 .. G#7
+TIMBRE_N_BINS = 104
+TIMBRE_MIDI_LO = 21  # A0 .. E8 (104 bins)
 TIMBRE_DB_RANGE = 70.0
 TIMBRE_DIM = 256
 
-DEFAULT_ONNX_PATH = Path(__file__).resolve().parent.parent / "models" / "timbre_encoder_v2.onnx"
+DEFAULT_ONNX_PATH = Path(__file__).resolve().parent.parent / "models" / "timbre_encoder_v3.onnx"
 
 
 def align_and_pad_clip(y: np.ndarray, target_samples: int = TIMBRE_CLIP_SAMPLES) -> np.ndarray:
@@ -63,7 +63,7 @@ def _build_semitone_filterbank(
 
 
 class TimbreEmbedder:
-    """Extracts 96-bin CQT spectrograms and runs `models/timbre_encoder_v2.onnx` on CPU."""
+    """Extracts 104-bin CQT spectrograms and runs `models/timbre_encoder_v3.onnx` on CPU."""
 
     def __init__(self, model_path: Path | None = None, threads: int | None = None) -> None:
         self.model_path = Path(model_path) if model_path is not None else DEFAULT_ONNX_PATH
@@ -95,7 +95,9 @@ class TimbreEmbedder:
             win_lo = torch.hann_window(4096, dtype=torch.float32)
             win_hi = torch.hann_window(1024, dtype=torch.float32)
             w_lo = torch.from_numpy(_build_semitone_filterbank(TIMBRE_MIDI_LO, 36, n_fft=8192, sr=TIMBRE_SR))
-            w_hi = torch.from_numpy(_build_semitone_filterbank(TIMBRE_MIDI_LO + 36, 60, n_fft=1024, sr=TIMBRE_SR))
+            w_hi = torch.from_numpy(
+                _build_semitone_filterbank(TIMBRE_MIDI_LO + 36, TIMBRE_N_BINS - 36, n_fft=1024, sr=TIMBRE_SR)
+            )
             self._win_lo = win_lo
             self._win_hi = win_hi
             self._w_lo = w_lo
@@ -123,7 +125,7 @@ class TimbreEmbedder:
             return self._session
 
     def extract_spectrograms(self, clips_22k: Sequence[np.ndarray] | np.ndarray) -> np.ndarray:
-        """Convert mono 22,050 Hz waveforms -> [B, 1, 96, 88] float32 log-CQT spectrograms."""
+        """Convert mono 22,050 Hz waveforms -> [B, 1, 104, 88] float32 log-CQT spectrograms."""
         if len(clips_22k) == 0:
             return np.zeros((0, 1, TIMBRE_N_BINS, TIMBRE_N_FRAMES), dtype=np.float32)
         import torch
@@ -200,3 +202,85 @@ class TimbreEmbedder:
     def embed_waveform(self, y_22k: np.ndarray) -> np.ndarray:
         """Compute [256] float32 timbre embedding for a single mono 22,050 Hz waveform."""
         return self.embed_waveforms([y_22k], batch_size=1)[0]
+
+
+def extract_onset_gated_window_starts(
+    y: np.ndarray,
+    sr: int = TIMBRE_SR,
+    max_windows: int = 6,
+) -> list[int]:
+    """Return start sample offsets for primary onset window plus genuine re-attack onsets."""
+    arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    win_len = TIMBRE_CLIP_SAMPLES
+    if arr.size <= int(1.20 * sr):
+        return [0]
+
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak < 1e-6:
+        return [0]
+
+    above = np.flatnonzero(np.abs(arr / peak) > 10.0 ** (-40.0 / 20.0))
+    primary_start = max(0, (int(above[0]) if above.size else 0) - int(0.005 * sr))
+    primary_seg = arr[primary_start : primary_start + win_len]
+    primary_rms = max(float(np.sqrt(np.mean(primary_seg * primary_seg))), 1e-6)
+
+    hop = TIMBRE_HOP
+    n_frames = arr.size // hop
+    if n_frames < 12:
+        return [primary_start]
+
+    frames = arr[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+    flux = np.maximum(0.0, np.diff(np.log1p(rms * 50.0), prepend=0.0))
+    max_flux = float(np.max(flux))
+    thresh = max(0.25 * max_flux, 0.25)
+
+    cands: list[tuple[int, float]] = []
+    pre_samp = int(0.07 * sr)
+    atk_samp = int(0.07 * sr)
+    for fi in range(1, n_frames - 1):
+        if flux[fi] < thresh or flux[fi] < flux[fi - 1] or flux[fi] < flux[fi + 1]:
+            continue
+        onset_samp = fi * hop
+        st = max(0, onset_samp - int(0.005 * sr))
+        if st < primary_start + int(0.24 * sr) or st + int(0.25 * sr) >= arr.size:
+            continue
+        pre = arr[max(0, onset_samp - pre_samp) : onset_samp]
+        atk = arr[onset_samp : min(arr.size, onset_samp + atk_samp)]
+        rms_pre = float(np.sqrt(np.mean(pre * pre))) if pre.size else 0.0
+        rms_atk = float(np.sqrt(np.mean(atk * atk))) if atk.size else 0.0
+        if rms_atk < 0.15 * peak:
+            continue
+        if not (rms_pre < 0.65 * rms_atk or flux[fi] >= 0.45 * max_flux):
+            continue
+        seg = arr[st : st + win_len]
+        seg_rms = float(np.sqrt(np.mean(seg * seg)))
+        if seg_rms >= 0.20 * primary_rms:
+            cands.append((st, float(flux[fi])))
+
+    if not cands:
+        return [primary_start]
+
+    min_sep = int(0.25 * sr)
+    chosen: list[int] = [primary_start]
+    for st, _sc in cands:
+        if len(chosen) >= max_windows:
+            break
+        if all(abs(st - c) >= min_sep for c in chosen):
+            chosen.append(st)
+
+    return chosen
+
+
+def extract_onset_gated_windows(
+    y: np.ndarray,
+    sr: int = TIMBRE_SR,
+    max_windows: int = 6,
+) -> list[np.ndarray]:
+    """Extract primary onset window plus extra 1.0s windows ONLY at genuine re-attack onsets.
+
+    Avoids slicing decay/reverb tails on sustained single notes or pads.
+    """
+    arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    starts = extract_onset_gated_window_starts(arr, sr=sr, max_windows=max_windows)
+    return [arr[st : st + TIMBRE_CLIP_SAMPLES] for st in starts]

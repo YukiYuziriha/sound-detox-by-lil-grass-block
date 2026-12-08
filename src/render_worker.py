@@ -111,6 +111,7 @@ def main() -> int:
             note_velocity=int(job.get("note_velocity", 100)),
             note_duration=float(job.get("note_duration", 2.0)),
             tail_duration=float(job.get("tail_duration", 1.0)),
+            disable_s2_clips=bool(job.get("disable_s2_clips", True)),
         )
         # Pre-warm librosa/numba JIT before signalling ready so item #1 does not absorb compile cost
         from src.features import fingerprint, spectrogram, to_mono_feature_sr
@@ -124,17 +125,26 @@ def main() -> int:
         print(json.dumps({"event": "init_error", "error": str(exc)}), flush=True)
         return 1
 
+    delete_stale_wav = bool(job.get("delete_stale_wav", True))
     for item in items:
         preset_path = Path(item["preset_path"])
         output_wav = Path(item["output_wav"])
+        raw_low = item.get("output_low_wav")
+        output_low = Path(raw_low) if raw_low else None
         try:
-            _, feats, clips, notes = session.render_preset(preset_path, output_wav)
+            _, written_low, feats, clips, notes, clap_wf = session.render_preset(
+                preset_path,
+                output_wav,
+                output_low_preview=output_low,
+                delete_stale_wav=delete_stale_wav,
+            )
             feat_path = anchor_dir / f"{item['id']}.npz"
             np.savez(
                 str(feat_path),
                 fingerprints=feats.astype(np.float16),
                 clips=clips.astype(np.float16),
                 anchor_notes=np.asarray(notes, dtype=np.int16),
+                clap_waveform=clap_wf.astype(np.float32),
             )
             print(
                 json.dumps(
@@ -143,6 +153,7 @@ def main() -> int:
                         "id": item["id"],
                         "status": "rendered",
                         "preview_wav": str(output_wav),
+                        "preview_low_wav": str(written_low) if written_low is not None else "",
                         "features_path": str(feat_path),
                         "anchor_notes": notes,
                     }

@@ -91,7 +91,7 @@ bool isRepoRoot(const juce::File& dir)
 {
     return dir.getChildFile("server.py").existsAsFile()
         && dir.getChildFile("src/indexer.py").existsAsFile()
-        && dir.getChildFile("models/timbre_encoder_v2.onnx").existsAsFile();
+        && dir.getChildFile("models/timbre_encoder_v3.onnx").existsAsFile();
 }
 
 juce::File appDataDir()
@@ -2855,7 +2855,7 @@ private:
             return {};
         const int toRender = juce::jmax(0, total - alreadyIndexed);
         const int workers = juce::jlimit(1, 8, juce::SystemStats::getNumCpus() / 2);
-        const int minutes = juce::jmax(1, (int) std::ceil(toRender * 8.0 / workers / 60.0));
+        const int minutes = juce::jmax(1, (int) std::ceil(toRender * 14.5 / workers / 60.0));
         auto s = withThousands(total) + " presets";
         if (alreadyIndexed > 0 && toRender < 20)  // a handful are presets that render silent
             return s + u8(" \xc2\xb7 already indexed");

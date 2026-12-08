@@ -106,7 +106,8 @@ zip_path = sys.argv[1]
 with zipfile.ZipFile(zip_path, "r") as zf:
     names = set(zf.namelist())
 assert "payload_version.txt" in names, "missing payload_version.txt"
-assert "models/timbre_encoder_v2.onnx" in names, "missing timbre_encoder_v2.onnx"
+assert "models/timbre_encoder_v3.onnx" in names, "missing timbre_encoder_v3.onnx"
+assert "models/basic_pitch_nmp.onnx" in names, "missing basic_pitch_nmp.onnx"
 assert "server.py" in names, "missing server.py"
 assert any(n.startswith("Serum Finder.vst3/") for n in names), "missing VST3 in payload.zip"
 assert any(n.startswith("Serum Finder.component/") for n in names), "missing AU in payload.zip"

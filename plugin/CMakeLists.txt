@@ -107,6 +107,7 @@ foreach(sf_target SerumFinder SerumFinderCapture)
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
         JUCE_STRICT_REFCOUNTEDPOINTER=1
+        JUCE_USE_MP3AUDIOFORMAT=1
     )
     target_link_libraries(${sf_target}
         PRIVATE
@@ -192,7 +193,8 @@ if(WIN32)
             SerumFinderCapture_VST3
             SerumFinder_Standalone
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v3.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/basic_pitch_nmp.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"
@@ -262,7 +264,8 @@ elseif(APPLE)
             SerumFinderCapture_AU
             SerumFinder_Standalone
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v3.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/basic_pitch_nmp.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"

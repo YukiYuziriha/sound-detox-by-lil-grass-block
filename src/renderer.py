@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import struct
 import sys
@@ -197,10 +198,39 @@ def postprocess_audio(audio: np.ndarray, sample_rate: int, target_dbfs: float = 
     return normalized
 
 
+PREVIEW_LOW_MIDI = 36  # C2 low-register audition preview
+
+
 def write_wav(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
     """Write (channels, samples) float32 audio to a WAV file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(path), audio.T.astype(np.float32), sample_rate, subtype="PCM_16")
+    return path
+
+
+def write_mp3(path: Path, audio: np.ndarray, sample_rate: int) -> Path:
+    """Write (channels, samples) float32 audio to a 256 kbps CBR MP3 file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(
+        str(path),
+        audio.T.astype(np.float32),
+        sample_rate,
+        format="MP3",
+        subtype="MPEG_LAYER_III",
+        bitrate_mode="CONSTANT",
+        compression_level=0.25,
+    )
+    return path
+
+
+def _write_preview_file(path: Path, audio: np.ndarray, sample_rate: int, delete_stale_wav: bool = True) -> Path:
+    """Write a preview file (MP3 256 kbps for .mp3 targets, WAV otherwise) and optionally clean legacy .wav."""
+    if path.suffix.lower() == ".mp3":
+        write_mp3(path, audio, sample_rate)
+        if delete_stale_wav:
+            path.with_suffix(".wav").unlink(missing_ok=True)
+    else:
+        write_wav(path, audio, sample_rate)
     return path
 
 
@@ -221,6 +251,7 @@ class BatchHostSession:
         note_velocity: int = 100,
         note_duration: float = 2.0,
         tail_duration: float = 1.0,
+        disable_s2_clips: bool = True,
     ) -> None:
         self.synth_kind = synth_kind
         self.plugin_path = resolve_vst3_path(plugin_path)
@@ -230,6 +261,7 @@ class BatchHostSession:
         self.note_duration = note_duration
         self.tail_duration = tail_duration
         self.total_duration = note_duration + tail_duration
+        self.disable_s2_clips = bool(disable_s2_clips)
 
         self._mode: str = ""
         self._engine: Any = None
@@ -307,6 +339,14 @@ class BatchHostSession:
 
             if self._s2_cache_key != str(preset_path):
                 _, tree = serum2_preset_loader.decode_preset_file(str(preset_path))
+                if (
+                    self.disable_s2_clips
+                    and isinstance(tree.get("ClipPlayer0"), dict)
+                    and isinstance(tree["ClipPlayer0"].get("plainParams"), dict)
+                    and tree["ClipPlayer0"]["plainParams"].get("kParamEnabled", 0.0) != 0.0
+                ):
+                    tree = copy.deepcopy(tree)
+                    tree["ClipPlayer0"]["plainParams"]["kParamEnabled"] = 0.0
                 self._s2_cache_blob = serum2_preset_loader.convert_preset_tree(tree)
                 self._s2_cache_key = str(preset_path)
             blob = self._s2_cache_blob
@@ -345,23 +385,73 @@ class BatchHostSession:
             dtype=np.float32,
         )
 
-    def render_preset(self, preset_path: Path, output_wav: Path) -> tuple[Path, np.ndarray, np.ndarray, list[int]]:
-        """Render the audition WAV, timbre fingerprint, and 1 s clip at every anchor note.
+    def render_events(
+        self,
+        events: list[tuple[int, int, float, float]],
+        total_dur: float,
+    ) -> np.ndarray:
+        """Render a sequence of (midi, velocity, start_sec, dur_sec) events -> (channels, samples)."""
+        if self._mode in ("dawdreamer_vst2", "dawdreamer_serum2"):
+            self._synth.clear_midi()
+            for midi_n, vel, st_sec, dur_sec in events:
+                self._synth.add_midi_note(
+                    int(midi_n),
+                    int(vel) & 0x7F,
+                    max(0.0, float(st_sec)),
+                    max(0.03, float(dur_sec)),
+                )
+            self._engine.render(float(total_dur))
+            return np.asarray(self._synth.get_audio(), dtype=np.float32).copy()
+
+        midi_events: list[tuple[bytes, float]] = []
+        for midi_n, vel, st_sec, dur_sec in events:
+            t0 = max(0.0, float(st_sec))
+            t1 = t0 + max(0.03, float(dur_sec))
+            v = int(vel) & 0x7F
+            m = int(midi_n) & 0x7F
+            midi_events.append((bytes([0x90, m, v]), t0))
+            midi_events.append((bytes([0x80, m, 0]), t1))
+        midi_events.sort(key=lambda item: item[1])
+        return np.asarray(
+            self._pb_plugin(
+                midi_events,
+                duration=float(total_dur),
+                sample_rate=self.sample_rate,
+                num_channels=2,
+                reset=False,
+            ),
+            dtype=np.float32,
+        )
+
+    def render_preset(
+        self,
+        preset_path: Path,
+        output_preview: Path,
+        output_low_preview: Path | None = None,
+        delete_stale_wav: bool = True,
+    ) -> tuple[Path, Path | None, np.ndarray, np.ndarray, list[int], np.ndarray]:
+        """Render dual-register audition MP3s, timbre fingerprints, 1 s clips, and in-memory CLAP waveform.
 
         The preset is reloaded before each note so LFOs, glide, delay/reverb tails and
         voice state from the previous note never leak into the next one; a user bouncing a
         note in a DAW always starts from a freshly loaded patch too.
 
-        Returns (preview_wav, fingerprints [n_anchors, FEATURE_DIM], clips [n_anchors, 22050], anchor_notes).
+        Returns (preview_mid_path, preview_low_path, fingerprints [n_anchors, FEATURE_DIM],
+                 clips [n_anchors, 22050], anchor_notes, clap_waveform).
         """
+        from src.embedder import preprocess_clap_waveform
         from src.features import ANCHOR_NOTE_SEC, ANCHOR_NOTES, ANCHOR_TAIL_SEC, fingerprint, spectrogram, to_mono_feature_sr
         from src.timbre import align_and_pad_clip
 
         notes = list(ANCHOR_NOTES)
         if self.note_midi not in notes:
             notes.append(self.note_midi)
+        if output_low_preview is not None and PREVIEW_LOW_MIDI not in notes:
+            notes.append(PREVIEW_LOW_MIDI)
 
         wet_ok = False
+        written_low: Path | None = None
+        clap_proc: np.ndarray | None = None
         feats: list[np.ndarray] = []
         clips: list[np.ndarray] = []
         used_notes: list[int] = []
@@ -369,13 +459,14 @@ class BatchHostSession:
         fallback_dist: int = 10**9
 
         def _render_pass(settle_sec: float = 0.0) -> None:
-            nonlocal wet_ok, fallback_proc, fallback_dist
+            nonlocal wet_ok, written_low, clap_proc, fallback_proc, fallback_dist
             for n in notes:
                 self.load_preset(preset_path)
                 if settle_sec > 0.0:
                     time.sleep(settle_sec)
-                is_preview = n == self.note_midi
-                if is_preview:
+                is_mid_preview = n == self.note_midi
+                is_low_preview = output_low_preview is not None and n == PREVIEW_LOW_MIDI
+                if is_mid_preview or is_low_preview:
                     # The audition note doubles as an anchor: its first WINDOW_SEC is the same audio
                     raw = self.render_note(n, self.note_duration, self.tail_duration)
                 else:
@@ -388,9 +479,13 @@ class BatchHostSession:
                 if dist < fallback_dist:
                     fallback_dist = dist
                     fallback_proc = proc
-                if is_preview:
-                    write_wav(output_wav, proc, self.sample_rate)
+                if is_mid_preview:
+                    _write_preview_file(output_preview, proc, self.sample_rate, delete_stale_wav=delete_stale_wav)
                     wet_ok = True
+                    clap_proc = proc
+                if is_low_preview and output_low_preview is not None:
+                    _write_preview_file(output_low_preview, proc, self.sample_rate, delete_stale_wav=delete_stale_wav)
+                    written_low = output_low_preview
                 if n in ANCHOR_NOTES:
                     mono = to_mono_feature_sr(proc, self.sample_rate)
                     feats.append(fingerprint(spectrogram(mono)))
@@ -417,14 +512,26 @@ class BatchHostSession:
                     self.render_note(alt_note, self.note_duration, self.tail_duration),
                     self.sample_rate,
                 )
-                write_wav(output_wav, alt, self.sample_rate)
+                _write_preview_file(output_preview, alt, self.sample_rate, delete_stale_wav=delete_stale_wav)
+                clap_proc = alt
             except SilentRenderError:
                 assert fallback_proc is not None
-                write_wav(output_wav, fallback_proc, self.sample_rate)
+                _write_preview_file(output_preview, fallback_proc, self.sample_rate, delete_stale_wav=delete_stale_wav)
+                clap_proc = fallback_proc
+
+        if output_low_preview is not None and written_low is None:
+            output_low_preview.unlink(missing_ok=True)
+            if delete_stale_wav:
+                output_low_preview.with_suffix(".wav").unlink(missing_ok=True)
+
+        assert clap_proc is not None
+        clap_waveform = preprocess_clap_waveform(clap_proc, sr=self.sample_rate, apply_dereverb=False)
 
         return (
-            output_wav,
+            output_preview,
+            written_low,
             np.stack(feats).astype(np.float32),
             np.stack(clips).astype(np.float16),
             used_notes,
+            clap_waveform.astype(np.float32),
         )

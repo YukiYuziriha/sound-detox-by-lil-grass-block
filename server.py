@@ -323,6 +323,7 @@ class SearchPathRequest(BaseModel):
     exclude_arps: bool = True
     start_sec: float | None = None
     end_sec: float | None = None
+    deep_match: bool = False
 
 
 class IndexStartRequest(BaseModel):
@@ -515,6 +516,7 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
             exclude_arps=req.exclude_arps,
             start_sec=req.start_sec,
             end_sec=req.end_sec,
+            deep_match=req.deep_match,
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}
@@ -532,6 +534,7 @@ async def search_presets(
     exclude_arps: bool = Form(True),
     start_sec: float | None = Form(None),
     end_sec: float | None = Form(None),
+    deep_match: bool = Form(False),
 ) -> dict[str, Any]:
     top_k_val, norm_synth = _validate_search_params(top_k, synth, start_sec, end_sec)
     suffix = Path(file.filename or "query.wav").suffix or ".wav"
@@ -565,6 +568,7 @@ async def search_presets(
             exclude_arps=exclude_arps,
             start_sec=start_sec,
             end_sec=end_sec,
+            deep_match=deep_match,
         )
         stats = _search_engine.stats()
         return {"results": results, "indexed_total": stats["total"]}

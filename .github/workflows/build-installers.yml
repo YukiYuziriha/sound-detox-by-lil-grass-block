@@ -73,7 +73,8 @@ jobs:
           with zipfile.ZipFile("plugin/build/payload.zip", "r") as zf:
               names = set(zf.namelist())
           assert "payload_version.txt" in names
-          assert "models/timbre_encoder_v2.onnx" in names
+          assert "models/timbre_encoder_v3.onnx" in names
+          assert "models/basic_pitch_nmp.onnx" in names
           assert "server.py" in names
           assert any(n.startswith("Serum Finder.vst3/Contents/x86_64-win/") for n in names), "VST3 in payload.zip has no Windows binary"
           assert any(n.startswith("Serum Finder Capture.vst3/Contents/x86_64-win/") for n in names), "Capture VST3 in payload.zip has no Windows binary"
