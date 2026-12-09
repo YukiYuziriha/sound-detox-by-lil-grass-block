@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import gc
 import hashlib
 import json
 import os
@@ -38,6 +39,42 @@ SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
 _SAMPLE_EXTENSIONS = {".wav", ".flac", ".aif", ".aiff", ".aifc", ".mp3"}
 _PREVIEW_FILENAME = re.compile(r"[0-9a-f]{12}_.+\.wav", re.IGNORECASE)
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
+# CSLS hub statistics (upstream Serum Finder v3 search). Cost grows with N_anchors^2, so mid-run exports
+# only compute them while the index is small; the final export always does.
+CSLS_K = 50
+_HUB_CHUNK_ROWS = 128
+_HUB_CHUNK_ROWS_LOW_MEM = 16
+_HUB_MIDRUN_MAX_ANCHORS = 20_000
+
+
+def compute_csls_hub_mean(
+    timbre_mat: np.ndarray,
+    anchor_to_preset: np.ndarray,
+    group_ids: np.ndarray,
+    k: int = CSLS_K,
+    chunk_size: int = _HUB_CHUNK_ROWS,
+) -> np.ndarray:
+    """Per-anchor mean cosine to its top-k impostor (other duplicate-group) anchors."""
+    n_anc = int(timbre_mat.shape[0])
+    if n_anc == 0:
+        return np.zeros(0, dtype=np.float32)
+    t = np.ascontiguousarray(timbre_mat, dtype=np.float32)
+    anc_gids = np.asarray(group_ids, dtype=np.int64)[np.asarray(anchor_to_preset, dtype=np.int64)]
+    hub_mean = np.zeros(n_anc, dtype=np.float32)
+    k_take = min(max(1, int(k)), n_anc)
+    kth = n_anc - k_take
+    for start in range(0, n_anc, max(1, int(chunk_size))):
+        end = min(n_anc, start + max(1, int(chunk_size)))
+        sim = t[start:end] @ t.T
+        sim[anc_gids[start:end, None] == anc_gids[None, :]] = -2.0  # same group is not an impostor
+        sim.partition(kth, axis=1)
+        top = sim[:, kth:]
+        valid = top > -1.5
+        counts = valid.sum(axis=1)
+        sums = np.where(valid, top, 0.0).sum(axis=1, dtype=np.float64)
+        hub_mean[start:end] = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+        del sim, top, valid
+    return hub_mean
 
 
 def _safe_filename(name: str) -> str:
@@ -180,7 +217,7 @@ class PresetIndexer:
     def _ensure_feature_version(
         self, progress_cb: Callable[[dict[str, Any]], None] | None = None
     ) -> bool:
-        """Upgrade older DB schemas to FEATURE_VERSION; refuse to downgrade newer DBs."""
+        """Accept a current or empty DB; refuse older or newer ones instead of rewriting them in place."""
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
             if row is not None:
@@ -203,24 +240,11 @@ class PresetIndexer:
                     conn.commit()
                     return False
 
-            conn.execute(
-                "UPDATE presets SET status = 'pending', embedding = NULL, fingerprints = NULL, "
-                "timbre_embs = NULL, anchor_wavs = '[]', anchor_notes = '[]', error = '' "
-                "WHERE status IN ('indexed', 'rendered', 'failed')"
+            raise RuntimeError(
+                f"This index was built with feature_version {db_ver} but this backend needs {FEATURE_VERSION} "
+                "(new timbre model). The existing index is left untouched: set index_dir and cache_dir "
+                "to new folders (for example data/index-v3 and data/previews-v3) and index again."
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('feature_version', ?)",
-                (str(FEATURE_VERSION),),
-            )
-            conn.commit()
-        if progress_cb:
-            progress_cb(
-                {
-                    **self.get_counts(),
-                    "log": f"Upgraded index database feature_version {db_ver} -> {FEATURE_VERSION}; presets queued for re-indexing.",
-                }
-            )
-        return True
 
     def _sync_pipeline_config(self) -> bool:
         """Requeue only the features affected by a model, render or converter change."""
@@ -1016,8 +1040,8 @@ class PresetIndexer:
                          "log": f"Indexed {len(ready)} samples."})
         return len(ready)
 
-    def export_index(self) -> int:
-        """Atomically export timbre.npy + fingerprints.npy + clap.npy + metadata.json."""
+    def export_index(self, compute_hub_stats: bool = True) -> int:
+        """Atomically export timbre.npy + fingerprints.npy + clap.npy + hub_mean.npy + metadata.json."""
         with self._connect() as conn:
             row_ver = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
             if row_ver is not None and int(row_ver["value"]) != FEATURE_VERSION:
@@ -1148,11 +1172,25 @@ class PresetIndexer:
             np.concatenate(timbre_chunks, axis=0) if timbre_chunks else np.zeros((0, TIMBRE_DIM), dtype=np.float16)
         )
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
+        hub_mean = np.zeros(timbre_mat.shape[0], dtype=np.float32)  # zeros = CSLS off for search
+        if timbre_mat.shape[0] and (compute_hub_stats or timbre_mat.shape[0] <= _HUB_MIDRUN_MAX_ANCHORS):
+            gids = np.asarray([m["group_id"] for m in presets_meta], dtype=np.int64)
+            for rows in (_HUB_CHUNK_ROWS, _HUB_CHUNK_ROWS_LOW_MEM):
+                try:
+                    hub_mean = compute_csls_hub_mean(
+                        timbre_mat, np.asarray(anchor_to_preset, dtype=np.int64), gids, chunk_size=rows
+                    )
+                    break
+                except MemoryError:
+                    gc.collect()
         idx = self.config.index_dir
         tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
         tmp_paths: list[tuple[Path, Path]] = []
         try:
-            for name, arr in (("timbre.npy", timbre_mat), ("fingerprints.npy", fp_mat), ("clap.npy", clap_mat)):
+            for name, arr in (
+                ("timbre.npy", timbre_mat), ("fingerprints.npy", fp_mat), ("clap.npy", clap_mat),
+                ("hub_mean.npy", hub_mean),
+            ):
                 tmp_file = idx / f"{name}{tmp_suffix}"
                 tmp_paths.append((tmp_file, idx / name))
                 with open(tmp_file, "wb") as f:
@@ -1205,7 +1243,7 @@ class PresetIndexer:
             progress_cb({**self.get_counts(), "log": f"Library scan complete ({', '.join(extras)})."})
 
         if migrated or config_changed or scan_stats["modified"] or scan_stats["removed"] or scan_stats["renamed"]:
-            self.export_index()  # Never serve invalidated features if subsequent model loading fails.
+            self.export_index(compute_hub_stats=False)  # Never serve invalidated features if subsequent model loading fails.
         dirty = False
         last_export_t = time.monotonic()
 
@@ -1231,7 +1269,7 @@ class PresetIndexer:
             now_mono = time.monotonic()
             if dirty and (not (self.config.index_dir / "metadata.json").is_file()
                           or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
-                self.export_index()
+                self.export_index(compute_hub_stats=False)
                 dirty = False
                 last_export_t = time.monotonic()
 

@@ -333,13 +333,15 @@ class TestBugFixes(unittest.TestCase):
                 idx2.run()
             self.assertEqual(idx2.get_counts()["indexed"], 1)
 
-            # Older DB feature_version = 4: explicit _ensure_feature_version() in run() upgrades cleanly
+            # Older DB feature_version = 4: run() refuses and leaves the old index untouched
             with idx2._connect() as conn:
                 conn.execute("UPDATE meta SET value = '4' WHERE key = 'feature_version'")
-            upgraded = idx2._ensure_feature_version()
-            self.assertTrue(upgraded)
-            self.assertEqual(idx2.get_counts()["pending"], 1)
-            self.assertEqual(idx2.get_counts()["indexed"], 0)
+            with self.assertRaises(RuntimeError):
+                idx2._ensure_feature_version()
+            self.assertEqual(idx2.get_counts()["pending"], 0)
+            self.assertEqual(idx2.get_counts()["indexed"], 1)
+            with idx2._connect() as conn:
+                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()[0], "4")
 
     # --- Bug #3: model failure in _embed_rendered preserves .npz ---
     def test_embed_rendered_model_failure_preserves_npz(self) -> None:
@@ -1033,7 +1035,7 @@ class TestBugFixes(unittest.TestCase):
                 self.assertIn("Sound Detox.vst3/Contents/MacOS/Sound Detox", names)
                 self.assertIn("Sound Detox.component/Contents/MacOS/Sound Detox", names)
                 self.assertIn("payload_version.txt", names)
-                self.assertIn("models/timbre_encoder_v2.onnx", names)
+                self.assertIn("models/timbre_encoder_v3.onnx", names)
                 self.assertNotIn("Sound Detox.vst3/Contents/.DS_Store", names)
                 zi = zf.getinfo("Sound Detox.vst3/Contents/MacOS/Sound Detox")
                 self.assertNotEqual((zi.external_attr >> 16) & 0o777, 0)

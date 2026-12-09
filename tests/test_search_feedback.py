@@ -64,7 +64,7 @@ class TestSearchFeedback(unittest.TestCase):
 
     def _engine(self):
         return PresetSearchEngine(self.cfg, mock.Mock(embed_waveform=mock.Mock(return_value=np.ones(1))),
-                                  mock.Mock(embed_waveform=mock.Mock(return_value=_vector(1))))
+                                  mock.Mock(embed_waveforms=mock.Mock(side_effect=lambda wins, **_: np.stack([_vector(1)] * len(wins)))))
 
     def _write_meta(self):
         (self.cfg.index_dir / "metadata.json").write_text(json.dumps(self.meta), encoding="utf-8")

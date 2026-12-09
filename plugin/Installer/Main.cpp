@@ -99,7 +99,7 @@ bool isRepoRoot(const juce::File& dir)
 {
     return dir.getChildFile("server.py").existsAsFile()
         && dir.getChildFile("src/indexer.py").existsAsFile()
-        && dir.getChildFile("models/timbre_encoder_v2.onnx").existsAsFile();
+        && dir.getChildFile("models/timbre_encoder_v3.onnx").existsAsFile();
 }
 
 juce::File appDataDir()

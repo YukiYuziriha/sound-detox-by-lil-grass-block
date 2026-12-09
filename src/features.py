@@ -26,7 +26,9 @@ import warnings
 import librosa
 import numpy as np
 
-FEATURE_VERSION = 5
+# 7 = upstream Serum Finder v3 timbre encoder (c6f23cf). Older indexes are never rewritten in place:
+# PresetIndexer refuses them and the search engine ignores them; index into a new folder instead.
+FEATURE_VERSION = 7
 
 FEATURE_SR = 22050
 HOP = 256

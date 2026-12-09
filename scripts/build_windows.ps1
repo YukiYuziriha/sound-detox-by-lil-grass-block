@@ -92,7 +92,7 @@ with zipfile.ZipFile(io.BytesIO(payload)) as zf:
     for name, fmt in (("Sound Detox.clap", "CLAP"), ("SoundDetox.exe", "Standalone")):
         assert name in names, f"payload.zip missing {name}"
         assert zf.read(name) == (artefacts / fmt / name).read_bytes(), f"Embedded {name} differs from built file"
-for req in ("payload_version.txt", "models/timbre_encoder_v2.onnx", "server.py", "config.py",
+for req in ("payload_version.txt", "models/timbre_encoder_v3.onnx", "server.py", "config.py",
             "index_library.py", "requirements.txt", "src/legacy_converter.py",
             "Sound Detox.vst3/Contents/x86_64-win/Sound Detox.vst3", "licenses/clap-juce-extensions.txt",
             "licenses/clap.txt", "licenses/clap-helpers.txt"):

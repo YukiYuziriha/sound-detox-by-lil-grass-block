@@ -20,7 +20,7 @@ import numpy as np
 from config import AppConfig, LibraryEntry, active_library_entries, load_config, match_library_entry
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError, get_audio_duration
 from src import features as F, search_feedback as feedback
-from src.timbre import TimbreEmbedder
+from src.timbre import TimbreEmbedder, extract_onset_gated_windows
 
 MAX_TOP_K = 100
 VALID_SYNTH_FILTERS = frozenset({"all", "serum1", "serum2"})
@@ -143,6 +143,8 @@ class _IndexSnapshot:
     group_members: dict[int, list[int]]
     mtime: float
     file_sig: tuple[tuple[int, int], ...]
+    hub_mean: np.ndarray | None = None
+    hub_mean_avg: float = 0.0
 
 
 def _snapshot_consistent(snap: _IndexSnapshot) -> bool:
@@ -163,14 +165,17 @@ def _snapshot_consistent(snap: _IndexSnapshot) -> bool:
 class PresetSearchEngine:
     """Loads timbre.npy + fingerprints.npy + clap.npy + metadata.json and finds Top-K presets."""
 
-    # Global fixed blend weights tuned across clean, low-bass, realistic, and user real samples.
+    # Upstream v3 blend weights (Serum Finder c6f23cf); tuned on presets only, re-check on mixed pools.
     TIMBRE_WEIGHT = 1.0
-    FP_WEIGHT = 0.25
+    FP_WEIGHT = 0.10
     CLAP_WEIGHT = 0.30
     CLAP_WEIGHT_LOW = 0.08
     CLAP_RAMP_SLOT_LO = 1.5  # <= ~A1 -> CLAP_WEIGHT_LOW
     CLAP_RAMP_SLOT_HI = 3.5  # >= ~A2 -> CLAP_WEIGHT
     ANCHOR_SOFTMAX_TAU = 0.05
+    WINDOW_SOFTMAX_TAU = 0.05
+    MAX_QUERY_WINDOWS = 6
+    CSLS_BETA = 0.50
 
     def __init__(
         self,
@@ -252,6 +257,17 @@ class PresetSearchEngine:
     def metadata_path(self) -> Path:
         return self.config.index_dir / "metadata.json"
 
+    @property
+    def hub_mean_path(self) -> Path:
+        return self.config.index_dir / "hub_mean.npy"
+
+    def _hub_sig(self) -> tuple[tuple[int, int], ...]:
+        try:
+            st = self.hub_mean_path.stat()
+        except OSError:
+            return ((0, -1),)
+        return ((st.st_mtime_ns, st.st_size),)
+
     def _clear(self) -> None:
         self._snapshot = None
         self._index_busy = False
@@ -331,6 +347,16 @@ class PresetSearchEngine:
         for idx, gid in enumerate(group_ids_list):
             members.setdefault(gid, []).append(idx)
 
+        hub_mean: np.ndarray | None = None
+        hub_mean_avg = 0.0
+        if self.hub_mean_path.is_file():
+            try:
+                cand = np.load(str(self.hub_mean_path)).astype(np.float32).ravel()
+                if cand.size == timbre.shape[0] and np.isfinite(cand).all() and float(np.max(np.abs(cand))) > 1e-6:
+                    hub_mean, hub_mean_avg = cand, float(np.mean(cand))
+            except (OSError, ValueError, EOFError):
+                hub_mean = None
+
         snap = _IndexSnapshot(
             timbre=timbre,
             fingerprints=fingerprints,
@@ -344,6 +370,8 @@ class PresetSearchEngine:
             group_members=members,
             mtime=mtime,
             file_sig=file_sig,
+            hub_mean=hub_mean,
+            hub_mean_avg=hub_mean_avg,
         )
         if not _snapshot_consistent(snap):
             return "inconsistent", None
@@ -360,7 +388,7 @@ class PresetSearchEngine:
             try:
                 stats = [p.stat() for p in paths]
                 mtime = max(st.st_mtime for st in stats)
-                file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats)
+                file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats) + self._hub_sig()
             except OSError:
                 return
 
@@ -381,7 +409,7 @@ class PresetSearchEngine:
                     try:
                         stats = [p.stat() for p in paths]
                         mtime = max(st.st_mtime for st in stats)
-                        file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats)
+                        file_sig = tuple((st.st_mtime_ns, st.st_size) for st in stats) + self._hub_sig()
                     except OSError:
                         break
 
@@ -523,6 +551,27 @@ class PresetSearchEngine:
 
         return 0.0, (float(limit) if (limit and file_dur > limit) else None)
 
+    def _timbre_scores(self, y: np.ndarray, snap: _IndexSnapshot) -> tuple[np.ndarray, np.ndarray]:
+        """v3 timbre score: onset-gated query windows, CSLS hub correction, softmax over windows."""
+        wins = extract_onset_gated_windows(y, sr=F.FEATURE_SR, max_windows=self.MAX_QUERY_WINDOWS)
+        q_embs = self.timbre.embed_waveforms(wins, batch_size=len(wins)).astype(np.float32)
+        hub_term = None
+        if snap.hub_mean is not None and self.CSLS_BETA > 0.0:
+            hub_term = (self.CSLS_BETA * (snap.hub_mean - snap.hub_mean_avg)).astype(np.float32)
+        scores, slots = [], []
+        for q in q_embs:
+            raw = snap.timbre @ q
+            sc, sl = self._aggregate_anchor_scores(raw if hub_term is None else raw - hub_term, snap)
+            scores.append(sc)
+            slots.append(sl)
+        if len(scores) == 1:
+            return scores[0], slots[0]
+        mat = np.stack(scores, axis=0)
+        ex = np.exp((mat - mat.max(axis=0, keepdims=True)) / self.WINDOW_SOFTMAX_TAU)
+        t_scores = (np.sum(ex * mat, axis=0) / np.maximum(np.sum(ex, axis=0), 1e-12)).astype(np.float32)
+        best_slots = np.stack(slots, axis=0)[np.argmax(mat, axis=0), np.arange(mat.shape[1])]
+        return t_scores, best_slots
+
     def _score_all_for_snapshot(
         self,
         query_audio: Path,
@@ -554,8 +603,7 @@ class PresetSearchEngine:
         if y.size == 0 or float(np.max(np.abs(y))) < 1e-5:
             raise SilentQueryError("The sample is silent (or unreadable), so there is nothing to match.")
 
-        q_timbre = self.timbre.embed_waveform(y)
-        t_scores, timbre_slots = self._aggregate_anchor_scores(snap.timbre @ q_timbre, snap)
+        t_scores, timbre_slots = self._timbre_scores(y, snap)
 
         q = F.query_fingerprints(y)  # [n_shifts, D]
         anchor_scores = (snap.fingerprints @ q.T).max(axis=1)

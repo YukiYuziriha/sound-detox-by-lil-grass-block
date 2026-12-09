@@ -200,7 +200,7 @@ if(WIN32)
             SerumFinder_Standalone
             ${SF_LOCAL_FXP_TARGET}
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v3.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"
@@ -263,7 +263,7 @@ elseif(APPLE)
             SerumFinder_VST3
             SerumFinder_AU
             "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v2.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v3.onnx"
             "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"
