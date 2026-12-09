@@ -59,7 +59,7 @@ def main() -> int:
     ap.add_argument("--standalone-file", type=Path)
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
-    ap.add_argument("--version", default="1.1.1")
+    ap.add_argument("--version", default="1.2.0")
     ap.add_argument("--local-fxp-build-dir", type=Path, default=None)
     args = ap.parse_args()
     windows_inputs = (args.clap_file, args.clap_source_dir, args.standalone_file)
