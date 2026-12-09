@@ -134,10 +134,14 @@ Order (each step its own milestone and commit; sync and features on separate bra
 - L (Bitwig, CLAP): MIDI arrives after an instrument; mode switching during playback; transport stop; held notes during result change; capture still records dry; preview still independent; CPU and dropouts while loading; project save/reload. VST3: only the instrument build is applicable (no input), so MIDI mode is CLAP-first.
 - Existing library and feedback preserved after sync: run `tests/test_search_feedback.py`, `tests/test_mixed_library.py`.
 
-## 7. Decisions needed from you
+## 7. Decisions
 
-1. **Sync base:** merge upstream into a branch from `feature/search-feedback` (recommended), or from `main`? Is `feature/search-feedback` ready to be the base?
-2. **Preset re-render time:** v3 requires re-rendering all 2,734 presets (~1+ hour, Serum must be closed in your DAW). OK to schedule it after the sync branch is ready?
-3. **Deep Match:** skip (recommended, preset-only and re-renders through Serum) or adopt as opt-in preset-only?
-4. **MIDI mode scope:** CLAP-only first (recommended, since the VST3 has no audio input), or add an input bus to the VST3 as well?
-5. **Preview format:** keep WAV previews (recommended for repitch) or follow upstream's dual MP3 previews?
+Decided:
+1. **Sync base:** branch from `origin/main` (`feature/search-feedback` is already merged into it).
+2. **Full preset re-render:** the user runs it. The agent only renders a small test set (about 30 to 50 presets) to compare v3 against the current index.
+3. **MIDI scope:** both formats. CLAP first (it already has audio in and out), then add an audio input bus to the VST3 as its own step.
+4. **Preset playback:** repitched rendered previews only. No native Serum hosting.
+
+Open (default if not answered):
+5. **Deep Match:** skip (preset-only, re-renders through Serum, so it cannot score samples in a mixed list).
+6. **Preview format:** keep WAV previews (MP3 adds artifacts when repitched).
