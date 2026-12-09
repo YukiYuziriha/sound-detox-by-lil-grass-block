@@ -121,7 +121,7 @@ host input --> [dry] --> ReferenceCapture tap (always dry only)
 
 Order (each step its own milestone and commit; sync and features on separate branches):
 
-1. **Baseline** (current fork): run `eval-matching` and record index size, query latency and RAM. Accept: numbers saved in `docs/research/baseline.md`.
+1. **Baseline** (current fork): run `eval-matching` and record index size, query latency and RAM. Accept: numbers saved in `research/baseline.md`.
 2. **Sync branch** `sync/upstream-c6f23cf`: merge upstream, resolve conflicts keeping fork features at the edges (AGENTS.md), side-by-side `index-v3`. Accept: parity report vs upstream, mixed-search eval equal or better than baseline, feedback tests pass, Windows build ends with `OK: SoundDetoxSetup.exe`.
 3. **Cherry-picks** that do not need the new model (can land earlier, separate small commits): backend autostart recovery, indexer memory fixes, ETA display, non-ASCII paths.
 4. **MIDI probe in Bitwig** (15 min): does the CLAP effect receive notes, with and without Note Receiver. Accept: result recorded; decides CLAP declaration and docs.
