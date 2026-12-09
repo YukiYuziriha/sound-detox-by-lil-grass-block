@@ -144,7 +144,9 @@ private:
     void onSelectionChanged(bool isFinal);
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
-    void updateBackendHealthAsync(bool autoStartIfDown);
+    void updateBackendHealthAsync();
+    void applyBackendStatus(const BackendStatus& st);
+    void restartBackendAsync();
     bool loadSampleFile(const juce::File& file, bool autoSearch, std::vector<float>* capturedPeaks = nullptr);
     void clearLoadedSample();
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
@@ -213,6 +215,21 @@ private:
     std::shared_ptr<std::atomic<bool>> alive { std::make_shared<std::atomic<bool>>(true) };
     // One health check / status poll in flight at a time (the timer would otherwise pile them up)
     std::shared_ptr<std::atomic<bool>> healthBusy { std::make_shared<std::atomic<bool>>(false) };
+    std::shared_ptr<std::atomic<bool>> restartBusy { std::make_shared<std::atomic<bool>>(false) };
+    juce::TooltipWindow tooltipWindow { this, 500 };
+    bool backendOnline { false };
+    bool backendFailed { false };  // Error state: shows the Restart button
+    struct ClickListener : juce::MouseListener
+    {
+        std::function<void()> onClick;
+        void mouseUp(const juce::MouseEvent& e) override
+        {
+            if (onClick && e.mouseWasClicked())
+                onClick();
+        }
+    };
+    ClickListener statusClickListener;  // Error state: click the message to reveal server.log
+    juce::TextButton restartBackendBtn { "Restart" };
     std::shared_ptr<std::atomic<bool>> pollBusy { std::make_shared<std::atomic<bool>>(false) };
     sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
     sf::ThemeToggle themeToggle;

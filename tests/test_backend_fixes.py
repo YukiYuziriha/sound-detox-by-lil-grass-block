@@ -937,8 +937,14 @@ class TestBugFixes(unittest.TestCase):
                 srv._MAX_SERVER_LOG_BYTES = 1024
                 srv.sys.stdout = None
                 srv.sys.stderr = None
-                with mock.patch.object(srv, "_app_data_dir", return_value=log_dir):
-                    srv._ensure_stdio_for_pythonw()
+                # _redirect_stdio_to_log also points fds 1/2 and faulthandler at the log:
+                # keep those on the test runner's console.
+                with (
+                    mock.patch.object(srv, "_app_data_dir", return_value=log_dir),
+                    mock.patch.object(srv.os, "dup2"),
+                    mock.patch("faulthandler.enable"),
+                ):
+                    srv._redirect_stdio_to_log()
                 self.assertTrue((log_dir / "server.log.1").is_file())
                 self.assertEqual((log_dir / "server.log.1").stat().st_size, 2048)
                 self.assertTrue(log_path.is_file())
