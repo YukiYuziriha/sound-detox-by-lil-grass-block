@@ -206,6 +206,7 @@ bool BackendClient::searchAudioFile(const SearchRequest& request,
     reqObj->setProperty("include_samples", request.includeSamples);
     reqObj->setProperty("include_presets", request.includePresets);
     reqObj->setProperty("exclude_arps", request.excludeArps);
+    reqObj->setProperty("deep_match", request.deepMatch);
     if (request.hasRegion())
     {
         reqObj->setProperty("start_sec", request.startSec);

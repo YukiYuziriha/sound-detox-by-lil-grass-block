@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.renderer import BatchHostSession
+from src.renderer import BatchHostSession, postprocess_audio
 
 
 def _exit_immediately(status: int) -> None:
@@ -155,6 +155,13 @@ def main() -> int:
         preset_path = Path(item["preset_path"])
         output_wav = Path(item["output_wav"])
         try:
+            if "events" in job:  # Deep Match: render the transcribed notes, keep the audio only
+                session.load_preset(preset_path)
+                raw = session.render_events([tuple(e) for e in job["events"]], float(job["total_dur"]))
+                audio = to_mono_feature_sr(postprocess_audio(raw, sr_warm), sr_warm)
+                np.save(str(anchor_dir / f"{item['id']}.npy"), audio.astype(np.float32))
+                print(json.dumps({"event": "item", "id": item["id"], "status": "rendered"}), flush=True)
+                continue
             _, feats, clips, notes = session.render_preset(preset_path, output_wav)
             feat_path = anchor_dir / f"{item['id']}.npz"
             np.savez(

@@ -282,6 +282,15 @@ class BatchHostSession:
             raise RuntimeError("Serum 2 host render failed")
         return np.asarray(self._synth.get_audio(), dtype=np.float32).copy()
 
+    def render_events(self, events: list[tuple[int, int, float, float]], total_dur: float) -> np.ndarray:
+        """Render (note, velocity, start_sec, dur_sec) events with the loaded preset -> (channels, samples)."""
+        self._synth.clear_midi()
+        for note, vel, start, dur in events:
+            self._synth.add_midi_note(int(note), int(vel) & 0x7F, float(start), float(dur))
+        if self._engine.render(float(total_dur)) is False:
+            raise RuntimeError("Serum 2 host render failed")
+        return np.asarray(self._synth.get_audio(), dtype=np.float32).copy()
+
     def render_preset(self, preset_path: Path, output_wav: Path) -> tuple[Path, np.ndarray, np.ndarray, list[int]]:
         """Render the audition WAV, timbre fingerprint, and 1 s clip at every anchor note.
 

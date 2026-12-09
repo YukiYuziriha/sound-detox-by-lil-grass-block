@@ -183,6 +183,7 @@ class SearchPathRequest(BaseModel):
     exclude_arps: bool = True
     include_samples: bool = True
     include_presets: bool = True
+    deep_match: bool = False
     start_sec: float | None = None
     end_sec: float | None = None
 
@@ -390,6 +391,7 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
             exclude_arps=req.exclude_arps,
             include_samples=req.include_samples,
             include_presets=req.include_presets,
+            deep_match=req.deep_match,
             start_sec=req.start_sec,
             end_sec=req.end_sec,
         )
@@ -437,6 +439,7 @@ async def search_presets(
     end_sec: float | None = Form(None),
     include_samples: bool = Form(True),
     include_presets: bool = Form(True),
+    deep_match: bool = Form(False),
 ) -> dict[str, Any]:
     top_k_val, norm_synth = _validate_search_params(top_k, synth, start_sec, end_sec)
     suffix = Path(file.filename or "query.wav").suffix or ".wav"
@@ -472,6 +475,7 @@ async def search_presets(
             exclude_arps=exclude_arps,
             include_samples=include_samples,
             include_presets=include_presets,
+            deep_match=deep_match,
             query_sha256=digest.hexdigest(),
             start_sec=start_sec,
             end_sec=end_sec,

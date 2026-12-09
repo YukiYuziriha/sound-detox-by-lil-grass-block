@@ -18,6 +18,7 @@ struct SearchRequest
     bool includeSamples { true };
     bool includePresets { true };
     bool excludeArps { true };
+    bool deepMatch { false };
     double startSec { -1.0 };
     double endSec { -1.0 };
     juce::String rangeLabel;

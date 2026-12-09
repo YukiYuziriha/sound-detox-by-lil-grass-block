@@ -20,6 +20,7 @@ public:
         bool includeSamples { true };
         bool includePresets { true };
         bool excludeArps { true };
+        bool deepMatch { false };
         int topK { 7 };
         int editorWidth { 820 };
         int editorHeight { 580 };

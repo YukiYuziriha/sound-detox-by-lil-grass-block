@@ -175,6 +175,7 @@ class PresetSearchEngine:
     ANCHOR_SOFTMAX_TAU = 0.05
     WINDOW_SOFTMAX_TAU = 0.05
     MAX_QUERY_WINDOWS = 6
+    DEEP_POOL = 30  # fast-ranked results handed to Deep Match
     CSLS_BETA = 0.50
 
     def __init__(
@@ -186,6 +187,7 @@ class PresetSearchEngine:
         self.config = config or load_config()
         self.embedder = embedder or ClapEmbedder(model_name=self.config.clap_model)
         self.timbre = timbre or TimbreEmbedder()
+        self._deep = None
         self._lock = threading.Lock()
         self._snapshot: _IndexSnapshot | None = None
         self._index_busy: bool = False
@@ -762,8 +764,12 @@ class PresetSearchEngine:
         include_samples: bool = True,
         include_presets: bool = True,
         query_sha256: str | None = None,
+        deep_match: bool = False,
     ) -> list[dict[str, Any]]:
-        """Find the top matches across selected sources before truncating to Top-K."""
+        """Find the top matches across selected sources before truncating to Top-K.
+
+        deep_match re-renders the preset shortlist with the notes heard in the query and re-ranks it.
+        """
         k_req = int(top_k if top_k is not None else self.config.default_top_k)
         if k_req < 1 or k_req > MAX_TOP_K:
             raise ValueError(f"top_k must be between 1 and {MAX_TOP_K} (got {k_req}).")
@@ -831,6 +837,7 @@ class PresetSearchEngine:
         valid_set = set(valid_list)
         results: list[dict[str, Any]] = []
         seen_groups: set[int] = set()
+        limit = max(k_req, self.DEEP_POOL) if deep_match else k_req
         for loc_i in np.argsort(-adjusted, kind="stable"):
             orig_i = int(candidates[loc_i])
             item = snap.presets[orig_i]
@@ -863,6 +870,32 @@ class PresetSearchEngine:
                     "also_in_text": also_in_text,
                 }
             )
-            if len(results) == k_req:
+            if len(results) == limit:
                 break
+        if deep_match:
+            results = self._deep_rerank(results, query_audio, offset_sec, duration_sec)[:k_req]
+            for rank, r in enumerate(results, 1):
+                r["rank"] = rank
         return results
+
+    def _deep_rerank(
+        self, results: list[dict[str, Any]], query_audio: Path, offset_sec: float, duration_sec: float | None
+    ) -> list[dict[str, Any]]:
+        """Reorder the preset results among their own slots; samples keep their positions."""
+        slots = [i for i, r in enumerate(results) if r["source"] == "preset" and r["synth"] == "serum2"]
+        if len(slots) < 2:
+            return results
+        from src.deep_match import DeepMatcher
+
+        y, _ = librosa.load(str(query_audio), sr=F.FEATURE_SR, mono=True, offset=max(0.0, offset_sec), duration=duration_sec)
+        if self._deep is None:
+            self._deep = DeepMatcher()
+        shortlist = [results[i] for i in slots]
+        order = self._deep.rerank_shortlist(
+            y.astype(np.float32), shortlist, np.asarray([r["cosine"] for r in shortlist], dtype=np.float32),
+            self.timbre, self.config,
+        )
+        out = list(results)
+        for slot, j in zip(slots, order):
+            out[slot] = shortlist[j]
+        return out

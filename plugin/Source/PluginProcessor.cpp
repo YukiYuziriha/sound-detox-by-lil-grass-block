@@ -366,6 +366,7 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         root->setProperty("includeSamples", uiState->includeSamples);
         root->setProperty("includePresets", uiState->includePresets);
         root->setProperty("excludeArps", uiState->excludeArps);
+        root->setProperty("deepMatch", uiState->deepMatch);
         root->setProperty("topK", uiState->topK);
         root->setProperty("loadedSamplePath", uiState->loadedSampleFile.getFullPathName());
         root->setProperty("selectionStartSec", uiState->selectionStartSec);
@@ -434,6 +435,7 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
 
     uiState->includeSamples = !root->hasProperty("includeSamples") || static_cast<bool>(root->getProperty("includeSamples"));
     uiState->includePresets = !root->hasProperty("includePresets") || static_cast<bool>(root->getProperty("includePresets"));
+    uiState->deepMatch = root->hasProperty("deepMatch") && static_cast<bool>(root->getProperty("deepMatch"));
     if (root->hasProperty("excludeArps"))
         uiState->excludeArps = static_cast<bool>(root->getProperty("excludeArps"));
     if (root->hasProperty("topK"))

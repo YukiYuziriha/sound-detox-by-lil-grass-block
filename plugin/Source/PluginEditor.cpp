@@ -1460,10 +1460,11 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(volumeSlider);
 
-    samplesToggle.onClick = presetsToggle.onClick = excludeArpsToggle.onClick = [this] { searchFiltersChanged(); };
-    for (auto* toggle : { &samplesToggle, &presetsToggle, &excludeArpsToggle })
+    samplesToggle.onClick = presetsToggle.onClick = excludeArpsToggle.onClick = deepToggle.onClick = [this] { searchFiltersChanged(); };
+    for (auto* toggle : { &samplesToggle, &presetsToggle, &excludeArpsToggle, &deepToggle })
         addAndMakeVisible(*toggle);
     excludeArpsToggle.setTooltip("Exclude arpeggiator presets. Does not affect samples.");
+    deepToggle.setTooltip("Deep Match: re-render the best presets with the notes heard in your audio and re-rank them. Slower; presets only.");
 
     midiToggle.setTooltip("Mute the input and play the highlighted result with MIDI notes (repitched).");
     midiToggle.onClick = [this] {
@@ -1932,6 +1933,7 @@ void SerumFinderAudioProcessorEditor::resized()
         presetsToggle.setBounds(filterRow.removeFromLeft(130));
         filterRow.removeFromLeft(kGap);
         excludeArpsToggle.setBounds(filterRow.removeFromLeft(90));
+        deepToggle.setBounds(filterRow.removeFromLeft(60));
         filterRow.removeFromLeft(6);
         searchNowBtn.setBounds(filterRow.removeFromRight(92));
         filterRow.removeFromRight(kGap);
@@ -1997,7 +1999,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 
     juce::Component* searchComps[] = {
         &browseAudioBtn, &clearInputBtn, &volumeLabel, &volumeSlider,
-        &samplesToggle, &presetsToggle, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox,
+        &samplesToggle, &presetsToggle, &excludeArpsToggle, &deepToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox,
         &midiToggle, &rootCombo
     };
     for (auto* c : searchComps)
@@ -2789,10 +2791,12 @@ void SerumFinderAudioProcessorEditor::syncSearchControlsFromState()
     samplesToggle.setToggleState(uiState->includeSamples, juce::dontSendNotification);
     presetsToggle.setToggleState(uiState->includePresets, juce::dontSendNotification);
     excludeArpsToggle.setToggleState(uiState->excludeArps, juce::dontSendNotification);
+    deepToggle.setToggleState(uiState->deepMatch, juce::dontSendNotification);
     samplesToggle.setEnabled(!busy);
     presetsToggle.setEnabled(!busy);
     topKSlider.setEnabled(!busy);
     excludeArpsToggle.setEnabled(!busy && uiState->includePresets);
+    deepToggle.setEnabled(!busy && uiState->includePresets);
     searchNowBtn.setButtonText(uiState->isSearching ? "Searching..." : "Search");
     searchNowBtn.setEnabled(!busy && hasFile && uiState->loadedSampleValid && !uiState->isSearching && hasEnabledSource());
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
@@ -2972,6 +2976,7 @@ void SerumFinderAudioProcessorEditor::searchFiltersChanged()
     uiState->includeSamples = samplesToggle.getToggleState();
     uiState->includePresets = presetsToggle.getToggleState();
     uiState->excludeArps = excludeArpsToggle.getToggleState();
+    uiState->deepMatch = deepToggle.getToggleState();
     for (const auto& match : uiState->matches)
     {
         if (isPathCurrentlyPlaying(match.auditionPath()))
@@ -3009,6 +3014,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     request.includeSamples = uiState->includeSamples;
     request.includePresets = uiState->includePresets;
     request.excludeArps = excludeArpsToggle.getToggleState();
+    request.deepMatch = deepToggle.getToggleState() && uiState->includePresets;
     const double sampleDur = uiState->loadedSampleDurationSec;
     if (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
     {

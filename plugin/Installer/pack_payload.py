@@ -96,10 +96,11 @@ def main() -> int:
             raise FileNotFoundError(f"Missing AU component directory: {au}")
         _collect_bundle_entries(au, "Sound Detox.component", entries)
 
-    onnx_path = repo / "models" / "timbre_encoder_v3.onnx"
-    if not onnx_path.is_file():
-        raise FileNotFoundError(f"Missing ONNX model: {onnx_path}")
-    entries.append(("models/timbre_encoder_v3.onnx", onnx_path.read_bytes(), 0o644))
+    for model in ("timbre_encoder_v3.onnx", "basic_pitch_nmp.onnx"):
+        onnx_path = repo / "models" / model
+        if not onnx_path.is_file():
+            raise FileNotFoundError(f"Missing ONNX model: {onnx_path}")
+        entries.append((f"models/{model}", onnx_path.read_bytes(), 0o644))
 
     for name in ("config.py", "server.py", "index_library.py", "requirements.txt"):
         p = repo / name

@@ -261,6 +261,7 @@ private:
     juce::ToggleButton samplesToggle { "Samples" };
     juce::ToggleButton presetsToggle { "Serum Presets" };
     juce::ToggleButton excludeArpsToggle { "Hide Arps" };
+    juce::ToggleButton deepToggle { "Deep" };
     juce::ToggleButton midiToggle { "MIDI" };
     juce::ComboBox rootCombo;
     void syncSamplerToSelection();
