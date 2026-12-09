@@ -190,6 +190,7 @@ def main() -> int:
                         "preview_wav": str(output_wav),
                         "features_path": str(feat_path),
                         "anchor_notes": notes,
+                        "preview_note": int(session.last_preview_note),
                     }
                 ),
                 flush=True,

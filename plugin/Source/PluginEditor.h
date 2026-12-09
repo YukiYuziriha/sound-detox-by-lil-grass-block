@@ -148,6 +148,14 @@ private:
     void applyBackendStatus(const BackendStatus& st);
     void restartBackendAsync();
     bool loadSampleFile(const juce::File& file, bool autoSearch, std::vector<float>* capturedPeaks = nullptr);
+    void loadPresetAsReference(const juce::File& preset);
+    void recordReference(const juce::File& file);
+    void loadFavorites();
+    void saveFavorites() const;
+    bool isFavorite(const SearchMatch& match) const;
+    void toggleFavorite(const SearchMatch& match);
+    void setFavoritesView(bool on);
+    void stepReferenceHistory(int direction);
     void clearLoadedSample();
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
     void seekAndPlayLoadedSample(double seekSec);
@@ -273,9 +281,11 @@ private:
     juce::Label longAudioHintLabel;
     juce::TextButton browseAudioBtn { "Browse / Replace..." };
     juce::TextButton clearInputBtn { "Clear" };
+    juce::TextButton refBackBtn { "<" }, refForwardBtn { ">" };
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
     juce::ToggleButton samplesToggle { "Samples" };
+    juce::ToggleButton favsToggle { "Favs" };
     juce::ToggleButton presetsToggle { "Serum Presets" };
     juce::ToggleButton excludeArpsToggle { "Hide Arps" };
     juce::ToggleButton deepToggle { "Deep" };

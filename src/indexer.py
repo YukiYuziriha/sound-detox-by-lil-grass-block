@@ -211,6 +211,8 @@ class PresetIndexer:
                 conn.execute("ALTER TABLE presets ADD COLUMN anchor_wavs TEXT DEFAULT '[]'")
             if "anchor_notes" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN anchor_notes TEXT DEFAULT '[]'")
+            if "preview_note" not in cols:
+                conn.execute("ALTER TABLE presets ADD COLUMN preview_note INTEGER DEFAULT 60")
             if "embedding_count" not in cols:
                 conn.execute("ALTER TABLE presets ADD COLUMN embedding_count INTEGER DEFAULT 1")
             if "fingerprints" not in cols:
@@ -549,8 +551,11 @@ class PresetIndexer:
         anchor_wavs: list[str] | None = None,
         anchor_notes: list[int] | None = None,
         error: str = "",
+        preview_note: int | None = None,
     ) -> None:
         with self._connect() as conn:
+            if preview_note is not None:
+                conn.execute("UPDATE presets SET preview_note = ? WHERE id = ?", (int(preview_note), row_id))
             if preview_wav is not None:
                 if anchor_notes is not None:
                     conn.execute(
@@ -793,6 +798,7 @@ class PresetIndexer:
                                 preview_wav=msg.get("preview_wav"),
                                 anchor_wavs=[msg["features_path"]] if msg.get("features_path") else [],
                                 anchor_notes=parsed_notes,
+                                preview_note=msg.get("preview_note"),
                             )
                         else:
                             self._update_row(cur_item["id"], "failed", error=str(msg.get("error", "Render failed")))
@@ -1122,7 +1128,8 @@ class PresetIndexer:
                 """
                 SELECT id, preset_path, preset_name, synth, source, extension, preview_wav,
                        embedding, fingerprints, timbre_embs, file_hash, content_hash,
-                       COALESCE(anchor_notes, '[]') AS anchor_notes
+                       COALESCE(anchor_notes, '[]') AS anchor_notes,
+                       COALESCE(preview_note, 60) AS preview_note
                 FROM presets
                 WHERE status = 'indexed' AND synth = 'serum2'
                       AND embedding IS NOT NULL AND fingerprints IS NOT NULL AND timbre_embs IS NOT NULL
@@ -1209,6 +1216,7 @@ class PresetIndexer:
                     "library_name": lib_name,
                     "extension": str(r["extension"]),
                     "preview_wav": preset_path_str if source == "sample" else str(r["preview_wav"]),
+                    "preview_note": int(r["preview_note"]),
                 }
             )
             if source == "preset":

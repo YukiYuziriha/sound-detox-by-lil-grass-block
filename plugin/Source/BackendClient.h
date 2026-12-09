@@ -37,6 +37,7 @@ struct SearchMatch
     double cosine { 0.0 };
     juce::String path;
     juce::String previewPath;
+    int previewRoot { 60 };  // MIDI note the preset preview was rendered at
     juce::String alsoInText;
     int duplicateCount { 0 };
     int rating { 0 };
@@ -100,6 +101,8 @@ public:
     bool stopIndexing(juce::String& outError) const;
     bool getIndexStatus(juce::var& outJson) const;
     bool revealFile(const juce::String& path) const;
+    // Audio to use as the reference for a dropped Serum preset file (indexed preview or a fresh render).
+    bool presetPreview(const juce::String& presetPath, juce::String& outWav, juce::String& error) const;
 
 private:
     // Callers hold the supervisor mutex (BackendClient.cpp).

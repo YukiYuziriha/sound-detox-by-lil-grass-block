@@ -341,6 +341,10 @@ class RevealRequest(BaseModel):
     path: str
 
 
+class PresetPreviewRequest(BaseModel):
+    path: str
+
+
 def _lib_signature(libs: list[PresetLibraryConfig]) -> list[tuple[str, str, str, str, bool]]:
     return [
         (
@@ -725,6 +729,20 @@ def index_status() -> dict[str, Any]:
         status["logs"] = list(_index_status.get("logs", []))
         status["eta_seconds"] = _index_eta.eta_seconds() if status["running"] else None
         return status
+
+
+@app.post("/preset-preview")
+def preset_preview(req: PresetPreviewRequest) -> dict[str, Any]:
+    """Audio for a dropped preset file (its indexed preview, else a fresh render) to use as a reference."""
+    from src.preset_preview import preset_preview_wav
+
+    target = Path(req.path).expanduser()
+    if not target.is_file() or target.suffix.lower() not in (".serumpreset", ".fxp"):
+        raise HTTPException(status_code=400, detail=f"Not a Serum preset file: {target.name}")
+    try:
+        return {"path": str(preset_preview_wav(_config, target))}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/reveal")

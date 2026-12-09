@@ -25,6 +25,12 @@ public:
         int editorWidth { 820 };
         int editorHeight { 580 };
 
+        // Reference history for the back / forward buttons (newest last).
+        struct RefEntry { juce::File file; double start { 0.0 }, end { 0.0 }; };
+        std::vector<RefEntry> refHistory;
+        int refHistoryPos { -1 };
+        bool refNavigating { false };
+
         juce::File loadedSampleFile;
         double loadedSampleDurationSec { 0.0 };
         double selectionStartSec { 0.0 };
@@ -35,6 +41,13 @@ public:
         std::vector<float> loadedWaveformPeaks;
 
         juce::Array<SearchMatch> matches;
+        // Saved results (favorites.json). While favoritesView is on, `matches` shows them and the real
+        // search results wait in savedMatches / savedRequest.
+        juce::Array<SearchMatch> favorites;
+        bool favoritesLoaded { false };
+        bool favoritesView { false };
+        juce::Array<SearchMatch> savedMatches;
+        SearchRequest savedRequest;
         SearchRequest resultsRequest; // Empty for matches restored without their original search context.
         bool resultActionPending { false };
         juce::File pendingTrashFile;
@@ -102,7 +115,7 @@ public:
     bool isMidiMode() const { return midiMode.load(std::memory_order_relaxed); }
     void setSamplerRoot(int note);
     int getSamplerRoot() const { return samplerRoot.load(std::memory_order_relaxed); }
-    void loadSamplerSound(const juce::File& file); // decodes on a worker thread; the latest request wins
+    void loadSamplerSound(const juce::File& file, int rootOverride = -1); // worker-thread decode; latest wins; -1 = use the root combo
 
     // UI/search state persists across DAW editor close/reopen (e.g. switching to Serum in FL Studio)
     std::shared_ptr<UiState> getUiState() const { return uiState; }

@@ -199,6 +199,7 @@ class BatchHostSession:
         self.note_duration = note_duration
         self.tail_duration = tail_duration
         self.total_duration = note_duration + tail_duration
+        self.last_preview_note = note_midi  # the note the last preview WAV actually sounds at
 
         import dawdreamer as dd
 
@@ -322,9 +323,11 @@ class BatchHostSession:
         used_notes: list[int] = []
         fallback_proc: np.ndarray | None = None
         fallback_dist: int = 10**9
+        fallback_note: int = self.note_midi
+        self.last_preview_note = self.note_midi
 
         def _render_pass(settle_sec: float = 0.0) -> None:
-            nonlocal preview, fallback_proc, fallback_dist
+            nonlocal preview, fallback_proc, fallback_dist, fallback_note
             for i, n in enumerate(notes):
                 if i != 0 or settle_sec > 0.0:
                     self._load_state(state_path)
@@ -344,6 +347,7 @@ class BatchHostSession:
                 if dist < fallback_dist:
                     fallback_dist = dist
                     fallback_proc = proc
+                    fallback_note = int(n)
                 if is_preview:
                     preview = proc
                 if n in ANCHOR_NOTES:
@@ -371,9 +375,11 @@ class BatchHostSession:
                     self.render_note(alt_note, self.note_duration, self.tail_duration),
                     self.sample_rate,
                 )
+                self.last_preview_note = alt_note
             except SilentRenderError:
                 assert fallback_proc is not None
                 preview = fallback_proc
+                self.last_preview_note = fallback_note
 
         fingerprints = np.stack(feats).astype(np.float32)
         aligned_clips = np.stack(clips).astype(np.float16)

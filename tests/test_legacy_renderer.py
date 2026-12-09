@@ -220,6 +220,7 @@ class WorkerTests(unittest.TestCase):
             manifest = root / "job.json"
             manifest.write_text(json.dumps(job), encoding="utf-8")
             host = Mock()
+            host.last_preview_note = 60
             host.render_preset.side_effect = [
                 legacy_converter.LegacyConversionError("converter unavailable"),
                 (root / "good.wav", np.ones((1, 2)), np.ones((1, 22050)), [60]),
@@ -239,7 +240,7 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(ready, {"event": "ready"})
             self.assertEqual(first, {"event": "item", "id": 4, "status": "failed", "error": "converter unavailable"})
             self.assertEqual(second, {
-                "event": "item", "id": 5, "status": "rendered", "anchor_notes": [60],
+                "event": "item", "id": 5, "status": "rendered", "anchor_notes": [60], "preview_note": 60,
                 "preview_wav": str(root / "good.wav"), "features_path": str(root / "5.npz"),
             })
             self.assertFalse((root / "4.npz").exists())

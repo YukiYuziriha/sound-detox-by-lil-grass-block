@@ -612,6 +612,8 @@ bool BackendClient::searchAudioFile(const SearchRequest& request,
                     m.previewPath = obj->getProperty("preview_wav_path").toString();
                 if (m.presetName.isEmpty() && m.path.isNotEmpty())
                     m.presetName = juce::File(m.path).getFileNameWithoutExtension();
+                if (obj->hasProperty("preview_root"))
+                    m.previewRoot = juce::jlimit(0, 127, static_cast<int>(obj->getProperty("preview_root")));
                 m.alsoInText = obj->getProperty("also_in_text").toString();
                 if (auto* alsoArr = obj->getProperty("also_in").getArray())
                     m.duplicateCount = alsoArr->size();
@@ -677,6 +679,22 @@ bool BackendClient::stopIndexing(juce::String& outError) const
 bool BackendClient::getIndexStatus(juce::var& outJson) const
 {
     return httpGetJson("/index/status", outJson, 3000);
+}
+
+bool BackendClient::presetPreview(const juce::String& presetPath, juce::String& outWav, juce::String& error) const
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("path", presetPath);
+    juce::var resp;
+    if (httpPostJson("/preset-preview", juce::var(obj), resp, 120000))
+    {
+        outWav = resp.getProperty("path", {}).toString();
+        return outWav.isNotEmpty();
+    }
+    error = resp.getProperty("detail", {}).toString();
+    if (error.isEmpty())
+        error = "Backend did not answer";
+    return false;
 }
 
 bool BackendClient::revealFile(const juce::String& path) const

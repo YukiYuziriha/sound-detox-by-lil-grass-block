@@ -865,6 +865,7 @@ class PresetSearchEngine:
                     "preview_wav_path": item["preview_wav"],
                     "path": item["preset_path"],
                     "preview_path": item["preview_wav"],
+                    "preview_root": int(item.get("preview_note", 60)),
                     "group_id": gid,
                     "also_in": also_in,
                     "also_in_text": also_in_text,

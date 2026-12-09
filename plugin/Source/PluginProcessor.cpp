@@ -141,10 +141,10 @@ void SerumFinderAudioProcessor::setSamplerRoot(int note)
     samplerRoot.store(juce::jlimit(0, 127, note), std::memory_order_relaxed);
 }
 
-void SerumFinderAudioProcessor::loadSamplerSound(const juce::File& file)
+void SerumFinderAudioProcessor::loadSamplerSound(const juce::File& file, int rootOverride)
 {
     const auto gen = ++samplerLoadGen;
-    const int root = getSamplerRoot();
+    const int root = rootOverride >= 0 ? rootOverride : getSamplerRoot();
     decodePool.addJob([this, file, gen, root] {
         std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
         if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples < 2)
@@ -387,6 +387,7 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
             mo->setProperty("cosine", m.cosine);
             mo->setProperty("presetPath", m.path);
             mo->setProperty("previewWavPath", m.previewPath);
+            mo->setProperty("previewRoot", m.previewRoot);
             mo->setProperty("alsoInText", m.alsoInText);
             mo->setProperty("duplicateCount", m.duplicateCount);
             matchArr.add(juce::var(mo));
@@ -499,6 +500,8 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
                 m.cosine = static_cast<double>(mo->getProperty("cosine"));
                 m.path = mo->getProperty("presetPath").toString();
                 m.previewPath = mo->getProperty("previewWavPath").toString();
+                if (mo->hasProperty("previewRoot"))
+                    m.previewRoot = static_cast<int>(mo->getProperty("previewRoot"));
                 m.alsoInText = mo->getProperty("alsoInText").toString();
                 m.duplicateCount = static_cast<int>(mo->getProperty("duplicateCount"));
                 if (m.isSample() ? uiState->includeSamples : uiState->includePresets)
