@@ -10,6 +10,13 @@ Adapted from the sibling Heaven repository (`../plug1/AGENTS.md`). `CLAUDE.md` a
 - Keep audio processing, host state and presentation separate. Do not allocate, lock, do I/O, or touch UI objects in the audio callback. Preserve identifiers, state recall and library settings unless a change explicitly requires migration.
 - Never overwrite or modify original samples or presets without explicit permission. Do not launch or terminate the user's DAW, overwrite a loaded bundle, or bypass a lock; ask the user to close the host when needed.
 
+## Keep work lean
+
+- Make the smallest change that solves the task. Reuse existing code first. No speculative options, new abstractions, or "while I'm here" refactors. Added lines must earn their place.
+- Keep research proportional: answer the question, then stop. Prefer a compact, scalable fix over an exhaustive one. Subagents get a narrow scope and return conclusions, not file dumps. Do not spawn agents for what a few reads settle.
+- One working branch per main task. Note side problems found mid-task in the final report instead of fixing them. Open at most one extra fix branch, and only if it blocks the main task.
+- Before committing, review the diff for dead code, duplication and unneeded lines, and remove them.
+
 ## Validate, commit and push without a reminder
 
 - For completed changes, validate, commit, and push to the existing GitHub repository as part of delivery. Do not stop after editing or rebuilding and wait for a separate push request. Respect an explicit instruction to keep work local or not to commit. Do not stage unrelated user work, change remotes, or force-push.
