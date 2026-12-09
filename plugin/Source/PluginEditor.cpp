@@ -1335,12 +1335,12 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     if (!themePreferenceLoaded)
     {
         themePreferenceLoaded = true;
-        gPal = sf::loadDarkPreference() ? sf::makeDarkPalette() : sf::makeLightPalette();
+        gPal = sf::makePalette(sf::loadThemePreference());
     }
     liveEditors().add(this);
-    lookAndFeel.setDark(gPal.dark);
+    lookAndFeel.setTheme(gPal.theme);
     setLookAndFeel(&lookAndFeel);
-    themeToggle.onClick = [this] { setDarkTheme(!gPal.dark); };
+    themeToggle.onClick = [this] { setTheme(sf::nextTheme(gPal.theme)); };
     addAndMakeVisible(themeToggle);
     // Must exist before setSize(): setSize() calls resized(), which lays out brandButton.
     brandButton = std::make_unique<BrandButton>();
@@ -1642,11 +1642,11 @@ void SerumFinderAudioProcessorEditor::showAbout(bool shouldShow)
     aboutOverlay->grabKeyboardFocus();
 }
 
-void SerumFinderAudioProcessorEditor::setDarkTheme(bool dark)
+void SerumFinderAudioProcessorEditor::setTheme(sf::Theme theme)
 {
     const sf::Palette oldPal = gPal;
-    gPal = dark ? sf::makeDarkPalette() : sf::makeLightPalette();
-    sf::saveDarkPreference(dark);
+    gPal = sf::makePalette(theme);
+    sf::saveThemePreference(theme);
     // gPal is shared, so every open Serum Finder window must switch together
     for (auto* ed : liveEditors())
         ed->refreshTheme(oldPal);
@@ -1654,7 +1654,7 @@ void SerumFinderAudioProcessorEditor::setDarkTheme(bool dark)
 
 void SerumFinderAudioProcessorEditor::refreshTheme(const sf::Palette& oldPal)
 {
-    lookAndFeel.setDark(gPal.dark);
+    lookAndFeel.setTheme(gPal.theme);
     applyThemeColours(oldPal);
     sendLookAndFeelChange();
     resultsListBox.updateContent();

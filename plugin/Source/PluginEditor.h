@@ -129,7 +129,7 @@ private:
     };
 
     void timerCallback() override;
-    void setDarkTheme(bool dark);
+    void setTheme(sf::Theme theme);
     void refreshTheme(const sf::Palette& oldPal);
     void applyThemeColours(const sf::Palette& oldPal);
     static void repaintAll(juce::Component& c);

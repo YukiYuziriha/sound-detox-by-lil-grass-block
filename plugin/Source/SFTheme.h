@@ -1,15 +1,18 @@
 #pragma once
 
 // Flat Signal for the plugin and installer. Neon is the default; the plugin
-// remembers its optional light setting in %APPDATA%/SerumFinder/ui.json.
+// remembers its optional Tokyo Night / light setting in %APPDATA%/SerumFinder/ui.json.
 
 #include <JuceHeader.h>
 #include <SFBinaryData.h>
 
 namespace sf
 {
+enum class Theme { Neon, Tokyo, Light };
+
 struct Palette
 {
+    Theme theme = Theme::Neon;
     bool dark = true;
     juce::Colour bg, surface, surfaceAlt, border, text, muted, faint;
     juce::Colour accent, secondary, accentText, success, warning, danger, serum1, serum2;
@@ -38,9 +41,33 @@ inline Palette makeDarkPalette()
     return p;
 }
 
+// Tokyo Night, the Zed-style palette used before Neon.
+inline Palette makeTokyoPalette()
+{
+    Palette p;
+    p.theme = Theme::Tokyo;
+    p.bg = juce::Colour(0xff1a1b26);
+    p.surface = juce::Colour(0xff16161e);
+    p.surfaceAlt = juce::Colour(0xff24283b);
+    p.border = juce::Colour(0xff343b58);
+    p.text = juce::Colour(0xffc0caf5);
+    p.muted = juce::Colour(0xffa9b1d6);
+    p.faint = juce::Colour(0xff737aa2);
+    p.accent = juce::Colour(0xff7aa2f7);
+    p.secondary = p.accent;
+    p.accentText = juce::Colour(0xff16161e);
+    p.success = juce::Colour(0xff9ece6a);
+    p.warning = juce::Colour(0xffe0af68);
+    p.danger = juce::Colour(0xfff7768e);
+    p.serum1 = juce::Colour(0xff3b9cf2);
+    p.serum2 = juce::Colour(0xffa070f5);
+    return p;
+}
+
 inline Palette makeLightPalette()
 {
     Palette p;
+    p.theme = Theme::Light;
     p.dark = false;
     p.bg = juce::Colour(0xffe1e2e7);
     p.surface = juce::Colours::white;
@@ -74,6 +101,16 @@ const juce::Colour subtitleOnLight { 0xff4a4d57 };
 const juce::Colour subtitleOnDark { 0xffa0a3ad };
 } // namespace brand
 
+inline Palette makePalette(Theme t)
+{
+    return t == Theme::Tokyo ? makeTokyoPalette() : t == Theme::Light ? makeLightPalette() : makeDarkPalette();
+}
+
+inline Theme nextTheme(Theme t)
+{
+    return t == Theme::Neon ? Theme::Tokyo : t == Theme::Tokyo ? Theme::Light : Theme::Neon;
+}
+
 inline juce::File appDataDir()
 {
     auto base = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
@@ -88,15 +125,18 @@ inline juce::File uiSettingsFile()
     return appDataDir().getChildFile("ui.json");
 }
 
-inline bool loadDarkPreference()
+inline Theme loadThemePreference()
 {
     auto v = juce::JSON::parse(uiSettingsFile());
     if (auto* obj = v.getDynamicObject())
-        return obj->getProperty("plugin_theme").toString() != "light";
-    return true;  // dark by default
+    {
+        const auto t = obj->getProperty("plugin_theme").toString();
+        return t == "light" ? Theme::Light : t == "tokyo" ? Theme::Tokyo : Theme::Neon;
+    }
+    return Theme::Neon;
 }
 
-inline void saveDarkPreference(bool dark)
+inline void saveThemePreference(Theme t)
 {
     auto f = uiSettingsFile();
     f.getParentDirectory().createDirectory();
@@ -104,7 +144,7 @@ inline void saveDarkPreference(bool dark)
     auto* obj = v.getDynamicObject();
     if (obj == nullptr)
         v = juce::var(obj = new juce::DynamicObject());
-    obj->setProperty("plugin_theme", dark ? "dark" : "light");
+    obj->setProperty("plugin_theme", t == Theme::Light ? "light" : t == Theme::Tokyo ? "tokyo" : "dark");
     f.replaceWithText(juce::JSON::toString(v, false));
 }
 
@@ -136,9 +176,12 @@ public:
     const Palette& palette() const { return pal; }
     bool isDark() const { return pal.dark; }
 
-    void setDark(bool dark)
+    void setDark(bool dark) { setTheme(dark ? Theme::Neon : Theme::Light); }
+
+    void setTheme(Theme t)
     {
-        pal = dark ? makeDarkPalette() : makeLightPalette();
+        pal = makePalette(t);
+        const bool dark = pal.dark;
         auto scheme = dark ? getDarkColourScheme() : getLightColourScheme();
         scheme.setUIColour(ColourScheme::windowBackground, pal.bg);
         scheme.setUIColour(ColourScheme::widgetBackground, pal.surfaceAlt);
@@ -419,7 +462,7 @@ private:
 class ThemeToggle : public juce::Button
 {
 public:
-    ThemeToggle() : juce::Button("Theme") { setTooltip("Switch light / dark theme"); }
+    ThemeToggle() : juce::Button("Theme") { setTooltip("Switch theme: Neon, Tokyo Night, light"); }
 
     void paintButton(juce::Graphics& g, bool highlighted, bool) override
     {
@@ -433,7 +476,7 @@ public:
 
         const auto c = r.getCentre();
         const float s = r.getWidth() * 0.2f;
-        g.setColour(p.text);
+        g.setColour(p.theme == Theme::Tokyo ? p.accent : p.text);
         if (p.dark)
         {
             // moon: disc with an offset bite (shows "dark" is on; click for light)

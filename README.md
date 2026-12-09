@@ -7,12 +7,16 @@ Sound Detox is a Windows x64 CLAP effect, VST3 instrument, and standalone app fo
 Sound Detox keeps [Serum Finder’s](https://github.com/eternalyouthy/serum-finder) matching models and adds:
 
 - **Combined sample and preset search.** Samples and Serum presets share one ranked list. Filter either type without reindexing.
+- **Upstream v3 matching.** Includes Serum Finder's timbre encoder v3 with onset-gated multi-window queries and hubness correction. Indexes built by older versions are rebuilt.
+- **Deep Match.** Turn on **Deep** to transcribe the notes in your reference, re-render the top Serum 2 presets with those notes, and re-rank them by timbre, spectrum and envelope. It adds roughly 10 to 40 seconds per search.
+- **MIDI playback mode.** Play preset previews and samples from MIDI notes instead of passing live audio through, with a selectable root note.
+- **Sturdier backend and indexing.** The plugin restarts a dead backend, shows startup progress and a **Restart** button, and indexing shows time remaining. It fits render workers to free memory and recovers from out-of-memory errors.
 - **Serum asset exclusions.** Wavetables, impulses, and other recognized Serum assets are excluded from sample results by default.
 - **Local feedback and file actions.** Rate good or bad matches to adjust ranking for that reference, or explicitly move a result's original file to the Recycle Bin.
 - **CLAP track recording.** Record a reference directly after a synth without changing the track signal or capturing preview audio.
 - **Standalone system audio recording.** Record from a Windows playback device. Quiet takes are automatically boosted without compression. The standalone window can stay on top.
 - **Optional local legacy `.fxp` conversion.** Render supported legacy presets with Serum 2 without installing Serum 1. Public installers don't bundle the converter.
-- **A shared interface** for the plugin, standalone app, and installer, inspired by [Heaven](https://github.com/YukiYuziriha/heaven-by-lil-grass-block).
+- **Redesigned interface** shared by the plugin, standalone app, and installer, inspired by [Heaven](https://github.com/YukiYuziriha/heaven-by-lil-grass-block). The plugin has three themes: Neon (default), a Zed-style Tokyo Night, and light. The theme button in the header cycles them and your choice is remembered.
 
 ## Download and install
 
