@@ -1465,6 +1465,23 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         addAndMakeVisible(*toggle);
     excludeArpsToggle.setTooltip("Exclude arpeggiator presets. Does not affect samples.");
 
+    midiToggle.setTooltip("Mute the input and play the highlighted result with MIDI notes (repitched).");
+    midiToggle.onClick = [this] {
+        audioProcessor.setMidiMode(midiToggle.getToggleState());
+        syncSamplerToSelection();
+    };
+    for (int n = 24; n <= 96; ++n)
+        rootCombo.addItem(juce::MidiMessage::getMidiNoteName(n, true, true, 4), n + 1);
+    rootCombo.setSelectedId(audioProcessor.getSamplerRoot() + 1, juce::dontSendNotification);
+    rootCombo.setTooltip("Root note: the key at which the result plays at its original pitch.");
+    rootCombo.onChange = [this] {
+        audioProcessor.setSamplerRoot(rootCombo.getSelectedId() - 1);
+        syncSamplerToSelection();
+    };
+    midiToggle.setToggleState(audioProcessor.isMidiMode(), juce::dontSendNotification);
+    addAndMakeVisible(midiToggle);
+    addAndMakeVisible(rootCombo);
+
     topKLabel.setFont(sf::font(12.0f));
     topKLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(topKLabel);
@@ -1916,10 +1933,12 @@ void SerumFinderAudioProcessorEditor::resized()
         filterRow.removeFromLeft(kGap);
         excludeArpsToggle.setBounds(filterRow.removeFromLeft(90));
         filterRow.removeFromLeft(6);
-        topKLabel.setBounds(filterRow.removeFromLeft(44));
-        topKSlider.setBounds(filterRow.removeFromLeft(112));
-        filterRow.removeFromLeft(8);
         searchNowBtn.setBounds(filterRow.removeFromRight(92));
+        filterRow.removeFromRight(kGap);
+        rootCombo.setBounds(filterRow.removeFromRight(64));
+        midiToggle.setBounds(filterRow.removeFromRight(58));
+        topKLabel.setBounds(filterRow.removeFromLeft(44));
+        topKSlider.setBounds(filterRow.removeFromLeft(juce::jmax(0, juce::jmin(112, filterRow.getWidth() - 8))));
         resultsListBox.setBounds(area);
     }
     else
@@ -1978,7 +1997,8 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 
     juce::Component* searchComps[] = {
         &browseAudioBtn, &clearInputBtn, &volumeLabel, &volumeSlider,
-        &samplesToggle, &presetsToggle, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox
+        &samplesToggle, &presetsToggle, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox,
+        &midiToggle, &rootCombo
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
@@ -2076,6 +2096,21 @@ void SerumFinderAudioProcessorEditor::listBoxItemDoubleClicked(int row, const ju
 {
     if (isPrimaryResultClick(e))
         playMatchAtRow(row);
+}
+
+void SerumFinderAudioProcessorEditor::selectedRowsChanged(int)
+{
+    syncSamplerToSelection();
+}
+
+void SerumFinderAudioProcessorEditor::syncSamplerToSelection()
+{
+    const int row = resultsListBox.getSelectedRow();
+    if (!audioProcessor.isMidiMode() || !juce::isPositiveAndBelow(row, uiState->matches.size()))
+        return;
+    const auto path = uiState->matches.getReference(row).auditionPath();
+    if (path.isNotEmpty())
+        audioProcessor.loadSamplerSound(juce::File(path));
 }
 
 void SerumFinderAudioProcessorEditor::returnKeyPressed(int row)

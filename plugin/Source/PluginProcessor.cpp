@@ -35,6 +35,9 @@ void SerumFinderAudioProcessor::prepareToPlay(double sampleRate, int samplesPerB
     smoothedPreviewGain.reset(currentSampleRate, 0.008);
     smoothedPreviewGain.setCurrentAndTargetValue(previewGain.load(std::memory_order_relaxed));
     transportSource.prepareToPlay(preparedBlockSize, currentSampleRate);
+    sampler.prepare(currentSampleRate);
+    dryGain.reset(currentSampleRate, 0.010);
+    dryGain.setCurrentAndTargetValue(midiMode.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
 }
 
 void SerumFinderAudioProcessor::releaseResources()
@@ -54,7 +57,7 @@ bool SerumFinderAudioProcessor::isBusesLayoutSupported(const BusesLayout& layout
         && (output == juce::AudioChannelSet::stereo() || output == juce::AudioChannelSet::mono());
 }
 
-void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
 
@@ -65,6 +68,23 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
         referenceCapture.tap(buffer);
     for (int ch = getTotalNumInputChannels(); ch < numChannels; ++ch)
         buffer.clear(ch, 0, numSamples);
+
+    // MIDI mode runs after the capture tap, so recording still sees the dry input. Passthrough is untouched.
+    const bool midiOn = midiMode.load(std::memory_order_relaxed);
+    if (midiOn != midiModeApplied)
+    {
+        midiModeApplied = midiOn;
+        dryGain.setTargetValue(midiOn ? 0.0f : 1.0f);
+        sampler.allNotesOff();
+    }
+    if (midiOn || dryGain.isSmoothing() || sampler.isActive())
+    {
+        dryGain.applyGain(buffer, numSamples);
+        if (midiOn)
+            sampler.process(midi, buffer, numSamples);
+        else
+            sampler.process(noMidi, buffer, numSamples); // finishes release tails of notes cut by the switch
+    }
 
     // Capture sees dry audio only. The standalone playback endpoint is an
     // external mix, so no local audition may be added while it is being recorded.
@@ -114,6 +134,35 @@ void SerumFinderAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, j
             previewPositionSec.store(0.0, std::memory_order_relaxed);
         }
     }
+}
+
+void SerumFinderAudioProcessor::setSamplerRoot(int note)
+{
+    samplerRoot.store(juce::jlimit(0, 127, note), std::memory_order_relaxed);
+}
+
+void SerumFinderAudioProcessor::loadSamplerSound(const juce::File& file)
+{
+    const auto gen = ++samplerLoadGen;
+    const int root = getSamplerRoot();
+    decodePool.addJob([this, file, gen, root] {
+        std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+        if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples < 2)
+            return;
+        const int len = static_cast<int>(juce::jmin<juce::int64>(reader->lengthInSamples,
+                                                                 static_cast<juce::int64>(reader->sampleRate * 60.0)));
+        auto sound = std::make_shared<sf::SamplerSound>();
+        sound->data.setSize(2, len);
+        sound->data.clear();
+        reader->read(&sound->data, 0, len, 0, true, true);
+        sound->sampleRate = reader->sampleRate;
+        if (gen != samplerLoadGen.load())
+            return; // a newer request superseded this one
+        samplerKeepAlive.push_back(sound);
+        if (samplerKeepAlive.size() > 8)
+            samplerKeepAlive.erase(samplerKeepAlive.begin());
+        sampler.setSound(std::move(sound), root);
+    });
 }
 
 bool SerumFinderAudioProcessor::isStandaloneCapture() const
@@ -309,6 +358,8 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     auto* root = new juce::DynamicObject();
     root->setProperty("version", 3);
     root->setProperty("previewGain", static_cast<double>(previewGain.load(std::memory_order_relaxed)));
+    root->setProperty("midiMode", isMidiMode());
+    root->setProperty("samplerRoot", getSamplerRoot());
 
     if (uiState != nullptr)
     {
@@ -373,6 +424,10 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
         if (std::isfinite(g))
             setPreviewGain(g);
     }
+
+    setMidiMode(root->hasProperty("midiMode") && static_cast<bool>(root->getProperty("midiMode")));
+    if (root->hasProperty("samplerRoot"))
+        setSamplerRoot(static_cast<int>(root->getProperty("samplerRoot")));
 
     if (uiState == nullptr)
         return;

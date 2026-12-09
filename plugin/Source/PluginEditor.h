@@ -97,6 +97,7 @@ public:
     juce::Component* refreshComponentForRow(int rowNumber, bool isRowSelected, juce::Component* existingComponentToUpdate) override;
     void listBoxItemDoubleClicked(int row, const juce::MouseEvent&) override;
     void returnKeyPressed(int row) override;
+    void selectedRowsChanged(int lastRowSelected) override;
     bool keyPressed(const juce::KeyPress& key) override;
 
     // Actions triggered by row components
@@ -260,6 +261,9 @@ private:
     juce::ToggleButton samplesToggle { "Samples" };
     juce::ToggleButton presetsToggle { "Serum Presets" };
     juce::ToggleButton excludeArpsToggle { "Hide Arps" };
+    juce::ToggleButton midiToggle { "MIDI" };
+    juce::ComboBox rootCombo;
+    void syncSamplerToSelection();
     juce::Label topKLabel { {}, "Top-K:" };
     juce::Slider topKSlider;
     juce::TextButton searchNowBtn { "Search" };

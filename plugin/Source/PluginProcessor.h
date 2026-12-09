@@ -7,6 +7,7 @@
 #include <vector>
 #include "BackendClient.h"
 #include "ReferenceCapture.h"
+#include "SamplerEngine.h"
 
 class SerumFinderAudioProcessor : public juce::AudioProcessor
 {
@@ -95,6 +96,13 @@ public:
     void setPreviewGain(float gain);
     float getPreviewGain() const;
 
+    // MIDI mode: the dry signal is muted and the selected result is played by notes (repitched sampler).
+    void setMidiMode(bool on) { midiMode.store(on, std::memory_order_relaxed); }
+    bool isMidiMode() const { return midiMode.load(std::memory_order_relaxed); }
+    void setSamplerRoot(int note);
+    int getSamplerRoot() const { return samplerRoot.load(std::memory_order_relaxed); }
+    void loadSamplerSound(const juce::File& file); // decodes on a worker thread; the latest request wins
+
     // UI/search state persists across DAW editor close/reopen (e.g. switching to Serum in FL Studio)
     std::shared_ptr<UiState> getUiState() const { return uiState; }
 
@@ -120,6 +128,16 @@ private:
     std::atomic<float> previewGain { 0.80f };
     juce::SmoothedValue<float> smoothedPreviewGain;
     std::shared_ptr<UiState> uiState { std::make_shared<UiState>() };
+
+    sf::SamplerEngine sampler;
+    std::atomic<bool> midiMode { false };
+    std::atomic<int> samplerRoot { 60 };
+    bool midiModeApplied { false };
+    const juce::MidiBuffer noMidi;
+    juce::SmoothedValue<float> dryGain { 1.0f };
+    std::atomic<juce::uint32> samplerLoadGen { 0 };
+    std::vector<std::shared_ptr<const sf::SamplerSound>> samplerKeepAlive; // owned by the loader thread only
+    juce::ThreadPool decodePool { 1 }; // last member: destroyed first, waits for a running decode
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SerumFinderAudioProcessor)
 };
