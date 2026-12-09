@@ -93,6 +93,46 @@ assert y.shape[0] > 0 and sr == 48000, (y.shape, sr)
 print('    mp3 ok:', len(buf.getvalue()), 'bytes')
 "
 
+echo "==> Render worker exits cleanly with its parent pipe open (no 'Fatal Python error' at shutdown)"
+# No manifest: main() returns 2 right after the stdin watcher thread started. The old watcher
+# held the stdin buffer lock and the worker aborted during interpreter shutdown.
+set +e
+sleep 5 | SERUM_FINDER_PARENT_PIPE=1 "$VENV_PY" -X utf8 -u -m src.render_worker >"${WORK_DIR}/worker.out" 2>"${WORK_DIR}/worker.err"
+worker_rc=${PIPESTATUS[1]}
+set -e
+if [[ "$worker_rc" != "2" ]] || grep -q "Fatal Python error" "${WORK_DIR}/worker.err"; then
+    echo "Error: render worker exited with ${worker_rc} (expected 2)." >&2
+    cat "${WORK_DIR}/worker.out" "${WORK_DIR}/worker.err" >&2
+    exit 1
+fi
+echo "    worker exit code 2, stderr clean"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "==> Native crash in a render worker exits quietly (no macOS crash report / dialog)"
+    for mode in segv abort; do
+        set +e
+        "$VENV_PY" -X utf8 -c "
+import ctypes, os, sys
+from src.render_worker import _exit_quietly_on_native_crash
+_exit_quietly_on_native_crash()
+if sys.argv[1] == 'segv':
+    ctypes.string_at(0)
+else:
+    os.abort()
+" "$mode" 2>"${WORK_DIR}/crash.err"
+        crash_rc=$?
+        set -e
+        expected=11
+        [[ "$mode" == "abort" ]] && expected=6
+        if [[ "$crash_rc" != "$expected" ]]; then
+            echo "Error: ${mode} test exited with ${crash_rc}, expected ${expected} (_exit from the signal handler)." >&2
+            cat "${WORK_DIR}/crash.err" >&2
+            exit 1
+        fi
+        echo "    ${mode}: exit code ${crash_rc}"
+    done
+fi
+
 echo "==> Starting server.py on 127.0.0.1:${PORT}"
 SMOKE_HOME="${WORK_DIR}/home"
 mkdir -p "$SMOKE_HOME"

@@ -31,6 +31,19 @@ from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
 from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
+# Worker exit codes that mean Serum crashed natively: -N (POSIX, killed by the signal) or N
+# (macOS worker routes the signal to _exit(N), see src/render_worker.py), Windows NTSTATUS.
+_CRASH_EXIT_NAMES = {
+    4: "SIGILL",
+    6: "SIGABRT",
+    8: "SIGFPE",
+    10: "SIGBUS",
+    11: "SIGSEGV",
+    0xC0000005: "access violation",
+    0xC000001D: "illegal instruction",
+    0xC0000409: "stack buffer overrun",
+    0xC00000FD: "stack overflow",
+}
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
 _MAX_OOM_RETRIES = 3
 _OOM_BACKOFF_SEC = 3.0
@@ -39,6 +52,24 @@ _OUT_OF_MEMORY_HELP = (
     "(browser, DAW) and press Resume; indexing continues where it stopped. If it happens again, "
     'set "render_workers": 2 in config.json or enlarge the Windows page file.'
 )
+
+
+def _worker_exit_reason(code: int | None) -> str:
+    """' (Serum crashed: SIGSEGV)' for a native crash exit code, else ''."""
+    if code is None or code == 0:
+        return ""
+    if sys.platform == "win32":
+        name = _CRASH_EXIT_NAMES.get(code & 0xFFFFFFFF) if code > 0xFF or code < 0 else None
+    elif code < 0:
+        name = _CRASH_EXIT_NAMES.get(-code)
+    else:
+        name = _CRASH_EXIT_NAMES.get(code) if sys.platform == "darwin" else None
+    return f" (Serum crashed: {name})" if name else ""
+
+
+def _is_apple_double(path: Path) -> bool:
+    """macOS '._name' AppleDouble companions (unzip / copy to non-HFS drives), not presets."""
+    return path.name.startswith("._")
 
 
 def _free_memory_note() -> str:
@@ -441,7 +472,7 @@ class PresetIndexer:
                     if not path.is_file():
                         continue
                     ext_lower = path.suffix.lower()
-                    if ext_lower not in SUPPORTED_EXTENSIONS:
+                    if ext_lower not in SUPPORTED_EXTENSIONS or _is_apple_double(path):
                         continue
                     try:
                         resolved_path = path.resolve()
@@ -840,7 +871,9 @@ class PresetIndexer:
                         detail = f": {stderr_tail[-1]}" if stderr_tail else ""
                         if not ready:
                             init_failures += 1
-                            last_init_error = f"Worker exited before ready (code {code}){detail}"
+                            last_init_error = (
+                                f"Worker exited before ready (code {code}){_worker_exit_reason(code)}{detail}"
+                            )
                             if progress_cb:
                                 progress_cb({**self.get_counts(), "log": f"{last_init_error} (attempt {init_failures}/2)"})
                             if init_failures < 2 and (stop_event is None or not stop_event.is_set()):
@@ -848,7 +881,8 @@ class PresetIndexer:
                         elif idx < len(items):
                             cur_item = items[idx]
                             err_msg = (
-                                f"Worker exited (code {code}) on {Path(cur_item['preset_path']).name}{detail}"
+                                f"Worker exited (code {code}){_worker_exit_reason(code)} on "
+                                f"{Path(cur_item['preset_path']).name}{detail}"
                             )
                             self._update_row(cur_item["id"], "failed", error=err_msg)
                             if progress_cb:

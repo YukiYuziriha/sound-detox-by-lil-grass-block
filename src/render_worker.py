@@ -51,15 +51,57 @@ def _exit_when_parent_dies() -> None:
     if os.environ.get("SERUM_FINDER_PARENT_PIPE") != "1" or sys.stdin is None:
         return
 
+    try:
+        stdin_fd = sys.stdin.fileno()
+    except Exception:
+        return
+
     def _watch() -> None:
+        # Read the raw fd, never sys.stdin.buffer: a thread blocked in BufferedReader.read()
+        # holds the buffer lock, and closing sys.stdin at interpreter shutdown then aborts with
+        # "Fatal Python error: _enter_buffered_busy" (a "Python quit unexpectedly" dialog on macOS).
         try:
-            while sys.stdin.buffer.read(4096):
+            while os.read(stdin_fd, 4096):
                 pass
         except Exception:
             pass
         os._exit(3)
 
     threading.Thread(target=_watch, daemon=True).start()
+
+
+# Signals a native crash inside Serum ends the worker with.
+_NATIVE_CRASH_SIGNALS = ("SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGABRT")
+
+
+def _exit_quietly_on_native_crash() -> None:
+    """macOS: a preset that crashes Serum must not pop up "Python quit unexpectedly".
+
+    Serum starts AppKit inside the worker, so macOS treats the worker as an app: every native
+    crash writes a .ips report and shows a crash dialog over Setup. The indexer already isolates
+    the crash (the preset is marked failed and a new worker takes the rest). Route the fatal
+    signals straight to libc ``_exit(signum)``: it is async-signal-safe and has the handler
+    signature ``void(int)``, so the worker ends with exit code = signal number and the system
+    never sees a crash.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        import ctypes
+        import signal as _signal
+
+        libc = ctypes.CDLL(None)
+        exit_addr = ctypes.cast(libc["_exit"], ctypes.c_void_p).value
+        if not exit_addr:
+            return
+        libc.signal.restype = ctypes.c_void_p
+        libc.signal.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        for name in _NATIVE_CRASH_SIGNALS:
+            signum = getattr(_signal, name, None)
+            if signum is not None:
+                libc.signal(int(signum), exit_addr)
+    except Exception:
+        pass
 
 
 def _suppress_windows_crash_dialogs() -> None:
@@ -88,6 +130,7 @@ def _lower_priority_posix() -> None:
 def main() -> int:
     _lower_priority_posix()
     _suppress_windows_crash_dialogs()
+    _exit_quietly_on_native_crash()
     _exit_when_parent_dies()
     if len(sys.argv) < 2:
         print(json.dumps({"fatal": "Missing job manifest path"}), flush=True)
@@ -113,6 +156,8 @@ def main() -> int:
             tail_duration=float(job.get("tail_duration", 1.0)),
             disable_s2_clips=bool(job.get("disable_s2_clips", True)),
         )
+        # Loading the plugin may install its own crash handlers; ours must win
+        _exit_quietly_on_native_crash()
         # Pre-warm librosa/numba JIT before signalling ready so item #1 does not absorb compile cost
         from src.features import fingerprint, spectrogram, to_mono_feature_sr
 
@@ -176,5 +221,30 @@ def main() -> int:
     return 0
 
 
+def _run() -> None:
+    """Run main() and leave without interpreter finalization.
+
+    Every result is already printed and flushed. Normal shutdown would tear down Serum, the
+    plugin host and the stdin watcher thread, and each of those can crash at exit (macOS then
+    shows "Python quit unexpectedly" although the batch finished fine).
+    """
+    try:
+        code = main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        code = 1
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except Exception:
+            pass
+    os._exit(int(code or 0))
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _run()
