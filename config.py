@@ -17,6 +17,50 @@ DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 LIBRARY_SOURCES = frozenset({"sample", "preset"})
 LibraryEntry = tuple[str, Path, str, bool, str]
 
+# Rough peak RAM of one render worker (Python + librosa/scipy + DawDreamer + a loaded Serum 1/2 instance)
+# and what to leave free for the OS, the DAW and the indexer's own CLAP/timbre models.
+RENDER_WORKER_MEM_BYTES = 900 * 1024 * 1024
+RENDER_MEM_HEADROOM_BYTES = 1536 * 1024 * 1024
+
+
+def available_memory_bytes() -> int | None:
+    """Memory that new processes can still use right now, or None if it cannot be determined."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return None
+            # Windows does not overcommit: allocations fail (MemoryError) once the commit limit
+            # (RAM + page file) is used up, so respect both free RAM and remaining commit.
+            return int(min(st.ullAvailPhys, st.ullAvailPageFile))
+        if hasattr(os, "sysconf"):
+            page = int(os.sysconf("SC_PAGE_SIZE"))
+            if "SC_AVPHYS_PAGES" in os.sysconf_names:
+                return int(os.sysconf("SC_AVPHYS_PAGES")) * page
+            # macOS has no "available" counter here; it compresses/swaps instead of failing,
+            # so budget against half of physical RAM.
+            if "SC_PHYS_PAGES" in os.sysconf_names:
+                return int(os.sysconf("SC_PHYS_PAGES")) * page // 2
+    except Exception:
+        return None
+    return None
+
 
 @dataclass
 class PresetLibraryConfig:
@@ -57,7 +101,7 @@ class AppConfig:
     render_backend: str = "auto"  # used by test_vst.py
     render_timeout_sec: int = 20
     batch_size_per_worker: int = 10
-    render_workers: int = 0  # 0 = auto (half the CPU threads, max 8)
+    render_workers: int = 0  # 0 = auto (half the CPU threads, max 8); always capped by free memory
     clap_model: str = "laion/clap-htsat-unfused"
     backend_host: str = "127.0.0.1"
     backend_port: int = 8765
@@ -71,10 +115,20 @@ class AppConfig:
             return Path("/Library/Audio/Plug-Ins/VST3/Serum2.vst3")
         return Path("C:/Program Files/Common Files/VST3/Xfer/Serum2.vst3")
 
-    def effective_render_workers(self) -> int:
+    def cpu_render_workers(self) -> int:
+        """Worker count from the config / CPU alone, ignoring memory."""
         if self.render_workers > 0:
             return self.render_workers
         return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+    def effective_render_workers(self, available_bytes: int | None = None) -> int:
+        """Parallel render workers that fit in the memory free right now (at least 1)."""
+        workers = self.cpu_render_workers()
+        avail = available_memory_bytes() if available_bytes is None else available_bytes
+        if avail is None:
+            return workers
+        by_memory = (int(avail) - RENDER_MEM_HEADROOM_BYTES) // RENDER_WORKER_MEM_BYTES
+        return max(1, min(workers, int(by_memory)))
 
     def to_dict(self) -> dict[str, Any]:
         return {

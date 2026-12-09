@@ -74,6 +74,7 @@ from config import (
     save_config,
 )
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError
+from src.index_eta import IndexEta
 from src.indexer import PresetIndexer
 from src.search import (
     MAX_TOP_K,
@@ -102,6 +103,7 @@ _timbre: TimbreEmbedder = TimbreEmbedder()
 _search_engine: PresetSearchEngine = PresetSearchEngine(config=_config, embedder=_embedder, timbre=_timbre)
 _index_stop_event: threading.Event | None = None
 _index_thread: threading.Thread | None = None
+_index_eta: IndexEta = IndexEta()  # time-left estimate of the running indexing job
 _index_status: dict[str, Any] = {
     "running": False,
     "total": 0,
@@ -494,7 +496,7 @@ async def search_presets(
 
 @app.post("/index/start")
 def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
-    global _index_thread, _index_stop_event
+    global _index_thread, _index_stop_event, _index_eta
     req = req or IndexStartRequest()
     if req.limit is not None and req.limit < 1:
         raise HTTPException(status_code=400, detail="limit must be >= 1.")
@@ -516,12 +518,17 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
         _index_status.update(seed_counts)
         _index_status["current_preset"] = "Scanning libraries..."
         _index_status["logs"] = ["Starting indexing job..."]
+        _index_eta = IndexEta()
+        _index_eta.update(seed_counts.get("pending", 0))
+        eta = _index_eta
 
     def _progress_cb(info: dict[str, Any]) -> None:
         with _state_lock:
             for key in ("total", "indexed", "rendered", "failed", "pending", "current_preset"):
                 if key in info:
                     _index_status[key] = info[key]
+            if "pending" in info:
+                eta.update(info["pending"])
             if info.get("log"):
                 logs = _index_status["logs"]
                 logs.append(str(info["log"]))
@@ -572,6 +579,8 @@ def index_status() -> dict[str, Any]:
         if _index_status["running"]:
             status = dict(_index_status)
             status["logs"] = list(_index_status.get("logs", []))
+            # seconds left (0 = saving the index), None while the speed is still being measured
+            status["eta_seconds"] = _index_eta.eta_seconds()
             return status
         cfg = _config
 
@@ -581,6 +590,7 @@ def index_status() -> dict[str, Any]:
         if not status["running"]:
             status.update(db_counts)
         status["logs"] = list(_index_status.get("logs", []))
+        status["eta_seconds"] = _index_eta.eta_seconds() if status["running"] else None
         return status
 
 

@@ -25,7 +25,7 @@ import librosa
 import numpy as np
 
 from config import (
-    PROJECT_ROOT, AppConfig, active_library_entries, atomic_replace, is_serum2_plugin,
+    PROJECT_ROOT, AppConfig, active_library_entries, atomic_replace, available_memory_bytes, is_serum2_plugin,
     load_config, match_library_entry,
 )
 from src import features as F
@@ -39,6 +39,18 @@ SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
 _SAMPLE_EXTENSIONS = {".wav", ".flac", ".aif", ".aiff", ".aifc", ".mp3"}
 _PREVIEW_FILENAME = re.compile(r"[0-9a-f]{12}_.+\.wav", re.IGNORECASE)
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
+_MAX_OOM_RETRIES = 3
+_OOM_BACKOFF_SEC = 3.0
+_OUT_OF_MEMORY_HELP = (
+    "Out of memory: the computer ran out of RAM while indexing. Close other programs "
+    "(browser, DAW) and press Resume; indexing continues where it stopped. If it happens again, "
+    'set "render_workers": 2 in config.json or enlarge the Windows page file.'
+)
+
+
+def _free_memory_note() -> str:
+    avail = available_memory_bytes()
+    return f" ({avail / 1024**3:.1f} GB RAM free)" if avail is not None else ""
 # CSLS hub statistics (upstream Serum Finder v3 search). Cost grows with N_anchors^2, so mid-run exports
 # only compute them while the index is small; the final export always does.
 CSLS_K = 50
@@ -1060,6 +1072,44 @@ class PresetIndexer:
                          "log": f"Indexed {len(ready)} samples."})
         return len(ready)
 
+    def _recover_from_oom(self, progress_cb: Callable[[dict[str, Any]], None] | None, what: str) -> None:
+        """Free what Python can and give the OS a moment to reclaim killed workers' memory."""
+        gc.collect()
+        if progress_cb:
+            try:
+                progress_cb({**self.get_counts(), "log": f"Low memory while {what}{_free_memory_note()}."})
+            except MemoryError:
+                pass
+        time.sleep(_OOM_BACKOFF_SEC)
+        gc.collect()
+
+    def _embed_rendered_oom_safe(
+        self,
+        stop_event: threading.Event | None,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> int:
+        """_embed_rendered, retried once after freeing memory. Rendered artefacts survive either way."""
+        try:
+            return self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb)
+        except MemoryError:
+            self._recover_from_oom(progress_cb, "embedding; retrying")
+            return self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb)
+
+    def _still_pending(self, chunks: list[list[dict[str, Any]]]) -> list[list[dict[str, Any]]]:
+        """The items of these chunks whose DB status is still 'pending' (not rendered/failed yet)."""
+        ids = [int(it["id"]) for items in chunks for it in items]
+        if not ids:
+            return []
+        with self._connect() as conn:
+            pending = {
+                int(r[0])
+                for r in conn.execute(
+                    f"SELECT id FROM presets WHERE status = 'pending' AND id IN ({','.join('?' * len(ids))})",
+                    ids,
+                ).fetchall()
+            }
+        return [left for items in chunks if (left := [it for it in items if int(it["id"]) in pending])]
+
     def export_index(self, compute_hub_stats: bool = True) -> int:
         """Atomically export timbre.npy + fingerprints.npy + clap.npy + hub_mean.npy + metadata.json."""
         with self._connect() as conn:
@@ -1270,7 +1320,7 @@ class PresetIndexer:
         # Embed any leftover rendered rows from an interrupted run first so rows with
         # missing/corrupt .npz artefacts are reset to 'pending' and rendered in this same run.
         if stop_event is None or not stop_event.is_set():
-            if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
+            if self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
                 dirty = True
 
         entries = active_library_entries(self.config)
@@ -1306,31 +1356,64 @@ class PresetIndexer:
             for r in active_rows if r["source"] == "preset"
         ]
         chunk_size = max(1, int(self.config.batch_size_per_worker))
-        chunks = [render_items[i : i + chunk_size] for i in range(0, len(render_items), chunk_size)]
-        workers = self.config.effective_render_workers()
-        if progress_cb and chunks:
-            progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers..."})
+        chunk_queue: collections.deque[list[dict[str, Any]]] = collections.deque(
+            render_items[i : i + chunk_size] for i in range(0, len(render_items), chunk_size)
+        )
 
         # Render in rounds and periodically publish the index so search works while indexing
-        # without rewriting hundreds of megabytes on every short batch.
-        for round_start in range(0, len(chunks), workers):
+        # without rewriting hundreds of megabytes on every short batch. The worker count is
+        # re-checked against free memory every round (the CLAP/timbre models stay loaded in this
+        # process after the first embed), and halved after an out-of-memory error.
+        worker_cap = self.config.cpu_render_workers()
+        last_workers = 0
+        consecutive_oom = 0
+        while chunk_queue:
             if stop_event is not None and stop_event.is_set():
                 break
+            workers = max(1, min(worker_cap, self.config.effective_render_workers()))
+            if progress_cb and workers != last_workers:
+                progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers{_free_memory_note()}..."})
+            last_workers = workers
+            round_chunks = [chunk_queue.popleft() for _ in range(min(workers, len(chunk_queue)))]
+
+            mem_error: MemoryError | None = None
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [
                     pool.submit(self._run_render_batch, "serum2", items, stop_event, progress_cb)
-                    for items in chunks[round_start : round_start + workers]
+                    for items in round_chunks
                 ]
                 for fut in futures:
-                    fut.result()
+                    try:
+                        fut.result()
+                    except MemoryError as exc:
+                        mem_error = exc
+            if mem_error is not None:
+                consecutive_oom += 1
+                if workers <= 1 and consecutive_oom > _MAX_OOM_RETRIES:
+                    raise mem_error
+                worker_cap = max(1, workers // 2)
+                self._recover_from_oom(progress_cb, f"rendering with {workers} workers; retrying with {worker_cap}")
+                # Put back whatever this round did not get to, so nothing is skipped in this run
+                chunk_queue.extendleft(reversed(self._still_pending(round_chunks)))
+                continue
+
             if stop_event is None or not stop_event.is_set():
-                if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
+                try:
+                    embedded = self._embed_rendered_oom_safe(stop_event, progress_cb)
+                except MemoryError:
+                    consecutive_oom += 1
+                    if consecutive_oom > _MAX_OOM_RETRIES:
+                        raise
+                    worker_cap = max(1, workers // 2)
+                    continue  # rendered rows stay 'rendered' and are embedded after the next round
+                consecutive_oom = 0
+                if embedded > 0:
                     dirty = True
                 publish_if_due()
 
         stopped = stop_event is not None and stop_event.is_set()
         if not stopped:
-            if self._embed_rendered(stop_event=stop_event, progress_cb=progress_cb) > 0:
+            if self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
                 dirty = True
 
         index_missing = not all(
@@ -1390,6 +1473,12 @@ def main() -> int:
 
     try:
         counts = indexer.run(limit=args.limit, retry_failed=args.retry_failed, progress_cb=_print_progress)
+    except MemoryError:
+        gc.collect()
+        print(_OUT_OF_MEMORY_HELP, file=sys.stderr, flush=True)
+        if args.json_progress:
+            print(json.dumps({"log": _OUT_OF_MEMORY_HELP}, ensure_ascii=True), flush=True)
+        return 1
     except Exception as exc:
         import traceback
 

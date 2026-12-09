@@ -3528,6 +3528,23 @@ void SerumFinderAudioProcessorEditor::stopIndexingAsync()
     });
 }
 
+// "about 12 min left" from the backend's eta_seconds (void / missing: still measuring, 0: saving)
+static juce::String formatIndexEta(const juce::var& etaSeconds)
+{
+    if (etaSeconds.isVoid() || etaSeconds.isUndefined())
+        return "estimating time left...";
+    const int sec = static_cast<int>(etaSeconds);
+    if (sec <= 0)
+        return "almost done, saving the index...";
+    if (sec < 60)
+        return "less than a minute left";
+    const int minutes = (sec + 59) / 60;
+    if (minutes < 60)
+        return "about " + juce::String(minutes) + " min left";
+    const int h = minutes / 60, m = minutes % 60;
+    return "about " + juce::String(h) + " h" + (m > 0 ? " " + juce::String(m) + " min" : juce::String()) + " left";
+}
+
 void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
 {
     if (indexStartPending || pollBusy->exchange(true))
@@ -3561,7 +3578,7 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                     : total > 0 ? juce::jlimit(0.0, 1.0, (double) (indexed + failed) / (double) total) : 0.0;
                 safeThis->setIndexRunning(running);
 
-                const auto progressText = scanning ? cur : running ? juce::String("Indexing  |  ") + counts
+                const auto progressText = scanning ? cur : running ? juce::String("Indexing: ") + formatIndexEta(obj->getProperty("eta_seconds")) + "  |  " + counts
                                                              : juce::String("Idle  |  ") + counts;
                 safeThis->scanStatusLabel.setText(progressText, juce::dontSendNotification);
                 if (!safeThis->configRequestPending)
