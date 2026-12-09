@@ -93,8 +93,26 @@ def _suppress_windows_crash_dialogs() -> None:
         pass
 
 
+def _isolate_gui_desktop() -> None:
+    """Run on a private desktop so plugin windows (Serum 2 opens one) never steal the user's focus."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+        u32.CreateDesktopW.restype = ctypes.c_void_p
+        u32.SetThreadDesktop.argtypes = [ctypes.c_void_p]
+        desk = u32.CreateDesktopW(f"SoundDetoxRender{k32.GetCurrentProcessId()}", None, None, 0, 0x10000000, None)
+        if desk:
+            u32.SetThreadDesktop(desk)
+    except Exception:
+        pass
+
+
 def main() -> int:
     _suppress_windows_crash_dialogs()
+    _isolate_gui_desktop()
     _exit_when_parent_dies()
     if len(sys.argv) < 2:
         print(json.dumps({"fatal": "Missing job manifest path"}), flush=True)
