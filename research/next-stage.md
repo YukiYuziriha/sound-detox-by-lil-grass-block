@@ -93,13 +93,9 @@ Upstream branches `feat/c1-anchors-and-claude-setup` and `ci/macos-plugin-valida
 
 **Wiring:** the editor passes the highlighted result to the processor through an atomic request (selected path plus a generation counter), and the sample is decoded on a worker thread, never in `processBlock`. JUCE `SamplerVoice` behaviour above is from JUCE's documented design **[not re-checked against the pinned JUCE version]**.
 
-## 4. Native Serum hosting: go / no-go
+## 4. Preset playback: repitch only
 
-**Recommendation: No-go for now.** Evidence:
-- JUCE can host VST3 (`AudioPluginFormatManager`/`VST3PluginFormat`), and loading state is `setStateInformation`. But `.SerumPreset` is Serum 2's own format; forum threads show raw `.vstpreset`/chunk loading is fragile and plugin-specific ([JUCE forum on loading chunks](https://forum.juce.com/t/easiest-way-to-load-own-chunk-into-vst3-plugin/61930), [setState before audio](https://forum.juce.com/t/for-vst3-audioplugininstance-setstateinformation-does-not-work-unless-audio-has-processed-beforehand/68696)). The fork's existing path loads Serum 2 presets through DawDreamer in an offline Python process, not in real time.
-- Cost: hosting a plugin inside a plugin means plugin lifecycle and message-thread requirements, preset loads that can glitch audio, doubled CPU/RAM per instance, crash blast radius (a Serum crash takes down the DAW project), host/transport/latency forwarding, and state recall for a nested plugin.
-- Benefit is small compared to drag-and-drop into Serum. Repitch playback of the rendered preview already gives a usable (and often interesting) audition.
-- Revisit only if repitch auditioning proves insufficient in real use; start with a one-day spike limited to "does `.SerumPreset` load via `setStateInformation` at all" before any design.
+Decided: no native Serum hosting inside Sound Detox. Preset results play as repitched rendered previews through the same sampler engine as samples (section 3). Not researched further.
 
 ## 5. Architecture and UX proposal
 
@@ -131,7 +127,6 @@ Order (each step its own milestone and commit; sync and features on separate bra
 4. **MIDI probe in Bitwig** (15 min): does the CLAP effect receive notes, with and without Note Receiver. Accept: result recorded; decides CLAP declaration and docs.
 5. **Sampler engine + mode switch** (new branch `feature/midi-playback`, after step 2 lands or independently since it touches the plugin only): samples first, then presets via repitched preview. Accept: validation matrix below.
 6. **Preset root-note recording** at render time (needed for step 5 presets). Accept: root note stored per preview.
-7. Native Serum hosting: **not scheduled**.
 
 **Validation matrix** (A = automated, S = standalone runtime, L = live DAW):
 - A: passthrough bit-identical with MIDI/preview inactive; sampler pitch at several notes; note-off and stuck-note tests; all-notes-off on switch; mono and stereo; 44.1/48/96 kHz; buffer sizes 32 to 2048; state save/reload default.
@@ -146,4 +141,3 @@ Order (each step its own milestone and commit; sync and features on separate bra
 3. **Deep Match:** skip (recommended, preset-only and re-renders through Serum) or adopt as opt-in preset-only?
 4. **MIDI mode scope:** CLAP-only first (recommended, since the VST3 has no audio input), or add an input bus to the VST3 as well?
 5. **Preview format:** keep WAV previews (recommended for repitch) or follow upstream's dual MP3 previews?
-6. **Native Serum hosting:** confirm no-go for now.
