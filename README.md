@@ -11,6 +11,10 @@ Sound Detox keeps [Serum Finder’s](https://github.com/eternalyouthy/serum-find
 - **Deep Match.** Turn on **Deep** to transcribe the notes in your reference, re-render the top Serum 2 presets with those notes, and re-rank them by timbre, spectrum and envelope. It adds roughly 10 to 40 seconds per search.
 - **MIDI playback mode.** Play preset previews and samples from MIDI notes instead of passing live audio through, with a selectable root note.
 - **Sturdier backend and indexing.** The plugin restarts a dead backend, shows startup progress and a **Restart** button, and indexing shows time remaining. It fits render workers to free memory and recovers from out-of-memory errors.
+- **Preset as a reference.** Drop a `.SerumPreset` or `.fxp` on the plugin to search with its rendered preview (its indexed preview, or a fresh Serum 2 render). Nothing is loaded into a synth.
+- **Reference history.** `<` and `>` step back and forward through your references, restoring each selection and re-running the search. The **History** tab lists them like search results, with play, drag and an **Open** button that searches with that reference.
+- **Favorites.** Right-click a result and choose **Favorite**. The **Favs** toggle shows your saved results, stored in `%APPDATA%\SerumFinder\favorites.json`.
+- **Correct MIDI root for presets.** New renders record the note each preview was rendered at, and MIDI mode plays presets from it. Existing previews assume C4 until you re-render the library.
 - **Serum asset exclusions.** Wavetables, impulses, and other recognized Serum assets are excluded from sample results by default.
 - **Local feedback and file actions.** Rate good or bad matches to adjust ranking for that reference, or explicitly move a result's original file to the Recycle Bin.
 - **CLAP track recording.** Record a reference directly after a synth without changing the track signal or capturing preview audio.

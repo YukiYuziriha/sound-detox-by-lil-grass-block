@@ -125,7 +125,8 @@ private:
     enum class ActiveTab
     {
         Search = 0,
-        Settings = 1
+        Settings = 1,
+        History = 2
     };
 
     void timerCallback() override;
@@ -156,6 +157,12 @@ private:
     void toggleFavorite(const SearchMatch& match);
     void setFavoritesView(bool on);
     void stepReferenceHistory(int direction);
+    void gotoReference(int index);
+    void loadReferenceHistory();
+    void saveReferenceHistory() const;
+    void enterHistoryView();
+    void leaveHistoryView(bool restoreResults);
+    void openHistoryRow(int row);
     void clearLoadedSample();
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
     void seekAndPlayLoadedSample(double seekSec);
@@ -271,7 +278,9 @@ private:
         void paintButton(juce::Graphics&, bool highlighted, bool down) override;
     };
     TabButton searchTabBtn { "Search" };
+    TabButton historyTabBtn { "History" };
     TabButton settingsTabBtn { "Libraries & Indexer" };
+    juce::String pendingRefName;  // display name for the next recorded reference (dropped presets)
 
     // Search view controls
     juce::TextButton recordButton { "Record" };

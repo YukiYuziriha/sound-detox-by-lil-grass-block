@@ -26,10 +26,12 @@ public:
         int editorHeight { 580 };
 
         // Reference history for the back / forward buttons (newest last).
-        struct RefEntry { juce::File file; double start { 0.0 }, end { 0.0 }; };
+        struct RefEntry { juce::File file; juce::String name; double start { 0.0 }, end { 0.0 }; };
         std::vector<RefEntry> refHistory;
         int refHistoryPos { -1 };
         bool refNavigating { false };
+        bool refHistoryLoaded { false };
+        bool historyView { false };  // History tab: `matches` shows refHistory (real results in savedMatches)
 
         juce::File loadedSampleFile;
         double loadedSampleDurationSec { 0.0 };

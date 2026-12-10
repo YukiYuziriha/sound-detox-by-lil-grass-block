@@ -266,6 +266,11 @@ public:
         feedbackBtn.setMouseClickGrabsKeyboardFocus(false);
         feedbackBtn.addMouseListener(this, false);
         feedbackBtn.onClick = [this] {
+            if (owner.uiState->historyView)
+            {
+                owner.openHistoryRow(rowIndex);
+                return;
+            }
             owner.showResultMenu(currentMatch, generation, juce::PopupMenu::Options().withTargetComponent(&feedbackBtn));
         };
         playPauseBtn.addMouseListener(this, false);
@@ -288,9 +293,11 @@ public:
         feedbackBtn.setEnabled(!owner.captureInProgress());
         dragHandle.setEnabled(!owner.captureInProgress());
         const juce::String ratingText = match.rating < 0 ? "Bad match" : match.rating > 0 ? "Good match" : "Not rated";
-        feedbackBtn.setButtonText(match.rating < 0 ? "Bad" : match.rating > 0 ? "Good" : "Rate");
-        feedbackBtn.setTitle("Result feedback: " + ratingText);
-        feedbackBtn.setTooltip("Result feedback: " + ratingText + " — open result actions");
+        const bool history = owner.uiState->historyView;
+        feedbackBtn.setButtonText(history ? "Open" : match.rating < 0 ? "Bad" : match.rating > 0 ? "Good" : "Rate");
+        feedbackBtn.setTitle(history ? "Search with this reference" : "Result feedback: " + ratingText);
+        feedbackBtn.setTooltip(history ? "Open in Search and search with this reference"
+                                       : "Result feedback: " + ratingText + " — open result actions");
         juce::String tip = match.presetName + "\n" + match.path;
         if (match.alsoInText.isNotEmpty())
             tip += "\nAlso in: " + match.alsoInText;
@@ -325,7 +332,8 @@ public:
         g.setColour(kSecondary);
         g.fillRect(bar.withWidth(bar.getWidth() * pctFrac));
         g.setFont(sf::font(12.5f, true));
-        g.drawText(currentMatch.scorePct < 0.0 ? juce::String("fav") : juce::String(currentMatch.scorePct, 1) + "%",
+        g.drawText(currentMatch.scorePct <= -2.0 ? juce::String("ref")
+                   : currentMatch.scorePct < 0.0 ? juce::String("fav") : juce::String(currentMatch.scorePct, 1) + "%",
                    scoreArea, juce::Justification::centredRight);
 
         auto textArea = col.name.reduced(0, 3);
@@ -366,6 +374,11 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override
     {
+        if (e.mods.isPopupMenu() && owner.uiState->historyView)
+        {
+            owner.openHistoryRow(rowIndex);
+            return;
+        }
         if (e.mods.isPopupMenu())
         {
             owner.showResultMenu(currentMatch, generation, juce::PopupMenu::Options().withTargetComponent(&owner)
@@ -1388,6 +1401,8 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
     searchTabBtn.onClick = [this] { switchTab(ActiveTab::Search); };
     settingsTabBtn.onClick = [this] { switchTab(ActiveTab::Settings); };
+    historyTabBtn.onClick = [this] { switchTab(ActiveTab::History); };
+    addAndMakeVisible(historyTabBtn);
     addAndMakeVisible(searchTabBtn);
     addAndMakeVisible(settingsTabBtn);
 
@@ -1594,6 +1609,9 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         analyzeLoadedSampleFile(uiState->loadedSampleFile, false);
     }
     syncSearchControlsFromState();
+    loadReferenceHistory();
+    if (uiState->historyView)
+        leaveHistoryView(true);
     switchTab(uiState->activeTab == 1 ? ActiveTab::Settings : ActiveTab::Search);
     refreshCapture();
     statusClickListener.onClick = [this] {
@@ -1921,6 +1939,7 @@ void SerumFinderAudioProcessorEditor::resized()
     themeToggle.setBounds(header.removeFromRight(28).withSizeKeepingCentre(26, 26));
     auto tabs = area.removeFromTop(kTabHeight);
     searchTabBtn.setBounds(tabs.removeFromLeft(76));
+    historyTabBtn.setBounds(tabs.removeFromLeft(84));
     settingsTabBtn.setBounds(tabs.removeFromLeft(152));
     auto footer = area.removeFromBottom(kStatusHeight).reduced(kPanelInset, 2);
     restartBackendBtn.setVisible(backendFailed);
@@ -1980,6 +1999,10 @@ void SerumFinderAudioProcessorEditor::resized()
         topKSlider.setBounds(filterRow.removeFromLeft(juce::jmax(0, juce::jmin(112, filterRow.getWidth() - 8))));
         resultsListBox.setBounds(area);
     }
+    else if (uiState->activeTab == static_cast<int>(ActiveTab::History))
+    {
+        resultsListBox.setBounds(area);
+    }
     else
     {
         auto content = area.reduced(kPanelInset, kGap);
@@ -2033,14 +2056,20 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
         tab = ActiveTab::Search;
     uiState->activeTab = static_cast<int>(tab);
     const bool isSearch = (tab == ActiveTab::Search);
+    const bool isHistory = (tab == ActiveTab::History);
+    if (isHistory && !uiState->historyView)
+        enterHistoryView();
+    else if (!isHistory && uiState->historyView)
+        leaveHistoryView(true);
 
     juce::Component* searchComps[] = {
         &browseAudioBtn, &clearInputBtn, &refBackBtn, &refForwardBtn, &volumeLabel, &volumeSlider,
-        &samplesToggle, &presetsToggle, &excludeArpsToggle, &deepToggle, &favsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox,
+        &samplesToggle, &presetsToggle, &excludeArpsToggle, &deepToggle, &favsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel,
         &midiToggle, &rootCombo
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
+    resultsListBox.setVisible(isSearch || isHistory);
     syncSearchControlsFromState();
 
     juce::Component* settingsComps[] = {
@@ -2049,14 +2078,16 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
         &startIndexBtn, &stopIndexBtn, &retryFailedToggle,
         &indexProgressBar, &indexStatsLabel, &indexLogBox
     };
+    const bool isSettings = (tab == ActiveTab::Settings);
     for (auto* c : settingsComps)
-        c->setVisible(!isSearch);
+        c->setVisible(isSettings);
 
-    if (!isSearch)
+    if (isSettings)
         pollIndexStatusAsync();
 
     searchTabBtn.setToggleState(isSearch, juce::dontSendNotification);
-    settingsTabBtn.setToggleState(!isSearch, juce::dontSendNotification);
+    historyTabBtn.setToggleState(isHistory, juce::dontSendNotification);
+    settingsTabBtn.setToggleState(isSettings, juce::dontSendNotification);
     refreshIndexStatusDisplay();
     resized();
     repaint();
@@ -2225,11 +2256,14 @@ void SerumFinderAudioProcessorEditor::loadPresetAsReference(const juce::File& pr
     juce::Thread::launch([safeThis, client = backend, preset] {
         juce::String wav, error;
         const bool ok = client->presetPreview(preset.getFullPathName(), wav, error);
-        juce::MessageManager::callAsync([safeThis, ok, wav, error] {
+        juce::MessageManager::callAsync([safeThis, ok, wav, error, preset] {
             if (safeThis == nullptr)
                 return;
             if (ok)
+            {
+                safeThis->pendingRefName = preset.getFileName();
                 safeThis->loadSampleFile(juce::File(wav), true);
+            }
             else
                 safeThis->setStatusInfo("Preset preview failed: " + error, Tone::Danger);
         });
@@ -3194,31 +3228,31 @@ void SerumFinderAudioProcessorEditor::recordReference(const juce::File& file)
 {
     auto& h = uiState->refHistory;
     auto& pos = uiState->refHistoryPos;
+    const auto name = pendingRefName.isNotEmpty() ? pendingRefName : file.getFileName();
+    pendingRefName.clear();
     if (uiState->refNavigating || (pos >= 0 && h[static_cast<size_t>(pos)].file == file))
         return;
-    h.resize(static_cast<size_t>(pos + 1));  // a new reference drops the forward history
-    h.push_back({ file, 0.0, 0.0 });
+    if (pos >= 0)
+        h.resize(static_cast<size_t>(pos + 1));  // a new reference drops the forward history
+    h.push_back({ file, name, 0.0, 0.0 });
     if (h.size() > 30)
         h.erase(h.begin());
     pos = static_cast<int>(h.size()) - 1;
+    saveReferenceHistory();
 }
 
-// Back / forward through the references searched in this session, restoring each one's selection.
-void SerumFinderAudioProcessorEditor::stepReferenceHistory(int direction)
+// Jump to a reference in the history: restore its selection and search with it.
+void SerumFinderAudioProcessorEditor::gotoReference(int target)
 {
     auto& h = uiState->refHistory;
-    if (captureInProgress() || uiState->refHistoryPos < 0)
+    if (captureInProgress() || !juce::isPositiveAndBelow(target, static_cast<int>(h.size())))
         return;
-    auto& cur = h[static_cast<size_t>(uiState->refHistoryPos)];
-    cur.start = uiState->selectionStartSec;
-    cur.end = uiState->selectionEndSec;
-
-    int target = uiState->refHistoryPos + direction;
-    while (juce::isPositiveAndBelow(target, static_cast<int>(h.size())) && !h[static_cast<size_t>(target)].file.existsAsFile())
-        target += direction;  // skip references whose file is gone
-    if (!juce::isPositiveAndBelow(target, static_cast<int>(h.size())))
-        return;
-
+    if (uiState->refHistoryPos >= 0)
+    {
+        auto& cur = h[static_cast<size_t>(uiState->refHistoryPos)];
+        cur.start = uiState->selectionStartSec;
+        cur.end = uiState->selectionEndSec;
+    }
     const auto entry = h[static_cast<size_t>(target)];
     uiState->refNavigating = true;
     const bool ok = loadSampleFile(entry.file, false);
@@ -3231,8 +3265,110 @@ void SerumFinderAudioProcessorEditor::stepReferenceHistory(int direction)
         uiState->selectionStartSec = entry.start;
         uiState->selectionEndSec = entry.end;
     }
+    saveReferenceHistory();
     syncSearchControlsFromState();
     runSearchForFile(entry.file);
+}
+
+// Back / forward through the references, skipping any whose file is gone.
+void SerumFinderAudioProcessorEditor::stepReferenceHistory(int direction)
+{
+    const auto& h = uiState->refHistory;
+    int target = uiState->refHistoryPos + direction;
+    while (juce::isPositiveAndBelow(target, static_cast<int>(h.size())) && !h[static_cast<size_t>(target)].file.existsAsFile())
+        target += direction;
+    gotoReference(target);
+}
+
+namespace
+{
+juce::File historyFile() { return sf::appDataDir().getChildFile("history.json"); }
+}
+
+void SerumFinderAudioProcessorEditor::loadReferenceHistory()
+{
+    if (uiState->refHistoryLoaded)
+        return;
+    uiState->refHistoryLoaded = true;
+    const auto parsed = juce::JSON::parse(historyFile());
+    if (auto* arr = parsed.getArray())
+        for (const auto& v : *arr)
+        {
+            const juce::File f(v.getProperty("path", {}).toString());
+            if (f.existsAsFile())
+                uiState->refHistory.push_back({ f, v.getProperty("name", f.getFileName()).toString(),
+                                                static_cast<double>(v.getProperty("start", 0.0)),
+                                                static_cast<double>(v.getProperty("end", 0.0)) });
+        }
+}
+
+void SerumFinderAudioProcessorEditor::saveReferenceHistory() const
+{
+    juce::Array<juce::var> arr;
+    for (const auto& e : uiState->refHistory)
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty("path", e.file.getFullPathName());
+        o->setProperty("name", e.name);
+        o->setProperty("start", e.start);
+        o->setProperty("end", e.end);
+        arr.add(juce::var(o));
+    }
+    const auto f = historyFile();
+    f.getParentDirectory().createDirectory();
+    f.replaceWithText(juce::JSON::toString(juce::var(arr), false));
+}
+
+// The History tab lists the references like search results; `matches` holds them while it is open.
+void SerumFinderAudioProcessorEditor::enterHistoryView()
+{
+    if (uiState->favoritesView)
+        setFavoritesView(false);
+    audioProcessor.stopPreview(true);
+    uiState->currentlyPlayingPath.clear();
+    uiState->savedMatches = uiState->matches;
+    uiState->savedRequest = uiState->resultsRequest;
+    uiState->historyView = true;
+    uiState->matches.clear();
+    uiState->resultsRequest = {};
+    const auto& h = uiState->refHistory;
+    for (auto it = h.rbegin(); it != h.rend(); ++it)  // newest first
+    {
+        SearchMatch m;
+        m.presetName = it->name;
+        m.libraryName = "Reference";
+        m.path = it->file.getFullPathName();
+        m.previewPath = m.path;
+        m.scorePct = -2.0;
+        uiState->matches.add(m);
+    }
+    ++uiState->searchGeneration;
+    resultsListBox.deselectAllRows();
+    resultsListBox.updateContent();
+}
+
+void SerumFinderAudioProcessorEditor::leaveHistoryView(bool restoreResults)
+{
+    audioProcessor.stopPreview(true);
+    uiState->currentlyPlayingPath.clear();
+    uiState->historyView = false;
+    uiState->matches = restoreResults ? uiState->savedMatches : juce::Array<SearchMatch>();
+    uiState->resultsRequest = restoreResults ? uiState->savedRequest : SearchRequest();
+    uiState->savedMatches.clear();
+    ++uiState->searchGeneration;
+    resultsListBox.deselectAllRows();
+    resultsListBox.updateContent();
+}
+
+void SerumFinderAudioProcessorEditor::openHistoryRow(int row)
+{
+    const int count = static_cast<int>(uiState->refHistory.size());
+    if (captureInProgress() || !juce::isPositiveAndBelow(row, count))
+        return;
+    const int index = count - 1 - row;
+    leaveHistoryView(false);
+    switchTab(ActiveTab::Search);
+    gotoReference(index);
 }
 
 bool SerumFinderAudioProcessorEditor::hasEnabledSource() const
