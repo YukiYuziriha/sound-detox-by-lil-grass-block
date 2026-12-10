@@ -102,6 +102,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../plug1/tools/Invoke-Ha
 
 Sound Detox is based on [Serum Finder](https://github.com/eternalyouthy/serum-finder) and distributed under the [GNU AGPL v3](LICENSE).
 
+Deep Match uses Spotify's Basic Pitch ONNX model under the Apache License 2.0. [License](models/BasicPitch-LICENSE.txt) · [Notice](models/BasicPitch-NOTICE.txt)
+
 The bundled `.ZedMono` regular and bold faces are [Lilex](https://github.com/mishamyrt/Lilex), acquired from [Zed revision `344bcda06a42124147911e689684d48a8853ef6b`](https://github.com/zed-industries/zed/tree/344bcda06a42124147911e689684d48a8853ef6b). Lilex is © 2019 The Lilex Project Authors and distributed under the [SIL Open Font License 1.1](plugin/Resources/fonts/Lilex-OFL.txt). The Unbounded typeface is © The Unbounded Project Authors, under the [SIL Open Font License 1.1](plugin/Resources/fonts/OFL.txt).
 
 The separate `flp-extract-fxp` project declares an MIT license for its code; the converter build with embedded Serum 2-derived data is local-only and must not be redistributed.

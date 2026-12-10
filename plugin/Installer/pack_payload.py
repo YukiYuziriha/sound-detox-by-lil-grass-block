@@ -59,7 +59,7 @@ def main() -> int:
     ap.add_argument("--standalone-file", type=Path)
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
-    ap.add_argument("--version", default="1.2.0")
+    ap.add_argument("--version", default="1.3.0")
     ap.add_argument("--local-fxp-build-dir", type=Path, default=None)
     args = ap.parse_args()
     windows_inputs = (args.clap_file, args.clap_source_dir, args.standalone_file)
@@ -79,6 +79,8 @@ def main() -> int:
         ("licenses/SoundDetox-AGPL.txt", (repo / "LICENSE").read_bytes(), 0o644),
         ("licenses/Lilex-OFL.txt", (fonts / "Lilex-OFL.txt").read_bytes(), 0o644),
         ("licenses/Unbounded-OFL.txt", (fonts / "OFL.txt").read_bytes(), 0o644),
+        ("licenses/BasicPitch-LICENSE.txt", (repo / "models" / "BasicPitch-LICENSE.txt").read_bytes(), 0o644),
+        ("licenses/BasicPitch-NOTICE.txt", (repo / "models" / "BasicPitch-NOTICE.txt").read_bytes(), 0o644),
     ]
     _collect_bundle_entries(vst3, "Sound Detox.vst3", entries)
 

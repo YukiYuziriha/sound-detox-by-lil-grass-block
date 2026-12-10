@@ -95,7 +95,8 @@ with zipfile.ZipFile(io.BytesIO(payload)) as zf:
 for req in ("payload_version.txt", "models/timbre_encoder_v3.onnx", "models/basic_pitch_nmp.onnx", "server.py", "config.py",
             "index_library.py", "requirements.txt", "src/legacy_converter.py",
             "Sound Detox.vst3/Contents/x86_64-win/Sound Detox.vst3", "licenses/clap-juce-extensions.txt",
-            "licenses/clap.txt", "licenses/clap-helpers.txt"):
+            "licenses/clap.txt", "licenses/clap-helpers.txt", "licenses/BasicPitch-LICENSE.txt",
+            "licenses/BasicPitch-NOTICE.txt"):
     assert req in names, f"payload.zip missing {req}"
 mac = [n for n in names if n.startswith("Sound Detox.component/") or "/Contents/MacOS/" in n or n.endswith(".icns")]
 assert not mac, f"macOS artifacts in Windows payload: {mac[:10]}"
