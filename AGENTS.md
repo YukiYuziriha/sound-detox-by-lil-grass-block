@@ -2,6 +2,27 @@
 
 Adapted from the sibling Heaven repository (`../plug1/AGENTS.md`). `CLAUDE.md` and `GEMINI.md` point here. Apply these rules to all work in this repository, including delegated tasks.
 
+## Context budget
+
+- This model split is mandatory for the primary agent and every subagent. If a
+  required model or reasoning setting is unavailable, ask the user before
+  switching. Do not silently substitute another model or take over its work.
+- Use `gpt-6.3-astra` with medium reasoning only for planning, reasoning,
+  reverse engineering, coordination, and diagnosis of unexpected failures.
+  Astra must never implement or make edits, including UI integration,
+  documentation, small fixes, and test code.
+- Delegate all implementation and file edits to `gpt-6.2-sol` with medium
+  reasoning. Give Sol a narrow scope and concrete acceptance criteria.
+- Delegate all builds, test runs, routine checks, packaging, installation, and
+  authorized Git delivery to `gpt-6.1-terra`. Have Terra report commands, exit
+  status, and relevant failures. Serialize operations that share a build tree
+  or mutate Git state.
+- Keep handoffs narrow and results concise. Use targeted searches and small
+  excerpts. Route long build and test output to ignored logs and report only
+  summaries and relevant failures. Await agent updates without polling logs,
+  duplicating reads or investigations, or rewriting delegated work. Keep
+  progress updates brief.
+
 ## Product and interface
 
 - Build a practical audio tool. Prefer obvious actions, useful defaults, and honest status. Do not make the user classify inputs the app can reliably identify. Reuse shared UI components and sizing tokens; check text fit with real fonts, narrow and wide layouts, and Windows DPI scaling.
@@ -13,7 +34,7 @@ Adapted from the sibling Heaven repository (`../plug1/AGENTS.md`). `CLAUDE.md` a
 ## Keep work lean
 
 - Make the smallest change that solves the task. Reuse existing code first. No speculative options, new abstractions, or "while I'm here" refactors. Added lines must earn their place.
-- Keep research proportional: answer the question, then stop. Prefer a compact, scalable fix over an exhaustive one. Subagents get a narrow scope and return conclusions, not file dumps. Do not spawn agents for what a few reads settle.
+- Keep research proportional: answer the question, then stop. Prefer a compact, scalable fix over an exhaustive one.
 - One working branch per main task. Note side problems found mid-task in the final report instead of fixing them. Open at most one extra fix branch, and only if it blocks the main task.
 - Before committing, review the diff for dead code, duplication and unneeded lines, and remove them.
 
